@@ -312,6 +312,7 @@ class MovieListFilter:
     resolution: str | None = None
     resolutions: list[str] | None = None
     blacklisted: bool = False
+    include_blacklisted: bool = False
     rated: bool = False
     search_terms: Sequence[str] = ()
 
@@ -383,7 +384,9 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             {"year": f.years},
         )
 
-    filtered_query = Movie.select().where(Movie.is_blacklisted == f.blacklisted)
+    filtered_query = Movie.select()
+    if f.blacklisted or not f.include_blacklisted:
+        filtered_query = filtered_query.where(Movie.is_blacklisted == f.blacklisted)
     if f.rated:
         filtered_query = filtered_query.where(
             Movie.id.in_(rating_service.rated_movie_ids())

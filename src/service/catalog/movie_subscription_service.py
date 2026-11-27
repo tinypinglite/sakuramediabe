@@ -66,7 +66,18 @@ SUBSCRIPTION_SEARCH_STATE_FIELDS = (
 
 SUBSCRIPTION_SKIP_MOVIE_NOT_FOUND = "movie_not_found"
 SUBSCRIPTION_SKIP_HAS_MEDIA = "has_media"
-SUBSCRIPTION_SKIP_BLACKLISTED = "blacklisted"
+
+
+def _clear_blacklist_before_subscription(movie_ids: list[int]) -> None:
+    """订阅前自动解除屏蔽，通过 ownership gateway 写入并满足订阅互斥约束。"""
+    if not movie_ids:
+        return
+    from src.service.catalog import ownership_gateway
+
+    ownership_gateway.update_movie_host_manual(
+        movie_ids,
+        {"is_blacklisted": False},
+    )
 
 SUBSCRIPTION_SORT_EXPRESSIONS = {
     MovieSubscriptionSort.SUBSCRIBED_AT_DESC: (Movie.subscribed_at, "desc"),
@@ -222,13 +233,6 @@ def _require_movie(movie_number: str) -> Movie:
 
 def set_subscription(movie_number: str, subscribed: bool) -> None:
     movie = _require_movie(movie_number)
-    if subscribed and movie.is_blacklisted:
-        raise ApiError(
-            409,
-            "movie_is_blacklisted",
-            "影片已在黑名单中，请先解除黑名单",
-            {"movie_number": movie.movie_number},
-        )
     was_subscribed = bool(movie.is_subscribed)
     movie.is_subscribed = subscribed
     if subscribed:
@@ -237,13 +241,16 @@ def set_subscription(movie_number: str, subscribed: bool) -> None:
             reset_movie_search_state(movie)
     else:
         movie.subscribed_at = None
-    movie.save(
-        only=[
-            Movie.is_subscribed,
-            Movie.subscribed_at,
-            *SUBSCRIPTION_SEARCH_STATE_FIELDS,
-        ]
-    )
+    with get_database().atomic():
+        if subscribed and movie.is_blacklisted:
+            _clear_blacklist_before_subscription([movie.id])
+        movie.save(
+            only=[
+                Movie.is_subscribed,
+                Movie.subscribed_at,
+                *SUBSCRIPTION_SEARCH_STATE_FIELDS,
+            ]
+        )
 
 
 def unsubscribe_movie(movie_number: str) -> None:
@@ -281,29 +288,25 @@ def batch_set_subscription(movie_numbers: list[str]) -> MovieSubscriptionBatchRe
         for key in ordered_keys
         if key not in matched_keys
     ]
-    skipped.extend(
-        MovieSubscriptionSkippedItem(
-            movie_number=movie.movie_number,
-            reason=SUBSCRIPTION_SKIP_BLACKLISTED,
-        )
-        for movie in matched_movies
-        if movie.is_blacklisted
-    )
-
-    eligible = [movie for movie in matched_movies if not movie.is_blacklisted]
+    eligible = list(matched_movies)
+    blacklisted_ids = [
+        movie.id for movie in eligible if movie.is_blacklisted
+    ]
     reset_ids = [
         movie.id
         for movie in eligible
         if not movie.is_subscribed or movie.subscribed_at is None
     ]
-    if reset_ids:
+    if blacklisted_ids or reset_ids:
         now = utc_now_for_db()
         with get_database().atomic():
-            Movie.update(
-                is_subscribed=True,
-                subscribed_at=now,
-                **reset_search_state_updates(),
-            ).where(Movie.id.in_(reset_ids)).execute()
+            _clear_blacklist_before_subscription(blacklisted_ids)
+            if reset_ids:
+                Movie.update(
+                    is_subscribed=True,
+                    subscribed_at=now,
+                    **reset_search_state_updates(),
+                ).where(Movie.id.in_(reset_ids)).execute()
 
     return MovieSubscriptionBatchResponse(
         requested_count=requested_count,

@@ -302,6 +302,14 @@ def test_import_survives_subscription_failure_for_blacklisted_movie(test_db, mon
         }),
     )
 
+    from src.service.catalog import movie_subscription_service
+
+    monkeypatch.setattr(
+        movie_subscription_service,
+        "set_subscription",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("subscribe failed")),
+    )
+
     result = MediaImportService(
         provider=Storage(), catalog_import_service=object()
     ).import_from_source({"source": "directory"}, library.id, media_kind="jav")
@@ -309,5 +317,5 @@ def test_import_survives_subscription_failure_for_blacklisted_movie(test_db, mon
     assert result.failed_count == 0
     assert result.imported_count == 1
     assert Media.select().count() == 1
-    # 黑名单影片订阅会 409；helper 吞掉异常，导入本身仍然成功。
+    # 订阅异常时 helper 吞掉异常，导入本身仍然成功。
     assert Movie.get_by_id(movie.id).is_subscribed is False

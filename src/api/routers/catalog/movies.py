@@ -75,6 +75,7 @@ def list_movies(
     heat_max: int | None = Query(default=None, ge=0),
     resolution: str | None = Query(default=None),
     blacklisted: bool = False,
+    include_blacklisted: bool = False,
     query: str | None = Query(default=None),
     rated: bool = Query(default=False),
     page: int = 1,
@@ -105,6 +106,7 @@ def list_movies(
         heat_max=heat_max,
         resolution=resolution,
         blacklisted=blacklisted,
+        include_blacklisted=include_blacklisted,
         rated=rated,
     )
     return movie_query_service.list_movies(

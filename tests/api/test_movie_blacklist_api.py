@@ -105,7 +105,7 @@ def test_batch_blacklist_rejects_subscribed_movies_without_partial_update(client
     assert Movie.get_by_id(normal.id).mutation_revision == 0
 
 
-def test_blacklisted_movie_cannot_be_subscribed(client, account_user):
+def test_subscribing_blacklisted_movie_auto_unblacklists(client, account_user):
     token = _login(client, account_user.username)
     movie = _create_movie("BL-020")
     headers = {"Authorization": f"Bearer {token}"}
@@ -113,8 +113,47 @@ def test_blacklisted_movie_cannot_be_subscribed(client, account_user):
 
     response = client.put(f"/movies/{movie.movie_number}/subscription", headers=headers)
 
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "movie_is_blacklisted"
+    assert response.status_code == 204
+    fresh = Movie.get_by_id(movie.id)
+    assert fresh.is_subscribed is True
+    assert fresh.is_blacklisted is False
+    assert fresh.field_owners == {"is_blacklisted": "host:manual"}
+
+
+def test_list_movies_supports_include_blacklisted_for_search(client, account_user):
+    token = _login(client, account_user.username)
+    headers = {"Authorization": f"Bearer {token}"}
+    normal = _create_movie("SRCH-001")
+    blacklisted = Movie.create(
+        movie_number="SRCH-002",
+        title="SRCH-002",
+        is_blacklisted=True,
+    )
+
+    default_resp = client.get("/movies?query=SRCH", headers=headers)
+    assert default_resp.status_code == 200
+    assert [item["movie_number"] for item in default_resp.json()["items"]] == [
+        normal.movie_number
+    ]
+
+    included_resp = client.get(
+        "/movies?query=SRCH&include_blacklisted=true", headers=headers
+    )
+    assert included_resp.status_code == 200
+    items_by_number = {
+        item["movie_number"]: item for item in included_resp.json()["items"]
+    }
+    assert set(items_by_number) == {normal.movie_number, blacklisted.movie_number}
+    assert items_by_number[normal.movie_number]["is_blacklisted"] is False
+    assert items_by_number[blacklisted.movie_number]["is_blacklisted"] is True
+
+    only_blacklisted_resp = client.get(
+        "/movies?query=SRCH&blacklisted=true&include_blacklisted=true", headers=headers
+    )
+    assert only_blacklisted_resp.status_code == 200
+    assert [
+        item["movie_number"] for item in only_blacklisted_resp.json()["items"]
+    ] == [blacklisted.movie_number]
 
 
 def test_batch_blacklist_rejects_more_than_1000_numbers(client, account_user):

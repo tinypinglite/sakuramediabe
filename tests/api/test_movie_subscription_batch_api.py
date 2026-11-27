@@ -150,7 +150,7 @@ def test_batch_subscribe_marks_matched_movies_and_reports_unknown_numbers(
     assert fresh.subscribed_at is not None
 
 
-def test_batch_subscribe_excludes_blacklisted_movies_from_updated_count(
+def test_batch_subscribe_auto_unblacklists_blacklisted_movies(
     client, account_user
 ):
     token = _login(client, account_user.username)
@@ -171,8 +171,11 @@ def test_batch_subscribe_excludes_blacklisted_movies_from_updated_count(
     assert response.status_code == 200
     body = response.json()
     assert body["requested_count"] == 2
-    assert body["updated_count"] == 1
-    assert body["skipped_count"] == 1
-    assert body["skipped"] == [{"movie_number": "ABC-031", "reason": "blacklisted"}]
+    assert body["updated_count"] == 2
+    assert body["skipped_count"] == 0
+    assert body["skipped"] == []
     assert Movie.get(Movie.id == normal.id).is_subscribed is True
-    assert Movie.get(Movie.id == blacklisted.id).is_subscribed is False
+    fresh_blacklisted = Movie.get(Movie.id == blacklisted.id)
+    assert fresh_blacklisted.is_subscribed is True
+    assert fresh_blacklisted.is_blacklisted is False
+    assert fresh_blacklisted.field_owners == {"is_blacklisted": "host:manual"}
