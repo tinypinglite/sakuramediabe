@@ -6,7 +6,7 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
     ProviderUnavailableError,
 )
-from src.service.playback.thumbnails.task_service import MediaThumbnailTaskService
+from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
 
 
 def test_uninstalled_media_provider_defers_without_consuming_failure_attempt(

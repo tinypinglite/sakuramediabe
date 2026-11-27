@@ -14,7 +14,7 @@ from peewee import (
 from playhouse.shortcuts import ReconnectMixin
 
 from src.common.perf import install_query_hooks
-from src.config.config import Database, DatabaseEngine
+from src.config.config import Database, DatabaseEngine, settings
 
 database_proxy = DatabaseProxy()
 
@@ -64,6 +64,16 @@ def get_database():
     if database_proxy.obj is None:
         raise RuntimeError("Database has not been initialized")
     return database_proxy.obj
+
+
+def ensure_database_ready():
+    try:
+        database = get_database()
+    except RuntimeError:
+        database = init_database(settings.database)
+    if database.is_closed():
+        database.connect()
+    return database
 
 
 class CaseSensitiveCharField(CharField):

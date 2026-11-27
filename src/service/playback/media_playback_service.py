@@ -10,13 +10,13 @@ from typing import Literal
 
 from fastapi import Request
 
-from src.api.exception.errors import ApiError
 from src.common import (
     build_signed_media_url,
     build_signed_merged_media_url,
     verify_media_signature,
     verify_merged_media_signature,
 )
+from src.common.errors import ApiError
 from src.model import Media, MediaLibrary, Movie
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,

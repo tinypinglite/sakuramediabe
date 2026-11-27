@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie
-from src.service.playback.media_thumbnail_pack_backfill_service import (
+from src.service.playback.media_maintenance_service import (
     MediaThumbnailPackBackfillService,
 )
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def _reporter():

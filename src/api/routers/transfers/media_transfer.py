@@ -8,9 +8,7 @@ from src.schema.transfers.media_transfer import (
     MediaStorageTransferFileResource,
     MediaStorageTransferRequest,
 )
-from src.service.transfers.shared.media_transfer_task_service import (
-    MediaTransferTaskService,
-)
+from src.service.transfers.media_transfer_service import MediaTransferTaskService
 
 router = APIRouter(
     tags=["media-transfer"],

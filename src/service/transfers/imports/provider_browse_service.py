@@ -1,40 +1,31 @@
 """Opaque provider source browsing."""
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.media_formats import is_supported_video_file_name
-from src.plugins.provider_protocol import (
-    MEDIA_PROVIDER_REGISTRY,
-    BrowsePage,
-    ProviderOperationError,
-    ProviderUnavailableError,
-)
+from src.plugins.provider_protocol import BrowsePage, ProviderOperationError
 from src.schema.transfers.media_import import (
     ImportBrowseEntryResource,
     ImportBrowseRequest,
     ImportBrowseResponse,
 )
-from src.service.playback.provider_helpers import library_handle_for, provider_error
-from src.service.transfers.downloads.common import require_library
+from src.service.playback.provider_helpers import (
+    provider_error,
+    require_library,
+    storage_provider,
+)
 
 
 class ProviderBrowseService:
     @classmethod
     def browse(cls, payload: ImportBrowseRequest) -> ImportBrowseResponse:
         library = require_library(payload.library_id)
+        storage = storage_provider(library)
         try:
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
             page = storage.browse(
                 parent_ref=payload.parent_ref,
                 cursor=payload.cursor,
                 limit=payload.limit,
             )
-        except ProviderUnavailableError as exc:
-            raise ApiError(
-                503,
-                "provider_not_installed",
-                "媒体提供方未安装",
-                {"provider_key": library.provider_key},
-            ) from exc
         except ProviderOperationError as exc:
             raise provider_error(exc) from exc
         except Exception as exc:

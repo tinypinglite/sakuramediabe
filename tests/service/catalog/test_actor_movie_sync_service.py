@@ -6,7 +6,7 @@ from src.plugins import (
     PluginActorRef,
     PluginMetadataSource,
 )
-from src.service.catalog.metadata_source_service import MetadataSourceService
+from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.catalog.subscribed_actor_movie_sync_service import (
     SubscribedActorMovieSyncService,
 )

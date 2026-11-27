@@ -1509,7 +1509,7 @@ def test_detach_user_asset_images_migration(clean_db, monkeypatch, tmp_path):
         MediaThumbnail,
         VideoItem,
     )
-    from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
+    from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
     clean_db.create_tables(TEST_MODELS)
     image_root = tmp_path / "assets"

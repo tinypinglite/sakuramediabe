@@ -66,10 +66,10 @@ def test_enqueue_manual_conflict_raises_with_blocking_run_id(test_db):
 
 
 def test_enqueue_allowed_again_after_terminal_state_releases_mutex(test_db):
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
 
     first = TaskQueueService.enqueue(task_key="movie_heat_update", trigger_type="scheduled")
-    ActivityService.fail_task_run(first.id, error_message="boom", notify_result=False)
+    TaskRunService.fail_task_run(first.id, error_message="boom", notify_result=False)
 
     second = TaskQueueService.enqueue(task_key="movie_heat_update", trigger_type="scheduled")
 
@@ -95,21 +95,21 @@ def test_claim_next_claims_earliest_due_row_and_sets_lease(test_db):
 
 
 def test_scope_key_queues_same_scope_and_allows_cross_scope_parallelism(test_db):
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
 
-    first = ActivityService.create_task_run(
+    first = TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         scope_key="library_import:1",
         params={"library_id": 1},
     )
-    second = ActivityService.create_task_run(
+    second = TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         scope_key="library_import:1",
         params={"library_id": 1},
     )
-    other = ActivityService.create_task_run(
+    other = TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         scope_key="library_import:2",
@@ -125,7 +125,7 @@ def test_scope_key_queues_same_scope_and_allows_cross_scope_parallelism(test_db)
     assert TaskQueueService.claim_next() is None
     assert BackgroundTaskRun.get_by_id(second.id).state == "pending"
 
-    ActivityService.complete_task_run(first.id, notify_result=False)
+    TaskRunService.complete_task_run(first.id, notify_result=False)
     claimed_second = TaskQueueService.claim_next()
     assert claimed_second is not None and claimed_second.id == second.id
 
@@ -133,16 +133,16 @@ def test_scope_key_queues_same_scope_and_allows_cross_scope_parallelism(test_db)
 def test_running_scope_key_is_unique_in_database(test_db):
     from peewee import IntegrityError
 
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
 
-    ActivityService.create_task_run(
+    TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         state="running",
         scope_key="library_import:1",
     )
     with pytest.raises(IntegrityError):
-        ActivityService.create_task_run(
+        TaskRunService.create_task_run(
             task_key="library_import",
             trigger_type="manual",
             state="running",
@@ -221,7 +221,7 @@ def test_bootstrap_blocker_settlement_is_restricted_to_builtin_bootstrap_keys(te
 
 @pytest.mark.parametrize("terminal_state", ["completed", "failed"])
 def test_normal_terminal_transition_clears_queue_lease(test_db, terminal_state):
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
 
     queued = TaskQueueService.enqueue(
         task_key=f"terminal-clears-lease-{terminal_state}",
@@ -230,9 +230,9 @@ def test_normal_terminal_transition_clears_queue_lease(test_db, terminal_state):
     TaskQueueService.claim_next(lease_seconds=3600)
 
     if terminal_state == "completed":
-        ActivityService.complete_task_run(queued.id, notify_result=False)
+        TaskRunService.complete_task_run(queued.id, notify_result=False)
     else:
-        ActivityService.fail_task_run(
+        TaskRunService.fail_task_run(
             queued.id,
             error_message="terminal",
             notify_result=False,
@@ -299,17 +299,17 @@ def test_expired_lease_recovery_wins_before_heartbeat_update(
     recovery_has_lock = Event()
     release_recovery = Event()
     heartbeat_started = Event()
-    original_fail_task_run = TaskRunService.fail_task_run
+    original_fail_locked = TaskRunService.fail_locked_task_run
 
-    def delayed_fail_task_run(cls, task_run_id, **kwargs):
+    def delayed_fail_locked(task_run, **kwargs):
         recovery_has_lock.set()
         assert release_recovery.wait(5)
-        return original_fail_task_run(task_run_id, **kwargs)
+        return original_fail_locked(task_run, **kwargs)
 
     monkeypatch.setattr(
         TaskRunService,
-        "fail_task_run",
-        classmethod(delayed_fail_task_run),
+        "fail_locked_task_run",
+        staticmethod(delayed_fail_locked),
     )
 
     def recover():

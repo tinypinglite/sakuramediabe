@@ -4,7 +4,7 @@ import pytest
 
 from src.model import Media, MediaLibrary, Movie
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
-from src.service.playback.media_video_info_backfill_service import (
+from src.service.playback.media_maintenance_service import (
     MediaVideoInfoBackfillService,
 )
 
@@ -213,7 +213,7 @@ def test_probe_concurrent_changes_are_preserved(library, monkeypatch, changed):
 def test_busy_media_is_skipped_and_other_media_continues(library, monkeypatch):
     from contextlib import contextmanager
 
-    from src.service.playback import media_video_info_backfill_service as module
+    from src.service.playback import media_maintenance_service as module
     from src.service.playback.operation_locks import MediaOperationBusy
 
     busy = _media(library, "BUSY")

@@ -10,8 +10,10 @@ from src.api.routers.deps import db_deps, get_current_user
 from src.api.routers.system.plugins import router
 from src.config.config import settings
 from src.plugins.extensions.stats import PluginMovieStatsField, PluginMovieStatsSource
-from src.service.catalog.movie_review_source_service import MovieReviewSourceService
-from src.service.catalog.movie_stats_source_service import MovieStatsSourceService
+from src.service.catalog.plugin_sources import (
+    MovieReviewSourceService,
+    MovieStatsSourceService,
+)
 
 
 @pytest.fixture
@@ -52,7 +54,7 @@ def bindings_client(monkeypatch):
     monkeypatch.setattr(settings.plugins, "stats_source", None)
     monkeypatch.setattr(settings.plugins, "review_source", None)
     monkeypatch.setattr(
-        "src.service.system.plugin_binding_service.update_settings",
+        "src.service.system.plugin_admin_service.update_settings",
         lambda updated: setattr(settings, "plugins", updated.plugins),
     )
 

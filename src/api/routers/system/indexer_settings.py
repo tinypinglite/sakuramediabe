@@ -6,7 +6,9 @@ from src.schema.system.indexer_settings import (
     IndexerSettingsResource,
     IndexerSettingsUpdateRequest,
 )
-from src.service.system.indexer_settings_service import IndexerSettingsService
+from src.service.transfers.downloads.indexer_settings_service import (
+    IndexerSettingsService,
+)
 
 router = APIRouter(
     prefix="/indexer-settings",

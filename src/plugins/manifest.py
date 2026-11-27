@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+from src.common.constants import PLUGIN_ID_PATTERN
+
 MANIFEST_FILENAME = "manifest.json"
 
 

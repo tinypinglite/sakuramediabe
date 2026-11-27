@@ -9,11 +9,6 @@ from loguru import logger
 from peewee import JOIN
 
 from src.common.runtime_time import runtime_now, utc_now_for_db
-from src.common.service_helpers import (
-    emit_progress,
-    validate_page,
-    with_movie_card_relations,
-)
 from src.model import (
     PLAYLIST_KIND_RECENTLY_PLAYED,
     Actor,
@@ -25,14 +20,17 @@ from src.model import (
     RankingItem,
     get_database,
 )
-from src.schema.catalog.movies import MovieListItemResource
 from src.schema.common.pagination import PageResponse
 from src.schema.discovery import DailyRecommendationMovieResource
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.movie_query_service import load_movie_cards_by_ids
 from src.service.discovery.qdrant_movie_similarity_store import (
     MovieSimilarityIndexError,
 )
 from src.service.discovery.recommendation_service import MovieRecommendationService
+from src.service.helpers import (
+    emit_progress,
+    validate_page,
+)
 
 DAILY_RECOMMENDATION_LIMIT = 200
 RECENT_SEED_LIMIT = 30
@@ -445,22 +443,14 @@ class DailyRecommendationService:
                 total=total,
             )
 
-        movie_ids = [row.movie_id for row in rows]
-        movie_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-        movies_by_id = {
-            movie.id: movie
-            for movie in movie_query.where(Movie.id.in_(movie_ids))
-        }
-        attach_movie_list_media(list(movies_by_id.values()))
+        movies_by_id = load_movie_cards_by_ids([row.movie_id for row in rows])
         today = runtime_now().date()
 
         items: list[DailyRecommendationMovieResource] = []
         for row in rows:
-            movie = movies_by_id.get(row.movie_id)
-            if movie is None:
+            base_resource = movies_by_id.get(row.movie_id)
+            if base_resource is None:
                 continue
-            base_resource = MovieListItemResource.from_attributes_model(movie)
-            base_resource.can_play = bool(getattr(movie, "can_play", False))
             items.append(
                 DailyRecommendationMovieResource.model_validate(
                     {

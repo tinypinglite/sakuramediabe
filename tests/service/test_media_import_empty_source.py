@@ -232,23 +232,38 @@ def test_import_sidecar_subtitles_matches_same_directory_and_movie_number(monkey
             deleted.append(receipt)
 
     monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.SubtitleAssetService.import_subtitle_content",
+        "src.service.transfers.imports.import_service.MovieSubtitleService.import_subtitle_content",
         lambda movie_number, content, filename: SubtitleImportResult(
             status=SubtitleImportStatus.IMPORTED,
             subtitle_id=1,
         ),
     )
 
-    failures = MediaImportService._import_sidecar_subtitles(
+    from src.service.transfers.imports.import_service import (
+        _ImportFailureContext,
+        _ImportRunContext,
+    )
+
+    ctx = _ImportRunContext(
         storage=Storage(),
+        library=None,
+        failure_ctx=_ImportFailureContext(
+            library_id=1,
+            media_kind="jav",
+            source_disposition="delete_after_commit",
+        ),
+        source_snapshot=None,
+        collection_id=None,
+        tag_rules=(),
+        metadata_futures={},
+        import_source_identities={},
+        subtitle_sources=(matching, other_directory, other_movie),
+        failure_items=[],
+    )
+    failures = MediaImportService._import_sidecar_subtitles(
+        ctx,
         video_source=video,
         movie_number="ABC-001",
-        subtitle_sources=(matching, other_directory, other_movie),
-        imported_subtitle_paths=set(),
-        source_disposition="delete_after_commit",
-        failure_items=[],
-        library_id=1,
-        media_kind="jav",
     )
 
     assert failures == 0

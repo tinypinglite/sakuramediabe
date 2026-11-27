@@ -6,20 +6,10 @@
 
 from datetime import datetime
 
-from peewee import Case, fn
+from peewee import JOIN, Case, fn
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    build_ordered_expressions,
-    count_by_owner,
-    ensure_unique_name,
-    playable_exists_expression,
-    require_by_id,
-    require_record,
-    resolve_sort_expression,
-    with_movie_card_relations,
-)
 from src.i18n.playlist_names import system_playlist_reserved_names
 from src.model import (
     PLAYLIST_KIND_CUSTOM,
@@ -49,11 +39,21 @@ from src.schema.collections.playlists import (
 )
 from src.schema.common.pagination import PageResponse
 from src.schema.common.playlists import PlaylistSummaryResource
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
-from src.service.catalog.movie_resolution_service import (
+from src.service.catalog.movie_query_service import (
     RESOLUTION_LEVELS,
+    MovieQueryService,
+    attach_movie_list_media,
     resolution_interval,
     resolution_level_expression,
+)
+from src.service.helpers import (
+    build_ordered_expressions,
+    count_by_owner,
+    ensure_unique_name,
+    playable_exists_expression,
+    require_by_id,
+    require_record,
+    with_movie_card_relations,
 )
 
 # 系统列表内部展示次序：收藏在前，最近播放在后，自定义列表最后。
@@ -61,9 +61,6 @@ _SYSTEM_KIND_ORDER = (
     (PLAYLIST_KIND_FAVORITES, 0),
     (PLAYLIST_KIND_RECENTLY_PLAYED, 1),
 )
-
-# 允许空值、排序时统一垫后的字段（added_at/bitrate 走子查询无媒体场景由 COALESCE 兜底，不参与垫后）。
-PLAYLIST_NULLABLE_SORT_FIELDS = {"release_date", "subscribed_at", "my_score"}
 
 
 class PlaylistService:
@@ -83,11 +80,6 @@ class PlaylistService:
     _playable_exists_expression = staticmethod(playable_exists_expression)
 
     @staticmethod
-    def _latest_media_created_at_subquery():
-        """查询影片最近一次本地媒体入库时间，供列表按入库时间排序/展示。"""
-        return Media.select(fn.MAX(Media.created_at)).where(Media.movie == Movie.movie_number)
-
-    @staticmethod
     def _max_bitrate_subquery():
         """查询影片全部有效媒体中的最高码率，供列表按码率排序。
 
@@ -103,51 +95,21 @@ class PlaylistService:
             Media.valid == True,
         )
 
-    @staticmethod
-    def _rating_score_subquery():
-        """查询影片个人评分总分，供播放列表统一排序使用。"""
-        return MovieRating.select(MovieRating.total_score).where(
-            MovieRating.movie == Movie.id
-        )
-
     @classmethod
     def _build_playlist_sort(cls, sort: str | None):
-        """解析 ``field:direction`` 播放列表排序，并补上稳定的次级排序；无效值抛 422。
-
-        bitrate / added_at / my_score 用相关子查询（影片粒度），其余取 Movie 列。
-        """
-        def _subquery_order(field_name: str, direction: str) -> list:
-            if field_name == "added_at":
-                sort_field = cls._latest_media_created_at_subquery()
-            elif field_name == "bitrate":
-                sort_field = cls._max_bitrate_subquery()
-            else:
-                sort_field = cls._rating_score_subquery()
-            return build_ordered_expressions(
-                sort_field, direction,
-                nullable=field_name in PLAYLIST_NULLABLE_SORT_FIELDS,
-                tie_breaker=Movie.id,
-            )
-
-        return resolve_sort_expression(
+        """复用影片列表统一排序（含 ``my_score``、``dimension_<id>``），并补充播放列表独有的 ``bitrate``。"""
+        return MovieQueryService.build_movie_list_sort(
             sort,
-            {
-                "heat": Movie.heat,
-                "release_date": Movie.release_date,
-                "added_at": Movie.id,
-                "bitrate": Movie.id,
-                "subscribed_at": Movie.subscribed_at,
-                "my_score": Movie.id,
-            },
             error_code="invalid_playlist_filter",
-            nullable_fields=PLAYLIST_NULLABLE_SORT_FIELDS,
-            tie_breaker=Movie.id,
-            default=None,
+            allow_added_at=True,
             extra_sort_builders={
-                "added_at": _subquery_order,
-                "bitrate": _subquery_order,
-                "my_score": _subquery_order,
+                "bitrate": lambda _field, direction: build_ordered_expressions(
+                    cls._max_bitrate_subquery(),
+                    direction,
+                    tie_breaker=Movie.id,
+                )
             },
+            default=None,
         )
 
     @staticmethod
@@ -279,10 +241,7 @@ class PlaylistService:
 
     @classmethod
     def _smart_playlist_count(cls, playlist: Playlist) -> int:
-        # 局部导入避免 movie_service → collections → 本模块的循环导入。
-        from src.service.catalog.movie_service import MovieService
-
-        return MovieService.count_movies(**cls._smart_movie_filters(playlist))
+        return MovieQueryService.count_movies(**cls._smart_movie_filters(playlist))
 
     @classmethod
     def _get_or_create_recently_played_playlist(cls) -> Playlist:
@@ -547,10 +506,7 @@ class PlaylistService:
         start = max(page - 1, 0) * page_size
         temp_movie_ids = None
         if cls._has_active_movie_filters(temporary_filters):
-            # 局部导入避免 movie_service → collections → 本模块的循环导入。
-            from src.service.catalog.movie_service import MovieService
-
-            temp_movie_ids = MovieService.filtered_movies_query(
+            temp_movie_ids = MovieQueryService.filtered_movies_query(
                 **temporary_filters
             ).select(Movie.id)
         total_query = (
@@ -571,6 +527,10 @@ class PlaylistService:
         if temp_movie_ids is not None:
             query = query.where(Movie.id.in_(temp_movie_ids))
         order_by = cls._build_playlist_sort(sort)
+        if MovieQueryService.needs_rating_join(sort):
+            query = query.switch(Movie).join(
+                MovieRating, JOIN.LEFT_OUTER, on=(MovieRating.movie == Movie.id)
+            )
         if order_by is None:
             order_by = [PlaylistMovie.updated_at.desc(), PlaylistMovie.id.desc()]
         links = list(query.order_by(*order_by).offset(start).limit(page_size))
@@ -602,29 +562,33 @@ class PlaylistService:
         请求里显式传入的临时筛选按维度覆盖保存值；未传时回落到保存值。
         排序同样是临时覆盖：未传时使用保存排序。
         """
-        # 局部导入避免 movie_service → collections → 本模块的循环导入。
-        from src.service.catalog.movie_service import MovieService
-
         saved = cls._smart_filter(playlist)
         filters = {**cls._smart_movie_filters(playlist), **temporary_filters}
-        total = MovieService.count_movies(**filters)
+        total = MovieQueryService.count_movies(**filters)
         start = max(page - 1, 0) * page_size
+        effective_sort = sort
         if sort:
             order_by = cls._build_playlist_sort(sort)
         else:
+            effective_sort = saved.sort
             try:
                 order_by = cls._build_playlist_sort(saved.sort)
             except ApiError:
                 # 保存的排序可能因评分维度被删等原因失效，退回默认排序保持列表可用。
                 order_by = None
+                effective_sort = None
             if order_by is None:
                 order_by = [Movie.movie_number.asc()]
         can_play_expression = cls._playable_exists_expression().alias("can_play")
         movie_query, _thin_cover_alias = with_movie_card_relations(
-            MovieService.filtered_movies_query(**filters).select_extend(
+            MovieQueryService.filtered_movies_query(**filters).select_extend(
                 can_play_expression
             )
         )
+        if MovieQueryService.needs_rating_join(effective_sort):
+            movie_query = movie_query.switch(Movie).join(
+                MovieRating, JOIN.LEFT_OUTER, on=(MovieRating.movie == Movie.id)
+            )
         movies = list(
             movie_query.order_by(*order_by).offset(start).limit(page_size)
         )

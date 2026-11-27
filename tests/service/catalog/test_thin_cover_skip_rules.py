@@ -69,8 +69,8 @@ def test_prepared_resolution_skips_split_for_hit_number(tmp_path, monkeypatch):
     split_calls = []
     monkeypatch.setattr(
         service,
-        "_generate_prepared_thin_cover_from_cover",
-        lambda *args, **kwargs: split_calls.append(args),
+        "_split_image",
+        lambda *args, **kwargs: (split_calls.append(args), False)[1],
     )
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
@@ -88,8 +88,8 @@ def test_prepared_resolution_still_runs_split_for_other_numbers(tmp_path, monkey
     split_calls = []
     monkeypatch.setattr(
         service,
-        "_generate_prepared_thin_cover_from_cover",
-        lambda *args, **kwargs: split_calls.append(args),
+        "_split_image",
+        lambda *args, **kwargs: (split_calls.append(args), False)[1],
     )
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
@@ -104,7 +104,7 @@ def test_hit_number_keeps_portrait_plot_fallback(tmp_path, monkeypatch):
     service = MovieImageService()
     monkeypatch.setattr(
         service,
-        "_generate_prepared_thin_cover_from_cover",
+        "_split_image",
         lambda *args, **kwargs: pytest.fail("命中规则的番号不应尝试裁切"),
     )
     monkeypatch.setattr(service, "_select_portrait_plot_index", lambda items: 0)

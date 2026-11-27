@@ -6,11 +6,11 @@ import pytest
 
 from src.config.config import settings
 from src.model import Indexer
-from src.service.transfers.downloads.clients.torznab import (
+from src.service.transfers.downloads.search_service import (
+    DownloadSearchService,
     TorznabClient,
     TorznabClientError,
 )
-from src.service.transfers.downloads.search_service import DownloadSearchService
 
 TORZNAB_RESPONSE = """
 <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">

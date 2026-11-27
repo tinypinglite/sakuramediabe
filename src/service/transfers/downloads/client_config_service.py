@@ -6,9 +6,8 @@ import time
 from copy import deepcopy
 from typing import Any
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import ensure_unique_name
 from src.model import DownloadClient, DownloadTask, IndexerDownloadClient
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -25,18 +24,17 @@ from src.schema.transfers.downloads import (
     DownloadClientTestRequest,
     DownloadClientUpdateRequest,
 )
+from src.service.helpers import ensure_unique_name
 from src.service.playback.provider_helpers import (
     library_handle_for,
     mask_secret_provider_config,
     merge_preserved_provider_config,
     provider_error,
+    require_library,
     require_media_provider,
     validate_provider_config,
 )
-from src.service.transfers.downloads.common import (
-    require_client,
-    require_library,
-)
+from src.service.transfers.downloads.common import require_client
 
 
 class DownloadClientService:

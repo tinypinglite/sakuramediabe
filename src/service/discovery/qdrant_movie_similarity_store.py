@@ -1,3 +1,5 @@
+"""影片元数据稀疏向量 Qdrant 存储（alias 蓝绿切换 + 写重试）。"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -5,24 +7,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
-from src.config.config import settings
+from src.config.config import register_settings_reload_hook
 
-QdrantClient = None
-models = None
-
-
-def _load_qdrant_module() -> None:
-    """延迟导入 qdrant-client：仅实际访问向量库时才需要，避免 API 进程启动即常驻约 30MB。"""
-    global QdrantClient, models
-    if QdrantClient is not None:
-        return
-    try:
-        from qdrant_client import QdrantClient as client_class
-        from qdrant_client import models as qdrant_models
-    except ImportError:  # pragma: no cover - 依赖缺失时由运行期错误明确暴露。
-        return
-    QdrantClient = client_class
-    models = qdrant_models
+from .qdrant_base import QdrantStoreBase, qdrant_models
 
 
 class MovieSimilarityIndexError(RuntimeError):
@@ -43,11 +30,11 @@ class MovieSimilaritySearchHit:
     score: float
 
 
-class QdrantMovieSimilarityStore:
+class QdrantMovieSimilarityStore(QdrantStoreBase):
     ALIAS_NAME = "movie_metadata_similarity"
     COLLECTION_PREFIX = "movie_metadata_similarity_v1_"
     VECTOR_NAME = "metadata"
-    CLIENT_TIMEOUT_SECONDS = 30
+    _dependency_error_cls = MovieSimilarityUnavailableError
 
     def __init__(
         self,
@@ -56,30 +43,9 @@ class QdrantMovieSimilarityStore:
         api_key: str | None = None,
         client: Any | None = None,
     ) -> None:
-        _load_qdrant_module()
-        self.url = (url or settings.qdrant.url).rstrip("/")
-        self.api_key = api_key if api_key is not None else settings.qdrant.api_key
-        self._client = client
+        super().__init__(url=url, api_key=api_key, client=client)
         # alias 只会被原子替换、不会被删除，就绪状态单调递增，只缓存已就绪。
         self._alias_ready = False
-
-    @staticmethod
-    def _ensure_dependency() -> None:
-        if QdrantClient is None or models is None:
-            raise MovieSimilarityUnavailableError(
-                "qdrant-client is not installed. Please run `uv sync` first."
-            )
-
-    def _get_client(self):
-        if self._client is None:
-            self._ensure_dependency()
-            self._client = QdrantClient(
-                url=self.url,
-                api_key=(self.api_key or None),
-                timeout=self.CLIENT_TIMEOUT_SECONDS,
-                trust_env=False,
-            )
-        return self._client
 
     def get_alias_target(self) -> str | None:
         try:
@@ -112,6 +78,7 @@ class QdrantMovieSimilarityStore:
         ]
 
     def create_collection(self, collection_name: str) -> None:
+        models = qdrant_models()
         try:
             self._get_client().create_collection(
                 collection_name=collection_name,
@@ -137,6 +104,7 @@ class QdrantMovieSimilarityStore:
     ) -> None:
         if not points:
             return
+        models = qdrant_models()
         qdrant_points = [
             models.PointStruct(
                 id=int(movie_id),
@@ -150,11 +118,8 @@ class QdrantMovieSimilarityStore:
             for movie_id, indices, values in points
         ]
         try:
-            self._get_client().upsert(
-                collection_name=collection_name,
-                points=qdrant_points,
-                wait=True,
-            )
+            # 复用基类瞬时断连重试，避免 30w 级重建中途因单次连接抖动整批失败。
+            self._upsert_points(qdrant_points, collection_name=collection_name)
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
 
@@ -169,6 +134,7 @@ class QdrantMovieSimilarityStore:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
 
     def activate_collection(self, collection_name: str) -> str | None:
+        models = qdrant_models()
         old_collection = self.get_alias_target()
         operations = []
         if old_collection is not None:
@@ -213,6 +179,7 @@ class QdrantMovieSimilarityStore:
         if not self.is_ready():
             raise MovieSimilarityIndexNotReadyError("movie similarity index is not ready")
 
+        models = qdrant_models()
         try:
             source_points = self._get_client().retrieve(
                 collection_name=self.ALIAS_NAME,
@@ -252,7 +219,9 @@ class QdrantMovieSimilarityStore:
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
 
-        results = {movie_id: [] for movie_id in unique_source_ids}
+        results: dict[int, list[MovieSimilaritySearchHit]] = {
+            movie_id: [] for movie_id in unique_source_ids
+        }
         for source_movie_id, response in zip(searchable_ids, responses):
             hits = []
             for point in response.points:
@@ -274,3 +243,6 @@ class QdrantMovieSimilarityStore:
 @lru_cache(maxsize=1)
 def get_qdrant_movie_similarity_store() -> QdrantMovieSimilarityStore:
     return QdrantMovieSimilarityStore()
+
+
+register_settings_reload_hook(get_qdrant_movie_similarity_store.cache_clear)

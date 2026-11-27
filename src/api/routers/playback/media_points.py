@@ -11,7 +11,7 @@ from src.schema.playback.media import (
     MediaPointResource,
 )
 from src.service.collections import MomentCollectionService
-from src.service.playback import MediaService
+from src.service.playback import MediaPointService
 
 router = APIRouter(
     tags=["media"],
@@ -21,7 +21,7 @@ router = APIRouter(
 
 @router.delete("/media-points/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_media_point(point_id: int, current_user=Depends(get_current_user)):
-    MediaService.delete_point_by_id(point_id)
+    MediaPointService.delete_point_by_id(point_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -38,7 +38,7 @@ def list_media_points(
     exclude_collection_id: int | None = Query(default=None, ge=1),
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_media_points(
+    return MediaPointService.list_media_points(
         page=page,
         page_size=page_size,
         sort=sort,
@@ -50,7 +50,7 @@ def list_media_points(
 
 @router.post("/media-points", response_model=MediaPointResource)
 def create_media_point(payload: MediaPointCreateRequest, current_user=Depends(get_current_user)):
-    resource, created = MediaService.create_point(payload.media_id, payload)
+    resource, created = MediaPointService.create_point(payload.media_id, payload)
     return JSONResponse(
         status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         content=resource.model_dump(mode="json"),

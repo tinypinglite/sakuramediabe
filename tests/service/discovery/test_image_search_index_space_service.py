@@ -4,15 +4,15 @@ import pytest
 
 from src.api.exception.errors import ApiError
 from src.model import Image, ImageSearchIndexState, Movie, MoviePlotImage
-from src.service.discovery.image_search_index_space_service import (
+from src.service.discovery.image_search_index_service import (
     IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE,
     INDEX_SPACE_STATE_REBUILD_REQUIRED,
     INDEX_SPACE_STATE_UNINITIALIZED,
     ImageSearchIndexRebuildRequiredError,
     ImageSearchIndexSpaceService,
 )
-from src.service.discovery.image_search_service import ImageSearchService
-from src.service.discovery.movie_plot_image_search_service import (
+from src.service.discovery.image_search_service import (
+    ImageSearchService,
     MoviePlotImageSearchService,
 )
 

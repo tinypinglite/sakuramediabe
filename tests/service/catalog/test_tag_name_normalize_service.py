@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from src.model import Movie, MovieTag, Tag
-from src.service.catalog.tag_name_normalize_service import TagNameNormalizeService
+from src.service.catalog.tag_service import TagNameNormalizeService
 
 
 def _reporter():

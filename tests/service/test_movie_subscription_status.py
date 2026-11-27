@@ -305,7 +305,7 @@ def test_status_filter_selects_only_import_failed(client):
 
 def test_search_state_branches_restore_subscription_statuses(client):
     from src.common.runtime_time import utc_now_for_db
-    from src.service.catalog.movie_subscription_search_state_service import (
+    from src.service.catalog.movie_subscription_service import (
         ERROR_CODE_FILTERED_BY_POLICY,
         ERROR_CODE_NO_CANDIDATE,
         STATE_EXHAUSTED,

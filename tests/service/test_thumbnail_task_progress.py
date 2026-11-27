@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import pytest
 
 from src.plugins.provider_protocol import ThumbnailArtifact, ThumbnailGeneration
-from src.service.playback.thumbnails import progress as progress_module
-from src.service.playback.thumbnails import task_service
-from src.service.playback.thumbnails.progress import ThumbnailTaskProgress
-from src.service.playback.thumbnails.task_service import (
+from src.service.playback import media_thumbnail_service as progress_module
+from src.service.playback import media_thumbnail_service as task_service
+from src.service.playback.media_thumbnail_service import (
     MediaThumbnailTaskService,
     ThumbnailGenerationOutcome,
+    ThumbnailTaskProgress,
 )
 
 

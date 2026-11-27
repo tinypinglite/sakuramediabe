@@ -3,7 +3,7 @@ import zipfile
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie
 from src.plugins.provider_protocol import ThumbnailArtifact
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def test_persist_reuses_existing_image_row_for_same_origin(

@@ -27,17 +27,17 @@ from src.schema.transfers.downloads import (
     DownloadTaskResource,
     DownloadTasksQuery,
 )
-from src.service.transfers.downloads.blacklist_service import (
-    DownloadResourceBlacklistService,
-)
 from src.service.transfers.downloads.client_config_service import DownloadClientService
 from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.downloads.resource_hash import MAX_TORRENT_BYTES
 from src.service.transfers.downloads.search_service import DownloadSearchService
-from src.service.transfers.downloads.selection.policy_service import (
+from src.service.transfers.downloads.selection_policy_service import (
     DownloadSelectionPolicyService,
 )
-from src.service.transfers.downloads.task_service import DownloadTaskService
+from src.service.transfers.downloads.source_resolver import MAX_TORRENT_BYTES
+from src.service.transfers.downloads.task_service import (
+    DownloadResourceBlacklistService,
+    DownloadTaskService,
+)
 
 router = APIRouter(tags=["downloads"], dependencies=[Depends(db_deps)])
 

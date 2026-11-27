@@ -1,4 +1,4 @@
-from src.service.catalog.tag_name_map import resolve_tag_name
+from src.service.catalog.tag_service import resolve_tag_name
 
 
 def test_resolve_tag_name_to_simplified_chinese():

@@ -205,7 +205,7 @@ def test_failed_item_retry_restores_source_snapshot(test_db, monkeypatch):
     )
     storage = Storage(source, staged)
     monkeypatch.setattr(
-        "src.service.catalog.movie_metadata_search_service."
+        "src.service.transfers.imports.metadata_search_service."
         "MovieMetadataSearchService.fetch_candidate",
         lambda _candidate_id: nullcontext(
             (SimpleNamespace(movie_number="SNAP-002"), {"plugin_id": "demo"})

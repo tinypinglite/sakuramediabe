@@ -1,12 +1,6 @@
-"""影片图片子系统 service。
+"""影片图片准备、封面切割、显式替换与薄封面维护。"""
 
-从 ``CatalogImportService`` 抽出，专门负责影片/演员图片的下载、封面切割、薄封面解析
-与 Image 记录持久化。本 service 只处理图片，不写 Movie 元数据：薄封面记录由本服务
-持久化并返回，``Movie.thin_cover_image`` 的回写留在编排层（CatalogImportService）。
-
-阅读入口建议从图片任务的构建（``_build_movie_image_tasks``）开始，再看下载、
-薄封面解析（``resolve_thin_cover_*``）和入库 helper（``persist_*``）。
-"""
+from __future__ import annotations
 
 import os
 import re
@@ -27,7 +21,7 @@ from peewee import EXCLUDED
 from PIL import Image as PillowImage
 from PIL import UnidentifiedImageError
 
-from src.common.image_payload import deobfuscate_image_bytes
+from src.common.errors import ImageDownloadError
 from src.common.image_store import read_image_bytes
 from src.common.media_paths import (
     media_image_root_path,
@@ -35,9 +29,12 @@ from src.common.media_paths import (
     normalize_asset_dir_name,
 )
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import backoff_delay
-from src.model import Image, Movie, MoviePlotImage
+from src.model import Image, Movie, MoviePlotImage, get_database
+from src.plugins.image_delivery import resolve_plugin_image_path
 from src.service.catalog.image_cleanup_service import ImageCleanupService
+from src.service.catalog.image_pack_service import MovieAssetPackService
+from src.service.catalog.ownership_gateway import MovieOwnershipGateway
+from src.service.helpers import backoff_delay
 
 GFRIENDS_JSDELIVR_OWNER = "xinxin8816"
 GFRIENDS_JSDELIVR_REPO = "gfriends"
@@ -52,14 +49,29 @@ THIN_COVER_SKIP_NUMBER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\d+[-_]\d+"),
 )
 
+# 只放宿主图片入口确实能解码的格式：HEIC/HEIF 依赖 pillow-heif 注册（图片入口未注册）。
+_EXTENSION_FORMATS: dict[str, frozenset[str]] = {
+    ".jpg": frozenset({"JPEG", "MPO"}),
+    ".jpeg": frozenset({"JPEG", "MPO"}),
+    ".png": frozenset({"PNG"}),
+    ".webp": frozenset({"WEBP"}),
+    ".gif": frozenset({"GIF"}),
+    ".avif": frozenset({"AVIF"}),
+}
+
+
+class _ImageWriteConflict(Exception):
+    """owner 或 revision 不匹配，事务整体回滚。"""
+
 
 def should_skip_thin_cover_crop(movie_number: str) -> bool:
     number = (movie_number or "").strip()
     return any(pattern.match(number) for pattern in THIN_COVER_SKIP_NUMBER_PATTERNS)
 
 
-class ImageDownloadError(Exception):
-    pass
+def _movie_asset_dir(movie_number: str):
+    """影片图片目录（相对图片根），封面/剧照/薄封面与资产包同层。"""
+    return movie_asset_relative_dir(normalize_asset_dir_name(movie_number))
 
 
 @dataclass
@@ -86,22 +98,38 @@ class ThinCoverResolution:
 
 
 class MovieImageService:
-    """影片图片下载、封面切割与 Image 记录持久化。"""
+    """影片图片落盘、封面切割、GFriends 头像下载与 Image 记录持久化。"""
 
-    # 图片下载重试次数
     IMAGE_DOWNLOAD_MAX_RETRIES = 6
-    # 图片下载超时秒数
     IMAGE_DOWNLOAD_TIMEOUT_SECONDS = 30
 
     def __init__(self, image_downloader: Callable[[str, Path], None] | None = None):
-        # http_client 急切构造：下载单测会在实例上 monkeypatch http_client.request，
-        # 懒建会让 patch 定位不到真正发请求的 client。
-        # 不显式关闭 trust_env：未配置代理时直连；容器层配置 HTTP_PROXY/NO_PROXY
-        # 环境变量时跟随部署方分流，与 metadata 链路保持一致。
-        self.http_client = httpx.Client(
-            timeout=self.IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
-        )
+        self._http_client: httpx.Client | None = None
         self.image_downloader = image_downloader or self._download_image
+
+    @property
+    def http_client(self) -> httpx.Client:
+        """懒建 HTTP 客户端：纯本地图片流程不打开连接池，需要下载时再初始化。"""
+        if self._http_client is None:
+            self._http_client = httpx.Client(
+                timeout=self.IMAGE_DOWNLOAD_TIMEOUT_SECONDS
+            )
+        return self._http_client
+
+    @http_client.setter
+    def http_client(self, client: httpx.Client | None) -> None:
+        self._http_client = client
+
+    def close(self) -> None:
+        if self._http_client is not None:
+            self._http_client.close()
+            self._http_client = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
 
     @staticmethod
     def _normalize_image_extension(raw_extension: str | None) -> str:
@@ -119,7 +147,6 @@ class MovieImageService:
         """按列汇总横向 Sobel 梯度；等价于 cv2.Sobel(..., 1, 0, ksize=3)。"""
         import numpy as np
 
-        # 用 reflect 边界对应 OpenCV 默认的 BORDER_REFLECT_101，边缘列不重复。
         padded = np.pad(gray, 1, mode="reflect")
         sobel = (
             padded[:-2, 2:]
@@ -153,12 +180,10 @@ class MovieImageService:
             return -1, -1
         left_distance = abs(center_x - left_point)
         right_distance = abs(right_point - center_x)
-        # 仅接受左右分割点近似对称，或右侧分割点接近既有经验值的位置。
         if abs(left_distance - right_distance) < 10 or abs(right_distance - 20) < 10:
             return left_point, right_point
         crop_aspect_ratio = (width - right_point) / height if height > 0 else 0
         right_edge_strength = float(column_gradient[right_point])
-        # 旧规则失败后，仅对裁出区域仍像竖封面的强边缘切点做保守增强，避免普通横图被固定比例误切。
         wide_spine_matched = (
             12 <= right_distance <= center_range
             and 0.45 <= crop_aspect_ratio <= 0.85
@@ -179,19 +204,11 @@ class MovieImageService:
         return left_point, right_point
 
     @classmethod
-    def _split_image(cls, image_bytes: bytes, output_image_path: Path, center_range: int = 100) -> bool:
-        try:
-            import numpy  # noqa: F401
-        except ImportError:
-            logger.warning(
-                "Thin cover split skipped because numpy is unavailable output={}",
-                str(output_image_path),
-            )
-            return False
-
+    def _split_image(
+        cls, image_bytes: bytes, output_image_path: Path, center_range: int = 100
+    ) -> bool:
         try:
             with PillowImage.open(BytesIO(image_bytes)) as source:
-                # 与 cv2.IMREAD_COLOR 对齐：统一三通道 RGB，丢弃 alpha。
                 image = source.convert("RGB")
         except (UnidentifiedImageError, OSError):
             logger.warning(
@@ -200,7 +217,9 @@ class MovieImageService:
             )
             return False
         try:
-            left_point, right_point = cls._detect_split_points(image, center_range=center_range)
+            left_point, right_point = cls._detect_split_points(
+                image, center_range=center_range
+            )
         except Exception as exc:
             logger.warning(
                 "Thin cover split point detection failed output={} detail={}",
@@ -214,10 +233,11 @@ class MovieImageService:
         output_image_path.parent.mkdir(parents=True, exist_ok=True)
         width, height = image.size
         cropped = image.crop((right_point, 0, width, height))
-        save_kwargs = {}
-        if output_image_path.suffix.lower() in {".jpg", ".jpeg", ".webp"}:
-            # cv2.imwrite 的 JPEG 默认质量是 95，这里保持一致，避免生成图质量突然变差。
-            save_kwargs["quality"] = 95
+        save_kwargs = (
+            {"quality": 95}
+            if output_image_path.suffix.lower() in {".jpg", ".jpeg", ".webp"}
+            else {}
+        )
         try:
             cropped.save(output_image_path, **save_kwargs)
         except (OSError, ValueError) as exc:
@@ -242,64 +262,20 @@ class MovieImageService:
     def _build_generated_thin_cover_task(
         self, movie_number: str, extension: str, *, token: str | None = None
     ) -> ImagePersistTask:
-        safe_owner_key = normalize_asset_dir_name(movie_number)
         normalized_extension = self._normalize_image_extension(extension)
-        # 图片路径必须不可变：显式替换场景带 token 生成新文件名，避免客户端长缓存吃旧图。
         suffix = f"-{token}" if token else ""
         relative_path = (
-            movie_asset_relative_dir(safe_owner_key)
-            / f"thin-cover{suffix}{normalized_extension}"
+            _movie_asset_dir(movie_number) / f"thin-cover{suffix}{normalized_extension}"
         ).as_posix()
-        absolute_path = media_image_root_path() / relative_path
         return ImagePersistTask(
             image_type="thin_cover",
             image_url="",
             relative_path=relative_path,
-            absolute_path=absolute_path,
+            absolute_path=media_image_root_path() / relative_path,
         )
-
-    def _generate_thin_cover_task_from_cover(
-        self,
-        movie_number: str,
-        cover_bytes: bytes,
-        extension: str,
-        *,
-        token: str | None = None,
-    ) -> ImagePersistTask | None:
-        thin_cover_task = self._build_generated_thin_cover_task(
-            movie_number, extension, token=token
-        )
-        if self._split_image(cover_bytes, thin_cover_task.absolute_path):
-            return thin_cover_task
-        try:
-            thin_cover_task.absolute_path.unlink()
-        except FileNotFoundError:
-            pass
-        return None
-
-    def _generate_prepared_thin_cover_from_cover(
-        self,
-        movie_number: str,
-        cover_bytes: bytes,
-        extension: str,
-        temp_root: Path,
-    ) -> tuple[ImagePersistTask, PreparedImageFile] | None:
-        thin_cover_task = self._build_generated_thin_cover_task(movie_number, extension)
-        prepared_file = PreparedImageFile(
-            image_task=thin_cover_task,
-            temp_path=temp_root / thin_cover_task.relative_path,
-            temp_root=temp_root,
-        )
-        if self._split_image(cover_bytes, prepared_file.temp_path):
-            return thin_cover_task, prepared_file
-        try:
-            prepared_file.temp_path.unlink()
-        except FileNotFoundError:
-            pass
-        return None
 
     def _select_portrait_plot_index(self, plot_items: list[tuple[int, bytes]]) -> int | None:
-        # 业务约定只允许前两张剧情图参与竖封面回退，后续剧情图不再参与判定。
+        # 业务约定只允许前两张剧情图参与竖封面回退。
         for plot_index, plot_bytes in plot_items[:2]:
             if self._is_portrait_image(plot_bytes):
                 return plot_index
@@ -312,27 +288,35 @@ class MovieImageService:
         plot_tasks: list[ImagePersistTask],
         prepared_files: list[PreparedImageFile],
     ) -> ThinCoverResolution:
-        prepared_by_relative_path = {prepared_file.image_task.relative_path: prepared_file for prepared_file in prepared_files}
+        prepared_by_relative_path = {
+            item.image_task.relative_path: item for item in prepared_files
+        }
         if cover_task is not None and not should_skip_thin_cover_crop(movie_number):
             prepared_cover = prepared_by_relative_path.get(cover_task.relative_path)
             if prepared_cover is not None:
-                generated = self._generate_prepared_thin_cover_from_cover(
-                    movie_number,
-                    prepared_cover.temp_path.read_bytes(),
-                    Path(cover_task.relative_path).suffix,
-                    prepared_cover.temp_root,
+                thin_task = self._build_generated_thin_cover_task(
+                    movie_number, Path(cover_task.relative_path).suffix
                 )
-                if generated is not None:
-                    thin_cover_task, thin_cover_prepared_file = generated
+                temp_path = prepared_cover.temp_root / thin_task.relative_path
+                if self._split_image(prepared_cover.temp_path.read_bytes(), temp_path):
                     return ThinCoverResolution(
-                        generated_task=thin_cover_task,
-                        generated_prepared_file=thin_cover_prepared_file,
+                        generated_task=thin_task,
+                        generated_prepared_file=PreparedImageFile(
+                            image_task=thin_task,
+                            temp_path=temp_path,
+                            temp_root=prepared_cover.temp_root,
+                        ),
                     )
+                temp_path.unlink(missing_ok=True)
         selected_plot_index = self._select_portrait_plot_index(
             [
-                (int(plot_task.plot_index), prepared_by_relative_path[plot_task.relative_path].temp_path.read_bytes())
+                (
+                    int(plot_task.plot_index),
+                    prepared_by_relative_path[plot_task.relative_path].temp_path.read_bytes(),
+                )
                 for plot_task in plot_tasks
-                if plot_task.plot_index is not None and plot_task.relative_path in prepared_by_relative_path
+                if plot_task.plot_index is not None
+                and plot_task.relative_path in prepared_by_relative_path
             ]
         )
         return ThinCoverResolution(selected_plot_index=selected_plot_index)
@@ -351,24 +335,17 @@ class MovieImageService:
             except FileNotFoundError:
                 cover_bytes = None
             if cover_bytes is not None:
-                thin_cover_task = self._generate_thin_cover_task_from_cover(
-                    movie.movie_number,
-                    cover_bytes,
-                    Path(cover_image.origin).suffix,
-                    token=token,
+                thin_task = self._build_generated_thin_cover_task(
+                    movie.movie_number, Path(cover_image.origin).suffix, token=token
                 )
-                if thin_cover_task is not None:
-                    return ThinCoverResolution(generated_task=thin_cover_task)
+                if self._split_image(cover_bytes, thin_task.absolute_path):
+                    return ThinCoverResolution(generated_task=thin_task)
+                thin_task.absolute_path.unlink(missing_ok=True)
         return self.resolve_thin_cover_from_plot_images(plot_links)
 
     def resolve_thin_cover_from_plot_images(
         self, plot_links: list[MoviePlotImage]
     ) -> ThinCoverResolution:
-        """只按现有剧情图回退薄封面，不读封面文件。
-
-        供“封面换图后切不出书脊”的调用方使用：此时不能再读旧封面（可能正是被替换
-        掉的那张），只能按剧情图回退，否则会把已有薄封面清空。
-        """
         plot_items: list[tuple[int, bytes]] = []
         for plot_index, plot_link in enumerate(plot_links):
             try:
@@ -383,16 +360,9 @@ class MovieImageService:
         self,
         resolution: ThinCoverResolution,
         plot_images_by_index: dict[int, Image],
-        *,
-        refreshed: bool,
     ) -> Image | None:
-        """把薄封面解析结果持久化成 Image 记录并返回；不写 Movie，由编排层回写。"""
         if resolution.generated_task is not None:
-            return (
-                self.persist_refreshed_image_record(resolution.generated_task)
-                if refreshed
-                else self.persist_prepared_image(resolution.generated_task)
-            )
+            return self.persist_prepared_image(resolution.generated_task)
         if resolution.selected_plot_index is not None:
             return plot_images_by_index.get(resolution.selected_plot_index)
         return None
@@ -400,7 +370,6 @@ class MovieImageService:
     def _build_movie_image_tasks(
         self, movie_number: str, cover_image_url: str | None, plot_urls: list[str]
     ) -> tuple[ImagePersistTask | None, list[ImagePersistTask]]:
-        """统一生成影片封面和剧照的本地落盘任务。"""
         cover_task = self._build_image_task(
             owner_type="movie_cover",
             owner_key=movie_number,
@@ -425,13 +394,7 @@ class MovieImageService:
         image_url: str | None,
         plot_index: int | None = None,
     ) -> ImagePersistTask | None:
-        """把远端图片 URL 解析成稳定的本地相对路径和绝对路径。"""
         if not image_url:
-            logger.debug(
-                "Persist image skipped because url is empty owner_type={} owner_key={}",
-                owner_type,
-                owner_key,
-            )
             return None
 
         safe_owner_key = normalize_asset_dir_name(owner_key)
@@ -450,7 +413,6 @@ class MovieImageService:
         elif owner_type == "movie_plot":
             if plot_index is None:
                 raise ValueError("plot_index is required for movie plot images")
-            # 剧照与 cover/thin-cover 同层平铺，避免 30w 规模下多出 30w 个空 plots/ 中间目录。
             relative_path = (
                 movie_asset_relative_dir(safe_owner_key) / f"plot-{plot_index}{extension}"
             ).as_posix()
@@ -458,77 +420,58 @@ class MovieImageService:
         else:
             raise ValueError(f"unsupported owner_type: {owner_type}")
 
-        absolute_path = media_image_root_path() / relative_path
         return ImagePersistTask(
             image_type=image_type,
             image_url=image_url,
             relative_path=relative_path,
-            absolute_path=absolute_path,
+            absolute_path=media_image_root_path() / relative_path,
             plot_index=plot_index,
         )
 
     @staticmethod
     def _source_image_extension(image_url: str) -> str:
-        """本地交付路径按真实文件名取后缀；远端 URL 走 urlparse，避免 query 干扰。"""
         if "://" not in image_url:
             return Path(image_url).suffix
         return Path(urlparse(image_url).path).suffix
-
-    def collect_image_tasks(
-        self,
-        cover_task: ImagePersistTask | None,
-        plot_tasks: list[ImagePersistTask],
-    ) -> list[ImagePersistTask]:
-        tasks: list[ImagePersistTask] = []
-        seen_relative_paths: set[str] = set()
-        for image_task in [cover_task, *plot_tasks]:
-            if image_task is None or image_task.relative_path in seen_relative_paths:
-                continue
-            seen_relative_paths.add(image_task.relative_path)
-            tasks.append(image_task)
-        return tasks
 
     def finalize_prepared_image_files(self, prepared_files: list[PreparedImageFile]) -> None:
         for prepared_file in prepared_files:
             final_path = prepared_file.image_task.absolute_path
             final_path.parent.mkdir(parents=True, exist_ok=True)
             os.replace(prepared_file.temp_path, final_path)
-
         for temp_root in {prepared_file.temp_root for prepared_file in prepared_files}:
             shutil.rmtree(temp_root, ignore_errors=True)
 
     @contextmanager
     def prepare_metadata_images(
         self,
-        movie_number,
-        cover,
-        plots,
+        movie_number: str,
+        cover: str | None,
+        plots: Sequence[str],
         *,
-        local=False,
-        generate_thin_cover=True,
+        generate_thin_cover: bool = True,
     ):
-        """补缺与补录的新图独立落盘，调用方事务只切换已经存在的文件。
-
-        ``generate_thin_cover=False`` 供"显式替换后重算薄封面"的调用方使用：
-        薄封面需要在新引用落库之后再计算，这里跳过可省一次无效切割。
-        """
+        """将插件交付的本地封面/剧照带随机 token 独立落盘；未落库时自动回收。"""
         cover_task, plot_tasks = self._build_movie_image_tasks(
             movie_number, cover, list(dict.fromkeys(plots))
         )
-        tasks = self.collect_image_tasks(cover_task, plot_tasks)
+        tasks: list[ImagePersistTask] = []
+        seen_paths: set[str] = set()
+        for task in [cover_task, *plot_tasks]:
+            if task is not None and task.relative_path not in seen_paths:
+                seen_paths.add(task.relative_path)
+                tasks.append(task)
+
         root = media_image_root_path()
         root.mkdir(parents=True, exist_ok=True)
         temp_root = Path(tempfile.mkdtemp(prefix="metadata-", dir=root))
-        prepared = []
-        final_paths = []
+        prepared: list[PreparedImageFile] = []
+        final_paths: list[str] = []
         try:
             for task in tasks:
                 path = temp_root / task.relative_path
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if local:
-                    shutil.copyfile(task.image_url, path)
-                else:
-                    self.image_downloader(task.image_url, path)
+                shutil.copyfile(task.image_url, path)
                 with PillowImage.open(path) as image:
                     image.load()
                 prepared.append(PreparedImageFile(task, path, temp_root))
@@ -548,21 +491,22 @@ class MovieImageService:
                 item.image_task.absolute_path = root / relative
                 final_paths.append(relative.as_posix())
             self.finalize_prepared_image_files(prepared)
-            yield cover_task, plot_tasks, {}, thin
+            yield cover_task, plot_tasks, thin
         finally:
             shutil.rmtree(temp_root, ignore_errors=True)
-            # 事务回滚或并发查重跳过时，不留下本次未使用的目标图片。
-            # 查询失败时保留文件，避免把提交状态不明的图片删掉。
-            try:
-                used = {
-                    item.origin
-                    for item in Image.select(Image.origin).where(
-                        Image.origin.in_(final_paths)
+            if final_paths:
+                try:
+                    used = {
+                        item.origin
+                        for item in Image.select(Image.origin).where(
+                            Image.origin.in_(final_paths)
+                        )
+                    }
+                    ImageCleanupService.delete_obsolete_image_files(
+                        set(final_paths) - used
                     )
-                }
-                self.delete_obsolete_image_files(set(final_paths) - used)
-            except Exception as exc:
-                logger.warning("元数据未引用图片清理失败 detail={}", exc)
+                except Exception as exc:
+                    logger.warning("元数据未引用图片清理失败 detail={}", exc)
 
     def persist_image(
         self,
@@ -571,7 +515,7 @@ class MovieImageService:
         image_url: str | None,
         plot_index: int | None = None,
     ) -> Image | None:
-        """为单张图片执行“准备路径 -> 下载文件 -> upsert 图片记录”三步。"""
+        """为单张远端图片（GFriends 头像）执行下载并 upsert 图片记录。"""
         image_task = self._build_image_task(
             owner_type=owner_type,
             owner_key=owner_key,
@@ -580,20 +524,14 @@ class MovieImageService:
         )
         if image_task is None:
             return None
-
         image_task.absolute_path.parent.mkdir(parents=True, exist_ok=True)
         if not image_task.absolute_path.exists():
-            logger.debug("Persist image downloading url={} target={}", image_task.image_url, str(image_task.absolute_path))
             self.image_downloader(image_task.image_url, image_task.absolute_path)
-        else:
-            logger.debug("Persist image reused local file path={}", str(image_task.absolute_path))
-
         return self.persist_prepared_image(image_task)
 
     def persist_prepared_image(self, image_task: ImagePersistTask | None) -> Image | None:
         if image_task is None:
             return None
-        # 非致命图片下载失败时不会落地文件，这里直接跳过数据库记录，避免脏路径。
         if not image_task.absolute_path.exists():
             logger.warning(
                 "Persist image skipped because local file is missing image_type={} url={} target={}",
@@ -602,17 +540,13 @@ class MovieImageService:
                 str(image_task.absolute_path),
             )
             return None
-        return self._upsert_image_record(image_task.relative_path)
+        return self._upsert_image_records([image_task.relative_path])[
+            image_task.relative_path
+        ]
 
     def persist_prepared_images(
-        self,
-        image_tasks: Iterable[ImagePersistTask | None],
+        self, image_tasks: Iterable[ImagePersistTask | None]
     ) -> dict[str, Image]:
-        """``persist_prepared_image`` 的批量版：一次 upsert 落库整批已下载图片。
-
-        返回 ``relative_path -> Image``；本地文件缺失的任务与单张版一样跳过并告警，
-        因此调用方需按 ``relative_path`` 取值并处理 None。
-        """
         persistable_paths: list[str] = []
         for image_task in image_tasks:
             if image_task is None:
@@ -628,49 +562,16 @@ class MovieImageService:
             persistable_paths.append(image_task.relative_path)
         return self._upsert_image_records(persistable_paths)
 
-    def persist_refreshed_image_record(self, image_task: ImagePersistTask | None) -> Image | None:
-        if image_task is None:
-            return None
-        # 严格刷新场景的新图片还在临时目录中，事务内只需要先切换到目标相对路径。
-        return self._upsert_image_record(image_task.relative_path)
-
-    def persist_refreshed_image_records(
-        self,
-        image_tasks: Iterable[ImagePersistTask | None],
-    ) -> dict[str, Image]:
-        """``persist_refreshed_image_record`` 的批量版，返回 ``relative_path -> Image``。
-
-        严格刷新场景文件还在临时目录，不做落地校验，直接整批切换到目标相对路径。
-        """
-        return self._upsert_image_records(
-            [image_task.relative_path for image_task in image_tasks if image_task is not None]
-        )
-
-    def _upsert_image_record(self, relative_path: str) -> Image:
-        """确保同一路径只存在一条 Image 记录。"""
-        return self._upsert_image_records([relative_path])[relative_path]
-
     @staticmethod
     def _upsert_image_records(relative_paths: Sequence[str]) -> dict[str, Image]:
-        """批量 upsert 图片记录，返回 ``relative_path -> Image`` 映射。
-
-        单条 ``INSERT ... ON CONFLICT (origin) DO UPDATE ... RETURNING`` 覆盖全部路径：
-        - 相比逐行 ``get_or_none`` + ``create``，往返次数从 2N 降到 1；
-        - ``DO UPDATE`` 而非 ``DO NOTHING``，既保证冲突行也出现在 RETURNING 结果里，
-          又顺带刷新 ``updated_at``；
-        - 单语句天然规避原实现 get_or_none 与 create 之间的并发窗口（唯一约束冲突）。
-        """
+        """单条 INSERT ... ON CONFLICT DO UPDATE ... RETURNING 批量落库 Image。"""
         unique_paths = list(dict.fromkeys(path for path in relative_paths if path))
         if not unique_paths:
             return {}
 
         now = utc_now_for_db()
         rows = [
-            {
-                Image.origin: path,
-                Image.created_at: now,
-                Image.updated_at: now,
-            }
+            {Image.origin: path, Image.created_at: now, Image.updated_at: now}
             for path in unique_paths
         ]
         query = (
@@ -681,26 +582,15 @@ class MovieImageService:
             )
             .returning(Image)
         )
-        images_by_path = {image.origin: image for image in query.execute()}
-        logger.debug(
-            "Persist image upserted batch requested={} returned={}",
-            len(unique_paths),
-            len(images_by_path),
-        )
-        return images_by_path
-
-    def delete_image_record_if_unused(self, image: Image) -> set[str]:
-        return ImageCleanupService.delete_image_record_if_unused(image)
-
-    @classmethod
-    def delete_obsolete_image_files(cls, relative_paths: set[str]) -> None:
-        ImageCleanupService.delete_obsolete_image_files(relative_paths)
+        return {image.origin: image for image in query.execute()}
 
     def _download_image(self, image_url: str, target_path: Path) -> None:
-        """下载单张图片并带有限次重试；失败时抛 ImageDownloadError。"""
+        """下载单张远端图片（含 GFriends jsDelivr → GitHub raw 403 回退）并校验解码。"""
         if target_path.exists():
             try:
-                self._validate_image_file(target_path)
+                with PillowImage.open(target_path) as image:
+                    image.load()
+                return
             except Exception as exc:
                 logger.warning(
                     "Existing image is invalid; downloading again path={} detail={}",
@@ -708,29 +598,13 @@ class MovieImageService:
                     exc,
                 )
                 target_path.unlink(missing_ok=True)
-            else:
-                logger.debug(
-                    "Import image download skipped because local file exists path={}",
-                    str(target_path),
-                )
-                return
 
         fallback_url = self._gfriends_raw_fallback_url(image_url)
         fallback_attempted = False
         last_error: Exception | None = None
         for attempt in range(1, self.IMAGE_DOWNLOAD_MAX_RETRIES + 1):
-            request_url = (
-                self._cache_busted_image_url(image_url) if attempt > 1 else image_url
-            )
-            logger.debug(
-                "Import image download start url={} target={} attempt={}/{}",
-                request_url,
-                str(target_path),
-                attempt,
-                self.IMAGE_DOWNLOAD_MAX_RETRIES,
-            )
             try:
-                response = self.http_client.request("GET", request_url)
+                response = self.http_client.request("GET", image_url)
                 if (
                     response.status_code == 403
                     and fallback_url
@@ -738,31 +612,18 @@ class MovieImageService:
                 ):
                     fallback_attempted = True
                     logger.warning(
-                        "Import image download got 403; retrying once via GitHub raw "
-                        "url={} fallback={} target={}",
-                        request_url,
+                        "Import image download got 403; retrying once via GitHub raw url={} fallback={}",
+                        image_url,
                         fallback_url,
-                        str(target_path),
                     )
                     try:
-                        fallback_response = self.http_client.request(
-                            "GET", fallback_url
-                        )
+                        fallback_response = self.http_client.request("GET", fallback_url)
                         if fallback_response.status_code != 200:
                             raise ImageDownloadError(
-                                "fallback_unexpected_status_code:"
-                                f"{fallback_response.status_code}"
+                                f"fallback_unexpected_status_code:{fallback_response.status_code}"
                             )
-                        content = deobfuscate_image_bytes(fallback_response.content)
-                        self._validate_image_bytes(content)
-                        target_path.write_bytes(content)
-                        logger.debug(
-                            "Import image download success via fallback url={} "
-                            "target={} size_bytes={}",
-                            fallback_url,
-                            str(target_path),
-                            len(content),
-                        )
+                        self._validate_image_bytes(fallback_response.content)
+                        target_path.write_bytes(fallback_response.content)
                         return
                     except (httpx.HTTPError, ImageDownloadError) as fallback_exc:
                         last_error = fallback_exc
@@ -774,26 +635,17 @@ class MovieImageService:
                         )
                         break
                 if response.status_code != 200:
-                    raise ImageDownloadError(f"unexpected_status_code:{response.status_code}")
-
-                # JavDB app CDN 返回单字节 XOR 混淆字节，这里统一还原；
-                # 其余来源的明文图片原样返回。
-                content = deobfuscate_image_bytes(response.content)
-                self._validate_image_bytes(content)
-                target_path.write_bytes(content)
-                logger.debug(
-                    "Import image download success url={} target={} size_bytes={} attempt={}",
-                    request_url,
-                    str(target_path),
-                    len(content),
-                    attempt,
-                )
+                    raise ImageDownloadError(
+                        f"unexpected_status_code:{response.status_code}"
+                    )
+                self._validate_image_bytes(response.content)
+                target_path.write_bytes(response.content)
                 return
             except (httpx.HTTPError, ImageDownloadError) as exc:
                 last_error = exc
                 logger.warning(
                     "Import image download failed url={} target={} attempt={}/{} detail={}",
-                    request_url,
+                    image_url,
                     str(target_path),
                     attempt,
                     self.IMAGE_DOWNLOAD_MAX_RETRIES,
@@ -821,11 +673,8 @@ class MovieImageService:
             )
         ):
             return None
-
-        ref = "HEAD"
         repo_segment = path_parts[3]
-        if "@" in repo_segment:
-            ref = repo_segment.split("@", 1)[1]
+        ref = repo_segment.split("@", 1)[1] if "@" in repo_segment else "HEAD"
         if not ref:
             return None
         relative_path = "/".join(path_parts[4:])
@@ -833,10 +682,7 @@ class MovieImageService:
             (
                 "https",
                 GFRIENDS_RAW_HOST,
-                (
-                    f"/{GFRIENDS_JSDELIVR_OWNER}/{GFRIENDS_JSDELIVR_REPO}/"
-                    f"{ref}/{relative_path}"
-                ),
+                f"/{GFRIENDS_JSDELIVR_OWNER}/{GFRIENDS_JSDELIVR_REPO}/{ref}/{relative_path}",
                 parsed.params,
                 parsed.query,
                 parsed.fragment,
@@ -851,16 +697,269 @@ class MovieImageService:
         except Exception as exc:
             raise ImageDownloadError(f"invalid_image:{exc}") from exc
 
-    @staticmethod
-    def _validate_image_file(path: Path) -> None:
-        with PillowImage.open(path) as image:
-            image.load()
+
+def delete_plot_image_vectors(plot_image_ids: list[int]) -> None:
+    """删除被替换剧照的图搜向量；未启用图搜或删除失败只告警，不影响主流程。"""
+    if not plot_image_ids:
+        return
+    try:
+        from src.config.optional_services import image_search_enabled
+        from src.service.discovery.qdrant_plot_image_store import (
+            get_qdrant_plot_image_store,
+        )
+
+        if image_search_enabled():
+            get_qdrant_plot_image_store().delete_by_plot_image_ids(plot_image_ids)
+    except Exception as exc:
+        logger.warning(
+            "Delete plot image vectors failed count={} detail={}",
+            len(plot_image_ids),
+            exc,
+        )
+
+
+def apply_thin_cover_resolution(
+    image_service: MovieImageService,
+    movie: Movie,
+    old_thin_cover_image: Image | None,
+    resolution: ThinCoverResolution,
+    plot_images_by_index: dict[int, Image],
+) -> set[str]:
+    """持久化薄封面解析结果并回写 Movie 引用；返回待清理的旧图路径。"""
+    new_thin_cover_image = image_service.resolve_persisted_thin_cover_image(
+        resolution, plot_images_by_index
+    )
+    movie.thin_cover_image = new_thin_cover_image
+    movie.save(only=[Movie.thin_cover_image])
+    if old_thin_cover_image is None:
+        return set()
+    if (
+        new_thin_cover_image is not None
+        and old_thin_cover_image.id == new_thin_cover_image.id
+    ):
+        return set()
+    return ImageCleanupService.delete_image_record_if_unused(old_thin_cover_image)
+
+
+def refresh_movie_thin_cover(
+    movie_id: int,
+    image_service: MovieImageService,
+    *,
+    token: str | None = None,
+    rebuild_asset_pack: bool = True,
+) -> bool:
+    """基于已落盘封面/剧照重算薄封面并清理旧图；返回重算后是否存在薄封面。"""
+    obsolete_paths: set[str] = set()
+    with get_database().atomic():
+        movie = Movie.select().where(Movie.id == movie_id).for_update().get()
+        old_thin_cover_image = movie.thin_cover_image
+        plot_links = list(
+            MoviePlotImage.select(MoviePlotImage, Image)
+            .join(Image)
+            .where(MoviePlotImage.movie == movie)
+            .order_by(MoviePlotImage.id)
+        )
+        resolution = image_service.resolve_thin_cover_from_existing_movie(
+            movie, plot_links, token=token
+        )
+        if (
+            resolution.generated_task is None
+            and resolution.selected_plot_index is None
+            and old_thin_cover_image is None
+        ):
+            return False
+        obsolete_paths.update(
+            apply_thin_cover_resolution(
+                image_service,
+                movie,
+                old_thin_cover_image,
+                resolution,
+                {index: link.image for index, link in enumerate(plot_links)},
+            )
+        )
+        movie_number = movie.movie_number
+    ImageCleanupService.delete_obsolete_image_files(obsolete_paths)
+    if rebuild_asset_pack:
+        MovieAssetPackService.rebuild_movie_asset_pack(_movie_asset_dir(movie_number))
+    return Movie.get_by_id(movie_id).thin_cover_image_id is not None
+
+
+class MovieImageWriteService:
+    """插件显式写封面/剧照的唯一入口；图片路径必须来自插件自己的 data/ 目录。"""
+
+    def __init__(self, image_service: MovieImageService | None = None):
+        self.image_service = image_service or MovieImageService()
 
     @staticmethod
-    def _cache_busted_image_url(image_url: str) -> str:
-        """重试 app CDN 时绕开已损坏的缓存副本；其他来源保持 URL 不变。"""
-        parsed = urlparse(image_url)
-        if parsed.hostname != "tp.spfcas.com":
-            return image_url
-        query = f"{parsed.query}&v={uuid4().hex}" if parsed.query else f"v={uuid4().hex}"
-        return parsed._replace(query=query).geturl()
+    def _validated_source_path(plugin_id: str, image_path: str) -> str:
+        path = resolve_plugin_image_path(plugin_id, image_path)
+        expected_formats = _EXTENSION_FORMATS.get(path.suffix.lower())
+        if expected_formats is None:
+            raise ValueError(
+                "图片扩展名必须是 " + " / ".join(sorted(_EXTENSION_FORMATS))
+            )
+        try:
+            with PillowImage.open(path) as image:
+                image.load()
+                detected = image.format
+        except (OSError, UnidentifiedImageError, PillowImage.DecompressionBombError) as exc:
+            raise ValueError("图片文件无法解析") from exc
+        if detected not in expected_formats:
+            raise ValueError("图片扩展名与实际图片格式不一致")
+        return str(path)
+
+    def set_cover(
+        self,
+        movie_id: int,
+        plugin_id: str,
+        image_path: str,
+        expected_revision: int,
+    ) -> bool:
+        """用插件交付的图片替换封面并取得 owner；冲突或版本不符返回 False。"""
+        movie = Movie.get_or_none(Movie.id == movie_id)
+        if movie is None:
+            return False
+        source_path = self._validated_source_path(plugin_id, image_path)
+        obsolete_paths: set[str] = set()
+        with self.image_service.prepare_metadata_images(
+            movie.movie_number,
+            source_path,
+            [],
+            generate_thin_cover=False,
+        ) as (cover_task, _plot_tasks, _thin):
+            if cover_task is None:
+                return False
+            try:
+                with get_database().atomic():
+                    locked = (
+                        Movie.select().where(Movie.id == movie_id).for_update().get()
+                    )
+                    old_cover = locked.cover_image
+                    new_cover = self.image_service.persist_prepared_image(cover_task)
+                    if new_cover is None or not MovieOwnershipGateway.replace_cover_image(
+                        movie_id, plugin_id, new_cover.id, expected_revision
+                    ):
+                        raise _ImageWriteConflict()
+            except _ImageWriteConflict:
+                return False
+            if old_cover is not None and old_cover.id != new_cover.id:
+                obsolete_paths = ImageCleanupService.delete_image_record_if_unused(
+                    old_cover
+                )
+        ImageCleanupService.delete_obsolete_image_files(obsolete_paths)
+        refresh_movie_thin_cover(
+            movie_id, self.image_service, token=uuid4().hex, rebuild_asset_pack=False
+        )
+        MovieAssetPackService.rebuild_movie_asset_pack(
+            _movie_asset_dir(movie.movie_number)
+        )
+        return True
+
+    def set_plot_images(
+        self,
+        movie_id: int,
+        plugin_id: str,
+        image_paths: list[str],
+        expected_revision: int,
+    ) -> bool:
+        """整组替换剧照并取得 owner；传空列表表示清空剧照。"""
+        if isinstance(image_paths, (str, bytes)) or image_paths is None:
+            raise ValueError("image_paths 必须是图片路径序列")
+        movie = Movie.get_or_none(Movie.id == movie_id)
+        if movie is None:
+            return False
+        source_paths = [
+            self._validated_source_path(plugin_id, path) for path in image_paths
+        ]
+        if not source_paths:
+            return self._replace_plot_images(movie, plugin_id, [], expected_revision)
+        with self.image_service.prepare_metadata_images(
+            movie.movie_number,
+            None,
+            source_paths,
+            generate_thin_cover=False,
+        ) as (_cover_task, plot_tasks, _thin):
+            return self._replace_plot_images(
+                movie, plugin_id, plot_tasks, expected_revision
+            )
+
+    def _replace_plot_images(
+        self,
+        movie: Movie,
+        plugin_id: str,
+        plot_tasks,
+        expected_revision: int,
+    ) -> bool:
+        obsolete_images: list[Image] = []
+        old_plot_image_ids: list[int] = []
+        try:
+            with get_database().atomic():
+                locked_movie = (
+                    Movie.select().where(Movie.id == movie.id).for_update().get()
+                )
+                if not MovieOwnershipGateway.take_plot_images_ownership(
+                    movie.id, plugin_id, expected_revision
+                ):
+                    raise _ImageWriteConflict()
+                old_links = list(
+                    MoviePlotImage.select().where(MoviePlotImage.movie == movie.id)
+                )
+                old_plot_image_ids = [link.id for link in old_links]
+                obsolete_images = [link.image for link in old_links]
+                MoviePlotImage.delete().where(
+                    MoviePlotImage.movie == movie.id
+                ).execute()
+                persisted = self.image_service.persist_prepared_images(plot_tasks)
+                for task in plot_tasks:
+                    image = persisted.get(task.relative_path)
+                    if image is not None:
+                        MoviePlotImage.create(movie=locked_movie, image=image)
+        except _ImageWriteConflict:
+            return False
+        refresh_movie_thin_cover(
+            movie.id, self.image_service, token=uuid4().hex, rebuild_asset_pack=False
+        )
+        obsolete_paths: set[str] = set()
+        for image in obsolete_images:
+            obsolete_paths.update(
+                ImageCleanupService.delete_image_record_if_unused(image)
+            )
+        ImageCleanupService.delete_obsolete_image_files(obsolete_paths)
+        delete_plot_image_vectors(old_plot_image_ids)
+        MovieAssetPackService.rebuild_movie_asset_pack(
+            _movie_asset_dir(movie.movie_number)
+        )
+        return True
+
+
+class MovieThinCoverBackfillService:
+    """批量为已有影片补算竖封面图。"""
+
+    def __init__(self, image_service: MovieImageService | None = None):
+        self.image_service = image_service or MovieImageService()
+
+    def backfill_missing_thin_cover_images(self) -> dict[str, int]:
+        stats = {
+            "scanned_movies": 0,
+            "updated_movies": 0,
+            "skipped_movies": 0,
+            "failed_movies": 0,
+        }
+        query = Movie.select().where(Movie.thin_cover_image.is_null(True)).order_by(
+            Movie.id
+        )
+        for movie in query:
+            stats["scanned_movies"] += 1
+            try:
+                updated = refresh_movie_thin_cover(movie.id, self.image_service)
+            except Exception as exc:
+                stats["failed_movies"] += 1
+                logger.exception(
+                    "Movie thin cover backfill failed movie_id={} movie_number={} detail={}",
+                    movie.id,
+                    movie.movie_number,
+                    exc,
+                )
+                continue
+            stats["updated_movies" if updated else "skipped_movies"] += 1
+        return stats

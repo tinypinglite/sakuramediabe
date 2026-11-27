@@ -9,14 +9,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.i18n import translate
 from src.schema.system.batch_operations import (
     BatchOperationAcceptedResponse,
     BatchOperationRequest,
     BatchOperationType,
 )
-from src.service.system import ActivityService
+from src.service.system import TaskRunService
 
 
 class BatchOperationTaskService:
@@ -35,7 +35,7 @@ class BatchOperationTaskService:
 
     @classmethod
     def enqueue(cls, request: BatchOperationRequest) -> BatchOperationAcceptedResponse:
-        task = ActivityService.create_task_run(
+        task = TaskRunService.create_task_run(
             task_key=cls.TASK_KEY,
             task_name=cls.operation_label(request.operation),
             trigger_type="manual",
@@ -96,9 +96,9 @@ class BatchOperationTaskService:
 
             return MediaClipService.delete_clip
         if operation is BatchOperationType.MEDIA_POINT_DELETE:
-            from src.service.playback.media_service import MediaService
+            from src.service.playback.media_point_service import MediaPointService
 
-            return MediaService.delete_point_by_id
+            return MediaPointService.delete_point_by_id
         if operation is BatchOperationType.VIDEO_DELETE:
             from src.service.videos.video_item_service import VideoItemService
 

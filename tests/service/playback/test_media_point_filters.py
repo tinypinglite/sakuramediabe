@@ -13,7 +13,7 @@ from src.model import (
     VideoItem,
 )
 from src.schema.playback.media import MediaPointKind
-from src.service.playback.media_service import MediaService
+from src.service.playback.media_point_service import MediaPointService as MediaService
 
 
 def _library() -> MediaLibrary:

@@ -16,7 +16,7 @@ from src.plugins.bundled import DEFAULT_BUNDLE_DIR
 from src.plugins.manager import PluginManager
 from src.service.catalog import MovieThinCoverBackfillService
 from src.service.system import TaskRunConflictError
-from src.service.system.plugin_removal_service import PluginRemovalService
+from src.service.system.plugin_admin_service import PluginRemovalService
 from src.start.initdb import create_tables
 
 
@@ -233,19 +233,30 @@ def wait_db(timeout_seconds: float, interval_seconds: float):
 
 
 class _LazyApsGroup(click.Group):
-    """APS 子命令组：首次调用时才从 JOB_REGISTRY 注册子命令。
+    """APS 子命令组：首次访问 APS 子命令时才引导插件并注册子命令。
 
-    插件在 import 期会执行插件代码，插件管理 CLI
-    （plugins list/install 等）不应为此被迫加载全部插件，因此注册表访问
-    推迟到真正执行 APS 子命令时。
+    插件管理 CLI（plugins list/install 等）不会触碰此分组，避免触发插件代码加载。
     """
 
-    def invoke(self, ctx: click.Context) -> Any:
-        if not self.commands:
-            from src.scheduler.registry import JOB_REGISTRY
+    def _ensure_commands(self) -> None:
+        if self.commands:
+            return
+        from src.scheduler.registry import JOB_REGISTRY, bootstrap_plugins
 
-            for job_def in JOB_REGISTRY:
-                _register_aps_command(job_def, group=self)
+        bootstrap_plugins()
+        for job_def in JOB_REGISTRY:
+            _register_aps_command(job_def, group=self)
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        self._ensure_commands()
+        return super().list_commands(ctx)
+
+    def get_command(self, ctx: click.Context, cmd_name: str):
+        self._ensure_commands()
+        return super().get_command(ctx, cmd_name)
+
+    def invoke(self, ctx: click.Context) -> Any:
+        self._ensure_commands()
         return super().invoke(ctx)
 
 
@@ -269,7 +280,7 @@ def aps(ctx: click.Context):
 
 
 def _run_cli_job(job_def, params=None):
-    from src.start.aps import run_job
+    from src.service.system.job_service import run_job
 
     try:
         task_run = run_job(
@@ -486,8 +497,10 @@ def plugins_validate_installation():
 )
 def plugins_clear_field_owners(plugin_id: str, fields: tuple[str, ...], entity: str):
     """解除插件对影片或演员字段、图片的接管，保留字段值与图片。"""
-    from src.service.catalog.actor_ownership_gateway import ActorOwnershipGateway
-    from src.service.catalog.movie_ownership_gateway import MovieOwnershipGateway
+    from src.service.catalog.ownership_gateway import (
+        ActorOwnershipGateway,
+        MovieOwnershipGateway,
+    )
 
     _ensure_database_ready()
     try:

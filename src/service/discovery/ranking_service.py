@@ -7,29 +7,29 @@ from typing import Any
 import peewee
 from loguru import logger
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.movie_numbers import (
     movie_number_lookup_values,
     normalize_movie_number,
 )
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    apply_numeric_range_filters,
-    emit_progress,
-    with_movie_card_relations,
-)
 from src.i18n.text import resolve_text
 from src.model import Movie, RankingItem, get_database
-from src.schema.catalog.movies import MovieListItemResource, MovieRankingResource
+from src.schema.catalog.movies import MovieRankingResource
 from src.schema.discovery import (
     RankedMovieListItemResource,
     RankingBoardItemsResource,
     RankingBoardResource,
     RankingSourceResource,
 )
-from src.service.catalog.catalog_import_service import CatalogImportService
-from src.service.catalog.metadata_source_service import MetadataSourceService
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.movie_metadata_service import CatalogImportService
+from src.service.catalog.movie_query_service import load_movie_cards_by_ids
+from src.service.catalog.plugin_sources import MetadataSourceService
+from src.service.helpers import (
+    apply_numeric_range_filters,
+    emit_progress,
+    resolve_sort_expression,
+)
 
 
 @dataclass(frozen=True)
@@ -155,45 +155,24 @@ class RankingCatalogService:
         return ""
 
     @classmethod
-    def _build_board_items_sort(
-        cls, sort: str | None
-    ) -> tuple[list, bool]:
-        """解析 ``field:direction`` 排序表达式，返回 (order_by 表达式, 是否需要 JOIN Movie)。"""
-        # 未传或为空时保持默认：按榜单原始排名升序
-        if sort is None or not sort.strip():
-            return [RankingItem.rank.asc()], False
-
-        normalized = sort.strip().lower()
-        try:
-            field_name, direction = normalized.split(":", 1)
-        except ValueError:
-            raise ApiError(
-                422,
-                "invalid_ranking_filter",
-                "Invalid sort expression",
-                {"sort": sort},
+    def _build_board_items_sort(cls, sort: str | None) -> list:
+        """解析 ``field:direction`` 排序表达式；默认按榜单排名升序。"""
+        return list(
+            resolve_sort_expression(
+                sort,
+                cls.RANKING_BOARD_ITEMS_SORT_FIELD_MAP,
+                error_code="invalid_ranking_filter",
+                tie_breaker=RankingItem.rank,
+                default=[RankingItem.rank.asc()],
+                extra_sort_builders={
+                    "rank": lambda direction: [
+                        RankingItem.rank.asc()
+                        if direction == "asc"
+                        else RankingItem.rank.desc()
+                    ]
+                },
             )
-
-        if (
-            field_name not in cls.RANKING_BOARD_ITEMS_SORT_FIELD_MAP
-            or direction not in ("asc", "desc")
-        ):
-            raise ApiError(
-                422,
-                "invalid_ranking_filter",
-                "Invalid sort expression",
-                {"sort": sort},
-            )
-
-        ascending = direction == "asc"
-        tie_breaker = RankingItem.rank.asc() if ascending else RankingItem.rank.desc()
-        if field_name == "rank":
-            # 按 rank 排序无需 JOIN Movie，且 rank 本身即为唯一键，不再追加 tie-breaker
-            return [tie_breaker], False
-        # 按影片互动数排序需要 JOIN Movie，并补 rank 次级排序避免同值翻页错位
-        field = cls.RANKING_BOARD_ITEMS_SORT_FIELD_MAP[field_name]
-        field_expression = field.asc() if ascending else field.desc()
-        return [field_expression, tie_breaker], True
+        )
 
     @classmethod
     def list_movie_rankings(cls, movie_id: int) -> list[MovieRankingResource]:
@@ -271,7 +250,7 @@ class RankingCatalogService:
         safe_page_size = max(int(page_size), 1)
         start = (safe_page - 1) * safe_page_size
 
-        order_expressions, _needs_movie_join = cls._build_board_items_sort(sort)
+        order_expressions = cls._build_board_items_sort(sort)
         base_query = (
             RankingItem.select()
             .join(Movie, on=(RankingItem.movie == Movie.id))
@@ -309,20 +288,13 @@ class RankingCatalogService:
                 synced_at=synced_at,
             )
 
-        movie_ids = [item.movie_id for item in ranking_rows]
-        movie_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-        movies = {
-            movie.id: movie
-            for movie in movie_query.where(Movie.id.in_(movie_ids))
-        }
-        attach_movie_list_media(list(movies.values()))
+        movies_by_id = load_movie_cards_by_ids([item.movie_id for item in ranking_rows])
 
         items: list[RankedMovieListItemResource] = []
         for ranking_row in ranking_rows:
-            movie = movies.get(ranking_row.movie_id)
-            if movie is None:
+            movie_item = movies_by_id.get(ranking_row.movie_id)
+            if movie_item is None:
                 continue
-            movie_item = MovieListItemResource.from_attributes_model(movie)
             items.append(
                 RankedMovieListItemResource.model_validate(
                     {

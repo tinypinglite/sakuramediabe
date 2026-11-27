@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from src.config.config import IndexerKind
+from src.common.constants import IndexerKind
 from src.schema.common.base import SchemaModel
 from src.schema.transfers.downloads import DownloadCandidateResource
 

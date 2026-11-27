@@ -5,8 +5,7 @@ from typing import Any
 
 from loguru import logger
 
-from src.api.exception.errors import ApiError
-from src.common.service_helpers import ensure_unique_name, require_by_id
+from src.common.errors import ApiError
 from src.model import DownloadClient, Media, MediaLibrary
 from src.plugins.i18n import localize_config_field, localize_provider_bundle
 from src.plugins.provider_protocol import (
@@ -21,6 +20,7 @@ from src.schema.playback.media_libraries import (
     MediaLibraryResource,
     MediaLibraryUpdateRequest,
 )
+from src.service.helpers import ensure_unique_name, require_by_id
 from src.service.playback.media_library_login_service import MediaLibraryLoginService
 from src.service.playback.operation_locks import (
     LIBRARY_LOCK,

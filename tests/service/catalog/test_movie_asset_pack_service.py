@@ -1,7 +1,7 @@
 from src.common.media_paths import movie_asset_relative_dir, normalize_asset_dir_name
 from src.config.config import settings
 from src.model import Image
-from src.service.catalog.movie_asset_pack_service import MovieAssetPackService
+from src.service.catalog.image_pack_service import MovieAssetPackService
 
 
 def test_live_origins_returns_direct_children_for_underscore_number(

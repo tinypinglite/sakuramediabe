@@ -8,7 +8,7 @@ import pytest
 from src.model import DownloadClient, Media, MediaLibrary, Movie
 from src.plugins import HOST_API_VERSION
 from src.plugins.manager import PluginManager
-from src.service.system.plugin_removal_service import (
+from src.service.system.plugin_admin_service import (
     PluginBindingInUseError,
     PluginInUseError,
     PluginRemovalService,
@@ -115,7 +115,7 @@ def test_plugin_removal_is_blocked_while_bound_as_stats_source(
     manager = PluginManager(root_dir=root)
     manager.install(_make_media_provider_plugin(tmp_path), enable=False)
     monkeypatch.setattr(
-        "src.service.system.plugin_removal_service.settings.plugins.stats_source",
+        "src.service.system.plugin_admin_service.settings.plugins.stats_source",
         "media_provider_plugin",
     )
 

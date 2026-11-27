@@ -11,7 +11,11 @@ from src.model import (
     MediaLibrary,
     Movie,
 )
-from src.plugins.provider_protocol import ImportFile, ProviderUnavailableError
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    ImportFile,
+    ProviderUnavailableError,
+)
 from src.schema.transfers.downloads import (
     DownloadRequestCreateResponse,
     DownloadTaskResource,
@@ -19,7 +23,7 @@ from src.schema.transfers.downloads import (
 from src.service.system.task_queue_service import TaskQueueService
 from src.service.transfers.downloads import task_service
 from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 
 def _login(client, username: str) -> str:
@@ -301,7 +305,7 @@ def test_list_task_files_returns_scanned_files(client, account_user, monkeypatch
             )
 
     monkeypatch.setattr(
-        task_service.MEDIA_PROVIDER_REGISTRY,
+        MEDIA_PROVIDER_REGISTRY,
         "storage_for",
         lambda _library: FakeStorage(),
     )
@@ -347,9 +351,7 @@ def test_list_task_files_reports_provider_not_installed(
     def _raise(_library):
         raise ProviderUnavailableError("test")
 
-    monkeypatch.setattr(
-        task_service.MEDIA_PROVIDER_REGISTRY, "storage_for", _raise
-    )
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", _raise)
 
     response = client.get(f"/download-tasks/{task.id}/files", headers=_auth(token))
 

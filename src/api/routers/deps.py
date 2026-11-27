@@ -2,10 +2,9 @@ from fastapi import Depends
 from fastapi.security import OAuth2PasswordBearer
 
 from src.api.exception.errors import ApiError
-from src.common.database import ensure_database_ready
 from src.i18n.locale import apply_user_language
-from src.service.system.api_key_service import API_KEY_PREFIX, ApiKeyService
-from src.service.system.auth_service import AuthService
+from src.model.base import ensure_database_ready
+from src.service.system.auth_service import API_KEY_PREFIX, ApiKeyService, AuthService
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/docs-token", auto_error=False)
 

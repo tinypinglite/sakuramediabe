@@ -12,16 +12,9 @@ from tempfile import TemporaryDirectory
 from loguru import logger
 from peewee import IntegrityError
 
-from src.api.exception.errors import ApiError
 from src.common import build_signed_clip_url, media_clip_root_path
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    require_by_id,
-    require_record,
-    resolve_sort,
-    unlink_ignore_missing,
-    validate_page,
-)
 from src.common.text_search import split_search_terms
 from src.config.config import settings
 from src.model import (
@@ -46,6 +39,13 @@ from src.schema.playback.clips import (
     MediaClipResource,
     MediaClipThumbnailResource,
     MediaClipUpdateRequest,
+)
+from src.service.helpers import (
+    require_by_id,
+    require_record,
+    resolve_sort,
+    unlink_ignore_missing,
+    validate_page,
 )
 from src.service.playback.media_metadata_probe_service import MediaMetadataProbeService
 from src.service.playback.operation_locks import (
@@ -203,12 +203,14 @@ class MediaClipService:
         )
 
     @staticmethod
-    def _completed_clip_conditions() -> tuple:
+    def completed_clip_conditions() -> tuple:
         return (
             MediaClip.file_size_bytes > 0,
             MediaClip.duration_seconds > 0,
             MediaClip.file_path != "",
         )
+
+    _completed_clip_conditions = completed_clip_conditions
 
     @classmethod
     def _has_valid_artifact(cls, clip: MediaClip) -> bool:

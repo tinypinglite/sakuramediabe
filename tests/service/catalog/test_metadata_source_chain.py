@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.config.config import settings
-from src.metadata.provider import MetadataNotFoundError
-from src.service.catalog.metadata_source_service import (
+from src.metadata.errors import MetadataNotFoundError
+from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceFailure,
     MetadataSourceService,

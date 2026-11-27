@@ -118,7 +118,7 @@ def create_tables():
         ],
         safe=True,
     )
-    from src.service.transfers.downloads.selection.defaults import (
+    from src.service.transfers.downloads.selection_policy_service import (
         seed_default_selection_policy,
     )
 

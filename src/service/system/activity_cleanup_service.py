@@ -8,7 +8,10 @@ from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.model import BackgroundTaskRun, SystemNotification
 from src.model.base import get_database
-from src.service.system.activity.task_runs import TaskRunService
+from src.service.system.activity.task_runs import (
+    TERMINAL_TASK_RUN_STATES,
+    TaskRunService,
+)
 
 
 class ActivityCleanupService:
@@ -22,7 +25,7 @@ class ActivityCleanupService:
     """
 
     def cleanup(self) -> dict[str, int]:
-        from src.service.catalog.movie_metadata_search_service import (
+        from src.service.transfers.imports.metadata_search_service import (
             MovieMetadataSearchService,
         )
 
@@ -49,7 +52,6 @@ class ActivityCleanupService:
 
     def _cleanup_task_runs(self, retention_per_key: int) -> int:
         deleted_total = 0
-        terminal_states = ("completed", "failed")
         task_keys = [
             row.task_key
             for row in BackgroundTaskRun.select(BackgroundTaskRun.task_key).distinct()
@@ -60,7 +62,7 @@ class ActivityCleanupService:
                 BackgroundTaskRun.select(BackgroundTaskRun.id)
                 .where(
                     BackgroundTaskRun.task_key == task_key,
-                    BackgroundTaskRun.state.in_(terminal_states),
+                    BackgroundTaskRun.state.in_(TERMINAL_TASK_RUN_STATES),
                 )
                 .order_by(BackgroundTaskRun.id.desc())
                 .limit(1)
@@ -68,11 +70,10 @@ class ActivityCleanupService:
                 .scalar()
             )
             if threshold_id is None:
-                # 该 task_key 的运行记录尚不足 retention_per_key 条，无需清理。
                 continue
             stale_condition = (
                 (BackgroundTaskRun.task_key == task_key)
-                & (BackgroundTaskRun.state.in_(terminal_states))
+                & (BackgroundTaskRun.state.in_(TERMINAL_TASK_RUN_STATES))
                 & (BackgroundTaskRun.id <= threshold_id)
             )
             with get_database().atomic():

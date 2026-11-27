@@ -1,3 +1,7 @@
+"""GFriends Filetree 演员头像与候选目录索引。"""
+
+from __future__ import annotations
+
 import gzip
 import hashlib
 import json
@@ -10,10 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from loguru import logger
 
 from src.common.han_variants import han_script_variants
-from src.metadata.provider import MetadataRequestClient
+from src.common.utils import backoff_delay
+from src.metadata.errors import MetadataRequestError
 
 
 @dataclass(frozen=True)
@@ -33,11 +39,13 @@ class _GfriendsDirectoryEntry:
     alias_forms: tuple[str, ...]
 
 
-class GfriendsActorImageResolver(MetadataRequestClient):
+class GfriendsActorImageResolver:
     """GFriends Filetree 的本地头像与演员候选索引。"""
 
     IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
     FILETREE_REQUEST_TIMEOUT = 60.0
+    MAX_RETRIES = 3
+    RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
     _DISK_RECHECK_INTERVAL_SECONDS = 60.0
 
     def __init__(
@@ -48,7 +56,6 @@ class GfriendsActorImageResolver(MetadataRequestClient):
         cache_ttl_hours: int,
         bundled_filetree_path: str | Path | None = None,
     ):
-        MetadataRequestClient.__init__(self, timeout=self.FILETREE_REQUEST_TIMEOUT)
         self.filetree_url = filetree_url
         self.cdn_base_url = cdn_base_url.rstrip("/")
         self.cache_path = Path(cache_path).expanduser()
@@ -75,6 +82,53 @@ class GfriendsActorImageResolver(MetadataRequestClient):
         self._hydrated_mtime: float | None = None
         self._next_disk_check: float = 0.0
         self._lock = threading.Lock()
+
+    def request_json(self, method: str, url: str) -> Any:
+        """按需创建短生命周期 HTTP 客户端拉取 JSON，避免常驻连接池泄漏。"""
+        last_exception: Exception | None = None
+        with httpx.Client(timeout=self.FILETREE_REQUEST_TIMEOUT) as client:
+            for attempt in range(self.MAX_RETRIES + 1):
+                start_at = time.time()
+                try:
+                    response = client.request(method, url)
+                    response.raise_for_status()
+                    logger.info(
+                        "GFriends request success method={} url={} status={} elapsed_ms={}",
+                        method.upper(),
+                        url,
+                        response.status_code,
+                        int((time.time() - start_at) * 1000),
+                    )
+                    return response.json()
+                except httpx.HTTPStatusError as exc:
+                    last_exception = exc
+                    logger.warning(
+                        "GFriends request http error method={} url={} status={} detail={}",
+                        method.upper(),
+                        url,
+                        exc.response.status_code,
+                        exc,
+                    )
+                    if exc.response.status_code not in self.RETRYABLE_STATUS_CODES:
+                        raise MetadataRequestError(
+                            method, url, str(exc), status_code=exc.response.status_code
+                        ) from exc
+                except (
+                    httpx.TimeoutException,
+                    httpx.NetworkError,
+                    httpx.RemoteProtocolError,
+                ) as exc:
+                    last_exception = exc
+                    logger.warning(
+                        "GFriends request transient error method={} url={} detail={}",
+                        method.upper(),
+                        url,
+                        exc,
+                    )
+                if attempt >= self.MAX_RETRIES:
+                    break
+                time.sleep(backoff_delay(attempt + 1, step=0.5, cap=2.0))
+        raise MetadataRequestError(method, url, str(last_exception)) from last_exception
 
     def resolve(self, candidate_names: list[str]) -> str | None:
         """按候选名/别名返回头像 URL；只读内存或本地快照。"""
@@ -106,45 +160,29 @@ class GfriendsActorImageResolver(MetadataRequestClient):
         for relative_path, entry in self._entries.items():
             best_match: tuple[int, int] | None = None
             for variant_index, normalized_query in enumerate(query_variants):
-                for form in entry.name_forms:
-                    if form == normalized_query:
-                        score = 0
-                    elif form.startswith(normalized_query):
-                        score = 2
-                    elif normalized_query in form:
-                        score = 4
-                    else:
-                        continue
-                    best_match = self._better_match(
-                        best_match, (score, variant_index)
-                    )
-                for form in entry.alias_forms:
-                    if form == normalized_query:
-                        score = 1
-                    elif form.startswith(normalized_query):
-                        score = 3
-                    elif normalized_query in form:
-                        score = 5
-                    else:
-                        continue
-                    best_match = self._better_match(
-                        best_match, (score, variant_index)
-                    )
+                for forms, base_offset in ((entry.name_forms, 0), (entry.alias_forms, 1)):
+                    for form in forms:
+                        if form == normalized_query:
+                            score = base_offset
+                        elif form.startswith(normalized_query):
+                            score = base_offset + 2
+                        elif normalized_query in form:
+                            score = base_offset + 4
+                        else:
+                            continue
+                        candidate_rank = (score, variant_index)
+                        if best_match is None or candidate_rank < best_match:
+                            best_match = candidate_rank
             if best_match is not None:
                 ranked.append(
-                    (
-                        best_match[0],
-                        best_match[1],
-                        len(entry.name),
-                        relative_path,
-                    )
+                    (best_match[0], best_match[1], len(entry.name), relative_path)
                 )
 
-        ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        candidates: list[GfriendsActorCandidate] = []
-        for _score, _variant_index, _name_len, relative_path in ranked[:limit]:
-            candidates.append(self._candidate_from_entry(relative_path))
-        return candidates
+        ranked.sort()
+        return [
+            self._candidate_from_entry(relative_path)
+            for _score, _variant_index, _name_len, relative_path in ranked[:limit]
+        ]
 
     def candidate(self, candidate_id: str) -> GfriendsActorCandidate | None:
         self._read_index_lazy()
@@ -224,7 +262,9 @@ class GfriendsActorImageResolver(MetadataRequestClient):
         if self._index:
             self._disk_hydrated = True
             return
-        payload = self._read_payload()
+        payload = self._read_cache_payload()
+        if payload is None:
+            payload = self._read_bundled_payload()
         self._disk_hydrated = True
         if payload is None:
             return
@@ -239,22 +279,14 @@ class GfriendsActorImageResolver(MetadataRequestClient):
             )
 
     def _is_cache_fresh(self) -> bool:
-        if not self.cache_path.exists():
-            return False
-        age_seconds = time.time() - self.cache_path.stat().st_mtime
-        return age_seconds <= self.cache_ttl_seconds
+        mtime = self._cache_mtime()
+        return mtime is not None and (time.time() - mtime) <= self.cache_ttl_seconds
 
     def _cache_mtime(self) -> float | None:
         try:
             return self.cache_path.stat().st_mtime
         except OSError:
             return None
-
-    def _read_payload(self) -> Any | None:
-        payload = self._read_cache_payload()
-        if payload is not None:
-            return payload
-        return self._read_bundled_payload()
 
     def _read_cache_payload(self) -> Any | None:
         if not self.cache_path.exists():
@@ -356,30 +388,16 @@ class GfriendsActorImageResolver(MetadataRequestClient):
 
     def _candidate_from_entry(self, relative_path: str) -> GfriendsActorCandidate:
         entry = self._entries[relative_path]
-        return self._candidate(relative_path, entry.name, entry.alias_names)
-
-    def _candidate(
-        self,
-        relative_path: str,
-        name: str,
-        alias_names: tuple[str, ...],
-    ) -> GfriendsActorCandidate:
         return GfriendsActorCandidate(
             candidate_id=self._candidate_id(relative_path),
-            name=name,
-            alias_names=alias_names,
+            name=entry.name,
+            alias_names=entry.alias_names,
             relative_path=relative_path,
             avatar_url=self._avatar_url(relative_path),
         )
 
     @staticmethod
-    def _better_match(
-        current: tuple[int, int] | None,
-        candidate: tuple[int, int],
-    ) -> tuple[int, int]:
-        return candidate if current is None or candidate < current else current
-
-    def _candidate_id(self, relative_path: str) -> str:
+    def _candidate_id(relative_path: str) -> str:
         return hashlib.sha256(relative_path.encode("utf-8")).hexdigest()[:16]
 
     def _avatar_url(self, relative_path: str) -> str:
@@ -387,8 +405,7 @@ class GfriendsActorImageResolver(MetadataRequestClient):
 
     @staticmethod
     def _display_name_from_path(value: str) -> str:
-        stem = Path(value).stem
-        return re.sub(r"^AI-Fix-", "", stem)
+        return re.sub(r"^AI-Fix-", "", Path(value).stem)
 
     def _extract_file_entries(self, payload: Any) -> list[tuple[str, str]]:
         if isinstance(payload, dict) and isinstance(payload.get("Content"), dict):
@@ -404,8 +421,7 @@ class GfriendsActorImageResolver(MetadataRequestClient):
         for key, value in node.items():
             if isinstance(value, str):
                 relative_path = "/".join(path_parts + [value.lstrip("/")])
-                extension = Path(key).suffix.lower()
-                if extension in self.IMAGE_EXTENSIONS:
+                if Path(key).suffix.lower() in self.IMAGE_EXTENSIONS:
                     entries.append((key, relative_path))
                 continue
             entries.extend(
@@ -421,11 +437,9 @@ class GfriendsActorImageResolver(MetadataRequestClient):
             return entries
         if not isinstance(node, dict):
             return entries
-        node_type = node.get("type")
-        if node_type == "file":
+        if node.get("type") == "file":
             full_path = node.get("fullPath") or node.get("path") or ""
-            extension = Path(full_path).suffix.lower()
-            if full_path and extension in self.IMAGE_EXTENSIONS:
+            if full_path and Path(full_path).suffix.lower() in self.IMAGE_EXTENSIONS:
                 entries.append((Path(full_path).name, str(full_path).lstrip("/")))
             return entries
         children = node.get("children")
@@ -436,8 +450,7 @@ class GfriendsActorImageResolver(MetadataRequestClient):
 
     @staticmethod
     def _normalize_name(value: str) -> str:
-        normalized = unicodedata.normalize("NFKC", value or "")
-        normalized = normalized.strip().lower()
+        normalized = unicodedata.normalize("NFKC", value or "").strip().lower()
         return re.sub(r"\s+", "", normalized)
 
     @classmethod

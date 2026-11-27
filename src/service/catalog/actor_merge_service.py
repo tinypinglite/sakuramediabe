@@ -5,10 +5,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.model import Actor, MovieActor, get_database
 from src.model.catalog.actors import (
@@ -17,8 +16,11 @@ from src.model.catalog.actors import (
     split_actor_alias_name,
 )
 from src.schema.catalog.actors import ActorDetailResource
-from src.service.catalog.actor_ownership_gateway import MANUAL_ACTOR_FIELD_OWNER
 from src.service.catalog.actor_service import ActorService
+from src.service.catalog.ownership_gateway import (
+    MANUAL_ACTOR_FIELD_OWNER,
+    ActorOwnershipGateway,
+)
 
 
 class ActorMergeService:
@@ -152,31 +154,20 @@ class ActorMergeService:
                         moved_image = (source.id, "profile_image_id")
                         break
 
-        assignments = [
-            "alias_name = %s",
-            "is_subscribed = %s",
-            "subscribed_at = %s",
-        ]
-        params: list[Any] = [merged_alias_name, is_subscribed, subscribed_at]
-        for field, value in field_updates.items():
-            assignments.append(f"{field} = %s")
-            params.append(value)
-        if owner_updates:
-            assignments.append("field_owners = field_owners || %s::jsonb")
-            params.append(json.dumps(owner_updates, ensure_ascii=False))
-        if field_updates:
-            assignments.append("mutation_revision = mutation_revision + 1")
+        base_updates: dict[str, Any] = {
+            "alias_name": merged_alias_name,
+            "is_subscribed": is_subscribed,
+            "subscribed_at": subscribed_at,
+        }
         if profile_image_id != target.profile_image_id:
-            assignments.append("profile_image_id = %s")
-            params.append(profile_image_id)
+            base_updates["profile_image_id"] = profile_image_id
         if profile_image_override_id != target.profile_image_override_id:
-            assignments.append("profile_image_override_id = %s")
-            params.append(profile_image_override_id)
-        assignments.append("updated_at = now()")
-        params.append(target.id)
-        database.execute_sql(
-            f"UPDATE actor SET {', '.join(assignments)} WHERE id = %s",
-            params,
+            base_updates["profile_image_override_id"] = profile_image_override_id
+        ActorOwnershipGateway.apply_merge_target_update(
+            target.id,
+            base_updates=base_updates,
+            field_updates=field_updates,
+            owner_updates=owner_updates,
         )
 
         database.execute_sql(

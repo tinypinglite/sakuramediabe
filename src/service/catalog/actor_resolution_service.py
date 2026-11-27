@@ -15,8 +15,8 @@ from src.model.catalog.actors import (
     split_actor_alias_name,
 )
 from src.plugins.extensions.metadata import PluginMetadataActor
-from src.service.catalog.actor_ownership_gateway import ActorOwnershipGateway
 from src.service.catalog.movie_image_service import MovieImageService
+from src.service.catalog.ownership_gateway import ActorOwnershipGateway
 
 
 def _normalize_actor_name(value: str) -> str:
@@ -172,7 +172,7 @@ class ActorResolutionService:
                     resolved.append(actor)
         finally:
             if owns_service:
-                service.http_client.close()
+                service.close()
         return resolved
 
     @staticmethod
@@ -255,7 +255,7 @@ class ActorResolutionService:
             )
         finally:
             if owns_service:
-                service.http_client.close()
+                service.close()
 
     @classmethod
     def _merge_aliases(

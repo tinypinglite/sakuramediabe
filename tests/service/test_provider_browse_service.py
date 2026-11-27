@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
-from src.plugins.provider_protocol import BrowseEntry, BrowsePage
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    BrowseEntry,
+    BrowsePage,
+)
 from src.schema.transfers.media_import import ImportBrowseRequest
 from src.service.transfers.imports import provider_browse_service
 from src.service.transfers.imports.provider_browse_service import ProviderBrowseService
@@ -23,7 +27,7 @@ def test_browse_uses_host_video_extension_whitelist(monkeypatch) -> None:
     storage = SimpleNamespace(browse=lambda **_kwargs: page)
     monkeypatch.setattr(provider_browse_service, "require_library", lambda _id: library)
     monkeypatch.setattr(
-        provider_browse_service.MEDIA_PROVIDER_REGISTRY,
+        MEDIA_PROVIDER_REGISTRY,
         "storage_for",
         lambda _library: storage,
     )

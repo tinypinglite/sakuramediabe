@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 from loguru import logger
 
-from src.metadata.provider import MetadataNotFoundError
+from src.metadata.errors import MetadataNotFoundError
 from src.plugins.contracts import PluginRegistration
 from src.plugins.extensions.metadata import METADATA_SOURCE_EXTENSION_KEY
 from src.plugins.extensions.reviews import (
@@ -28,7 +28,7 @@ from src.schema.system.plugins import (
     PluginTestReviewsSummary,
     PluginTestStatsSummary,
 )
-from src.service.catalog.metadata_source_service import MetadataSourceService
+from src.service.catalog.plugin_sources import MetadataSourceService
 
 DEFAULT_TEST_MOVIE_NUMBER = "SSIS-001"
 _CAPABILITY_EXTENSION_KEYS = {

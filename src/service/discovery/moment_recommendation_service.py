@@ -7,11 +7,7 @@ from loguru import logger
 
 from src.common.image_store import read_image_bytes
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    emit_progress,
-    validate_page,
-    with_movie_card_relations,
-)
+from src.config.optional_services import image_search_enabled
 from src.model import (
     Image,
     Media,
@@ -22,12 +18,11 @@ from src.model import (
     get_database,
 )
 from src.schema.catalog.actors import ImageResource
-from src.schema.catalog.movies import MovieListItemResource
 from src.schema.discovery import (
     MomentRecommendationItemResource,
     MomentRecommendationPageResource,
 )
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.movie_query_service import load_movie_cards_by_ids
 from src.service.discovery.embedding_client import (
     EmbeddingClientError,
     get_embedding_client,
@@ -40,7 +35,10 @@ from src.service.discovery.qdrant_thumbnail_store import (
     get_qdrant_thumbnail_store,
 )
 from src.service.discovery.recommendation_service import MovieRecommendationService
-from src.service.system.optional_services import image_search_enabled
+from src.service.helpers import (
+    emit_progress,
+    validate_page,
+)
 
 MOMENT_RECOMMENDATION_LIMIT = 300
 MOMENT_RECOMMENDATION_SEED_LIMIT = 30
@@ -270,25 +268,32 @@ class MomentRecommendationService:
         return min(thumbnails, key=lambda item: (abs(int(item.offset) - desired_offset), item.id))
 
     @classmethod
-    def _choose_thumbnail_for_media(cls, media: Media, target_ratio: float | None) -> MediaThumbnail | None:
-        thumbnails = list(
+    def _load_thumbnails_by_movie_ids(
+        cls,
+        movie_ids: Sequence[int],
+    ) -> dict[int, dict[int, list[MediaThumbnail]]]:
+        """按影片 ID 批量加载全部有效缩略图并按 media 分组，避免候选生成阶段 N+1 查询。"""
+        unique_ids = [int(item) for item in dict.fromkeys(movie_ids)]
+        if not unique_ids:
+            return {}
+        rows = (
             cls._thumbnail_query()
-            .where(MediaThumbnail.media == media, Media.valid == True)
-            .order_by(MediaThumbnail.offset.asc(), MediaThumbnail.id.asc())
-        )
-        return cls._choose_thumbnail_from_media_thumbnails(media, thumbnails, target_ratio)
-
-    @classmethod
-    def _choose_thumbnail_for_movie(cls, movie_id: int, target_ratio: float | None) -> tuple[Media, MediaThumbnail] | None:
-        thumbnails = list(
-            cls._thumbnail_query()
-            .where(Movie.id == movie_id, Media.valid == True)
+            .where(Movie.id.in_(unique_ids), Media.valid == True)
             .order_by(Media.id.asc(), MediaThumbnail.offset.asc(), MediaThumbnail.id.asc())
         )
-        thumbnails_by_media_id: dict[int, list[MediaThumbnail]] = {}
-        for thumbnail in thumbnails:
-            thumbnails_by_media_id.setdefault(thumbnail.media.id, []).append(thumbnail)
+        grouped: dict[int, dict[int, list[MediaThumbnail]]] = {}
+        for thumbnail in rows:
+            grouped.setdefault(int(thumbnail.media.movie.id), {}).setdefault(
+                thumbnail.media.id, []
+            ).append(thumbnail)
+        return grouped
 
+    @classmethod
+    def _choose_thumbnail_from_movie_thumbnails(
+        cls,
+        thumbnails_by_media_id: dict[int, list[MediaThumbnail]],
+        target_ratio: float | None,
+    ) -> tuple[Media, MediaThumbnail] | None:
         candidates: list[tuple[int, int, int, Media, MediaThumbnail]] = []
         for media_thumbnails in thumbnails_by_media_id.values():
             media = media_thumbnails[0].media
@@ -321,11 +326,21 @@ class MomentRecommendationService:
             logger.warning("时刻推荐跳过影片相似度信号 detail={}", exc)
             return 0
 
+        candidate_movie_ids = [
+            hit.movie_id
+            for seed in seeds
+            for hit in hits_by_seed_id.get(seed.movie.id, [])
+        ]
+        thumbnails_by_movie_id = self._load_thumbnails_by_movie_ids(candidate_movie_ids)
+
         added_count = 0
         for seed in seeds:
             target_ratio = self._safe_ratio(seed.point.offset_seconds, seed.media.duration_seconds)
             for hit in hits_by_seed_id.get(seed.movie.id, []):
-                selected = self._choose_thumbnail_for_movie(hit.movie_id, target_ratio)
+                selected = self._choose_thumbnail_from_movie_thumbnails(
+                    thumbnails_by_movie_id.get(hit.movie_id, {}),
+                    target_ratio,
+                )
                 if selected is None:
                     continue
                 media, thumbnail = selected
@@ -365,28 +380,38 @@ class MomentRecommendationService:
             .order_by(Movie.heat.desc(), Movie.created_at.desc(), Movie.id.desc())
             .limit(max(limit * 5, limit, 1))
         )
-        for movie in movies:
-            selected = self._choose_thumbnail_for_movie(movie.id, POPULAR_TARGET_RATIO)
-            if selected is None:
-                continue
-            media, thumbnail = selected
-            score = 0.60 * self._heat_score(movie)
-            before_count = len(candidates_by_thumbnail_id)
-            self._add_candidate(
-                candidates_by_thumbnail_id,
-                _MomentCandidate(
-                    thumbnail=thumbnail,
-                    media=media,
-                    movie=movie,
-                    score=score,
-                    strategy=STRATEGY_POPULAR,
-                    reason=REASON_TEXTS[STRATEGY_POPULAR],
-                ),
+        # 按块批量预取热门影片缩略图，凑够目标数即停，避免逐部查询也避免一次加载全部无用块。
+        chunk_size = max(limit, 100)
+        for start in range(0, len(movies), chunk_size):
+            chunk = movies[start : start + chunk_size]
+            thumbnails_by_movie_id = self._load_thumbnails_by_movie_ids(
+                [movie.id for movie in chunk]
             )
-            if len(candidates_by_thumbnail_id) > before_count:
-                added_count += 1
-            if len(candidates_by_thumbnail_id) >= limit:
-                break
+            for movie in chunk:
+                selected = self._choose_thumbnail_from_movie_thumbnails(
+                    thumbnails_by_movie_id.get(movie.id, {}),
+                    POPULAR_TARGET_RATIO,
+                )
+                if selected is None:
+                    continue
+                media, thumbnail = selected
+                score = 0.60 * self._heat_score(movie)
+                before_count = len(candidates_by_thumbnail_id)
+                self._add_candidate(
+                    candidates_by_thumbnail_id,
+                    _MomentCandidate(
+                        thumbnail=thumbnail,
+                        media=media,
+                        movie=movie,
+                        score=score,
+                        strategy=STRATEGY_POPULAR,
+                        reason=REASON_TEXTS[STRATEGY_POPULAR],
+                    ),
+                )
+                if len(candidates_by_thumbnail_id) > before_count:
+                    added_count += 1
+                if len(candidates_by_thumbnail_id) >= limit:
+                    return added_count
         return added_count
 
     @staticmethod
@@ -550,21 +575,14 @@ class MomentRecommendationService:
             )
 
         thumbnail_by_id = cls._get_thumbnails_by_ids([row.thumbnail_id for row in rows])
-        movie_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-        movies_by_id = {
-            movie.id: movie
-            for movie in movie_query.where(Movie.id.in_([row.movie_id for row in rows]))
-        }
-        attach_movie_list_media(list(movies_by_id.values()))
+        movies_by_id = load_movie_cards_by_ids([row.movie_id for row in rows])
 
         items: list[MomentRecommendationItemResource] = []
         for row in rows:
             thumbnail = thumbnail_by_id.get(row.thumbnail_id)
-            movie = movies_by_id.get(row.movie_id)
-            if thumbnail is None or movie is None:
+            movie_resource = movies_by_id.get(row.movie_id)
+            if thumbnail is None or movie_resource is None:
                 continue
-            base_resource = MovieListItemResource.from_attributes_model(movie)
-            base_resource.can_play = bool(getattr(movie, "can_play", False))
             items.append(
                 MomentRecommendationItemResource(
                     recommendation_id=row.id,
@@ -576,7 +594,7 @@ class MomentRecommendationService:
                     thumbnail_id=row.thumbnail_id,
                     offset_seconds=row.offset_seconds,
                     image=ImageResource.from_attributes_model(thumbnail.image),
-                    movie=base_resource,
+                    movie=movie_resource,
                 )
             )
         return MomentRecommendationPageResource(

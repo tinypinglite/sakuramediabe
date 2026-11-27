@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Query, status
 
 from src.api.routers.deps import db_deps, get_current_user
+from src.config.optional_services import capabilities
 from src.schema.system.announcements import StatusAnnouncementsResource
 from src.schema.system.status import (
     ImageSearchResetResource,
@@ -12,7 +13,6 @@ from src.schema.system.status import (
 )
 from src.service.discovery.image_search_index_service import ImageSearchResetService
 from src.service.system.announcement_service import announcement_service
-from src.service.system.optional_services import capabilities
 from src.service.system.status_service import StatusService
 
 router = APIRouter(

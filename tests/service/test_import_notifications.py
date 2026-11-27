@@ -1,9 +1,7 @@
 from contextlib import contextmanager
 
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
-from src.service.transfers.shared.import_notifications import (
-    create_new_media_reminder,
-)
+from src.service.transfers.imports.task_service import create_new_media_reminder
 
 
 @contextmanager

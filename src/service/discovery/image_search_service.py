@@ -1,3 +1,7 @@
+"""以图搜图与以文搜图服务（媒体缩略图与影片剧情图共用会话翻页骨架）。"""
+
+from __future__ import annotations
+
 import base64
 import json
 import uuid
@@ -13,23 +17,39 @@ from peewee import JOIN
 from PIL import Image as PillowImage
 from PIL import ImageOps, UnidentifiedImageError
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.config.config import settings
-from src.model import Image, ImageSearchSession, Media, MediaThumbnail, Movie
+from src.config.config import register_settings_reload_hook, settings
+from src.model import (
+    Image,
+    ImageSearchSession,
+    Media,
+    MediaThumbnail,
+    Movie,
+    MoviePlotImage,
+)
 from src.schema.catalog.actors import ImageResource
 from src.schema.discovery import (
     ImageSearchResultItemResource,
     ImageSearchSessionPageResource,
 )
+from src.schema.discovery.image_search import (
+    MoviePlotImageSearchResultItemResource,
+    MoviePlotImageSearchSessionPageResource,
+)
 from src.service.discovery.embedding_client import (
     EmbeddingClientError,
     get_embedding_client,
 )
-from src.service.discovery.image_search_index_space_service import (
+from src.service.discovery.image_search_index_service import (
     IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE,
     ImageSearchIndexRebuildRequiredError,
     ImageSearchIndexSpaceService,
+)
+from src.service.discovery.qdrant_plot_image_store import (
+    PlotImageVectorSearchHit,
+    QdrantPlotImageStore,
+    get_qdrant_plot_image_store,
 )
 from src.service.discovery.qdrant_thumbnail_store import (
     QdrantThumbnailStore,
@@ -361,6 +381,73 @@ class ImageSearchService(_BaseImageSearchService):
         return {int(thumbnail.id): thumbnail for thumbnail in query}
 
 
+class MoviePlotImageSearchService(_BaseImageSearchService):
+    SESSION_NOT_FOUND_MESSAGE = "plot image search session not found or expired"
+    PAGE_RESOURCE_CLASS = MoviePlotImageSearchSessionPageResource
+
+    def __init__(
+        self,
+        store: QdrantPlotImageStore | None = None,
+        embedder=None,
+    ) -> None:
+        super().__init__(store or get_qdrant_plot_image_store(), embedder=embedder)
+
+    @staticmethod
+    def _hit_record_id(hit: PlotImageVectorSearchHit) -> int:
+        return hit.plot_image_id
+
+    def _load_records(self, record_ids: Sequence[int]) -> dict[int, MoviePlotImage]:
+        return self._get_links(record_ids)
+
+    @staticmethod
+    def _get_links(plot_image_ids: Sequence[int]) -> dict[int, MoviePlotImage]:
+        if not plot_image_ids:
+            return {}
+        query = (
+            MoviePlotImage.select(MoviePlotImage, Image, Movie)
+            .join(Image)
+            .switch(MoviePlotImage)
+            .join(Movie, JOIN.INNER)
+            .where(
+                MoviePlotImage.id.in_(
+                    [int(item) for item in dict.fromkeys(plot_image_ids)]
+                ),
+                Movie.is_blacklisted == False,
+            )
+        )
+        return {link.id: link for link in query}
+
+    @staticmethod
+    def _build_item(
+        hit: PlotImageVectorSearchHit,
+        link: MoviePlotImage | None,
+        score_threshold: float | None,
+    ) -> MoviePlotImageSearchResultItemResource | None:
+        if score_threshold is not None and hit.score < float(score_threshold):
+            return None
+        if link is None:
+            logger.warning(
+                "Plot image search hit not found plot_image_id={}", hit.plot_image_id
+            )
+            return None
+        return MoviePlotImageSearchResultItemResource(
+            plot_image_id=link.id,
+            movie_id=link.movie_id,
+            movie_number=link.movie.movie_number,
+            score=hit.score,
+            image=ImageResource.from_attributes_model(link.image),
+        )
+
+
 @lru_cache(maxsize=1)
 def get_image_search_service() -> ImageSearchService:
     return ImageSearchService()
+
+
+@lru_cache(maxsize=1)
+def get_movie_plot_image_search_service() -> MoviePlotImageSearchService:
+    return MoviePlotImageSearchService()
+
+
+register_settings_reload_hook(get_image_search_service.cache_clear)
+register_settings_reload_hook(get_movie_plot_image_search_service.cache_clear)

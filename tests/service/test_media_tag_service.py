@@ -11,7 +11,7 @@ from src.model import (
     VideoItem,
 )
 from src.schema.playback.media_tags import MediaTagUpsertRequest
-from src.service.playback.media_tag_retag_service import MediaTagRetagService
+from src.service.playback.media_tag_service import MediaTagRetagService
 from src.service.playback.media_tag_service import (
     MediaTagRule,
     MediaTagService,

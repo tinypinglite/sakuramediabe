@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.model import get_database
 
 MEDIA_LOCK = 17001

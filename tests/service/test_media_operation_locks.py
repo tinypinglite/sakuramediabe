@@ -17,10 +17,13 @@ from src.plugins.manager import PluginManager
 from src.plugins.operation_lock import plugin_operation_lock
 from src.service.playback.media_clip_service import MediaClipService
 from src.service.playback.media_library_service import MediaLibraryService
+from src.service.playback.media_maintenance_service import MediaValidityScanService
 from src.service.playback.media_service import MediaService
-from src.service.playback.media_tag_retag_service import MediaTagRetagService
-from src.service.playback.media_tag_service import MediaTagService
-from src.service.playback.media_validity_scan_service import MediaValidityScanService
+from src.service.playback.media_tag_service import (
+    MediaTagRetagService,
+    MediaTagService,
+)
+from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
 from src.service.playback.operation_locks import (
     LIBRARY_LOCK,
     MEDIA_LOCK,
@@ -28,7 +31,6 @@ from src.service.playback.operation_locks import (
     MediaOperationBusy,
     media_operation_lock,
 )
-from src.service.playback.thumbnails.task_service import MediaThumbnailTaskService
 
 
 @contextmanager
@@ -200,7 +202,7 @@ def test_scanner_skips_library_deleted_after_enumeration(test_db, monkeypatch):
         yield
 
     monkeypatch.setattr(
-        "src.service.playback.media_validity_scan_service.media_operation_lock",
+        "src.service.playback.media_maintenance_service.media_operation_lock",
         delete_before_lock,
     )
 

@@ -5,15 +5,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from math import log1p
 
-from peewee import JOIN, Case, fn
+from peewee import Case, fn
 
 from src.common.runtime_time import runtime_now
-from src.common.service_helpers import validate_page, with_movie_card_relations
-from src.model import Actor, Image, Movie, MovieActor
-from src.schema.catalog.movies import MovieListItemResource
+from src.model import Actor, Movie, MovieActor
 from src.schema.common.pagination import PageResponse
 from src.schema.discovery import HotActressReleaseMovieResource, HotActressResource
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.actor_service import ActorService
+from src.service.catalog.movie_query_service import load_movie_cards_by_ids
+from src.service.helpers import validate_page
 
 
 @dataclass(frozen=True)
@@ -161,39 +161,22 @@ class HotActressReleaseService:
         cls,
         scored_movies: list[_ScoredMovie],
     ) -> list[HotActressReleaseMovieResource]:
-        movie_ids = [item.movie_id for item in scored_movies]
+        if not scored_movies:
+            return []
+        movies_by_id = load_movie_cards_by_ids([item.movie_id for item in scored_movies])
         actor_ids = [item.actor_id for item in scored_movies]
-        movie_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-        movies_by_id = {
-            movie.id: movie
-            for movie in movie_query.where(Movie.id.in_(movie_ids))
-        }
-        movies = [movies_by_id[item.movie_id] for item in scored_movies if item.movie_id in movies_by_id]
-        attach_movie_list_media(movies)
-
-        profile_image_override = Image.alias()
         actors_by_id = {
             actor.id: actor
-            for actor in (
-                Actor.select(Actor, Image, profile_image_override)
-                .join(Image, JOIN.LEFT_OUTER, on=(Actor.profile_image == Image.id))
-                .switch(Actor)
-                .join(
-                    profile_image_override,
-                    JOIN.LEFT_OUTER,
-                    on=(Actor.profile_image_override == profile_image_override.id),
-                    attr="profile_image_override",
-                )
-                .where(Actor.id.in_(actor_ids))
+            for actor in ActorService.actor_query(include_movie_count=False).where(
+                Actor.id.in_(actor_ids)
             )
         }
         resources: list[HotActressReleaseMovieResource] = []
         for scored_movie in scored_movies:
-            movie = movies_by_id.get(scored_movie.movie_id)
+            movie_resource = movies_by_id.get(scored_movie.movie_id)
             actor = actors_by_id.get(scored_movie.actor_id)
-            if movie is None or actor is None:
+            if movie_resource is None or actor is None:
                 continue
-            movie_resource = MovieListItemResource.from_attributes_model(movie)
             actress_resource = HotActressResource.model_validate(
                 {
                     "id": actor.id,

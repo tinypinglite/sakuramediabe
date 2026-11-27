@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from src.common.service_helpers import emit_progress
+from src.service.helpers import emit_progress
 from src.config.config import settings
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
 from src.model import BackgroundTaskRun, MediaLibrary

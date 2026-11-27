@@ -10,15 +10,11 @@ from collections.abc import Iterator, Sequence
 from loguru import logger
 from peewee import fn
 
-from src.api.exception.errors import ApiError
-from src.common.service_helpers import (
-    emit_progress,
-    find_movie_by_number,
-    with_movie_card_relations,
-)
+from src.common.errors import ApiError
+from src.config.optional_services import movie_similarity_enabled
 from src.model import Movie, MovieActor, MovieTag
 from src.schema.catalog.movies import MovieListItemResource
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.movie_query_service import attach_movie_list_media
 from src.service.discovery.qdrant_movie_similarity_store import (
     MovieSimilarityIndexError,
     MovieSimilarityIndexNotReadyError,
@@ -27,7 +23,11 @@ from src.service.discovery.qdrant_movie_similarity_store import (
     QdrantMovieSimilarityStore,
     get_qdrant_movie_similarity_store,
 )
-from src.service.system.optional_services import movie_similarity_enabled
+from src.service.helpers import (
+    emit_progress,
+    find_movie_by_number,
+    with_movie_card_relations,
+)
 
 SIM_WEIGHT_ACTOR = 0.6
 SIM_WEIGHT_TAG = 0.4

@@ -28,6 +28,7 @@ from src.schema.playback.media_tags import (
 )
 from src.service.playback import (
     MediaPlaybackService,
+    MediaPointService,
     MediaService,
     MediaThumbnailService,
 )
@@ -73,7 +74,7 @@ def reset_media_thumbnails(
     current_user=Depends(get_current_user),
 ):
     reset_count = (
-        MediaService.force_reset_media_thumbnails(payload.media_ids)
+        MediaThumbnailService.force_reset_media_thumbnails(payload.media_ids)
         if payload.force
         else MediaThumbnailService.reset_terminal_media(payload.media_ids)
     )
@@ -177,7 +178,7 @@ def list_media_points_for_media(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_points(media_id)
+    return MediaPointService.list_points(media_id)
 
 
 @router.get("/{media_id}/tags", response_model=MediaTagAssignmentResource)

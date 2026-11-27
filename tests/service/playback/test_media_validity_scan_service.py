@@ -5,7 +5,7 @@ from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
 )
-from src.service.playback.media_validity_scan_service import MediaValidityScanService
+from src.service.playback.media_maintenance_service import MediaValidityScanService
 
 
 class Reporter:

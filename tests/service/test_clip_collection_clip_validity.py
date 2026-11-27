@@ -24,4 +24,5 @@ def test_clip_collection_list_omits_empty_clip_placeholder(test_db):
     assert summary[0].cover_image is None
     assert detail.clip_count == 0
     assert detail.cover_image is None
-    assert MediaClip.get_or_none(MediaClip.id == clip.id) is None
+    # 只读查询通过 SQL 过滤未完成占位行，不再在 GET 路径执行破坏性删除。
+    assert MediaClip.get_or_none(MediaClip.id == clip.id) is not None

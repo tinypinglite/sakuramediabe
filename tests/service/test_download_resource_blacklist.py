@@ -18,7 +18,7 @@ from src.model import (
 )
 from src.plugins.provider_protocol import ProviderOperationError, RemoteDownloadTask
 from src.schema.transfers.downloads import DownloadRequestCreateRequest
-from src.service.transfers.downloads import resource_hash
+from src.service.transfers.downloads import source_resolver as resource_hash
 from src.service.transfers.downloads.request_service import DownloadRequestService
 from src.service.transfers.downloads.task_service import DownloadTaskService
 

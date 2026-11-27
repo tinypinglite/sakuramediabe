@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.media_paths import MOVIE_SUBTITLE_EXTENSIONS, movie_subtitle_dir
 
 

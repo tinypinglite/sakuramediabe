@@ -1,15 +1,14 @@
-"""Download task ledger and host-side import handoff."""
+"""Download task ledger, resource blacklist queries, and host-side import handoff."""
 
 from __future__ import annotations
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.media_import_status import (
     IMPORT_STATUS_FAILED,
     IMPORT_STATUS_PENDING,
     IMPORT_STATUS_RUNNING,
     IMPORT_STATUS_SKIPPED,
 )
-from src.common.service_helpers import validate_page, with_movie_card_relations
 from src.i18n import translate
 from src.model import (
     DownloadResourceBlacklist,
@@ -18,34 +17,92 @@ from src.model import (
     Movie,
 )
 from src.model.base import get_database
-from src.plugins.provider_protocol import (
-    MEDIA_PROVIDER_REGISTRY,
-    ProviderOperationError,
-    ProviderUnavailableError,
-)
+from src.plugins.provider_protocol import ProviderOperationError
 from src.schema.common.pagination import PageResponse
 from src.schema.transfers.downloads import (
+    DownloadResourceBlacklistItemResource,
+    DownloadResourceBlacklistQuery,
+    DownloadResourceBlacklistSubmissionResource,
     DownloadTaskBatchImportResponse,
     DownloadTaskFileResource,
     DownloadTaskImportResponse,
     DownloadTaskResource,
 )
+from src.service.helpers import validate_page, with_movie_card_relations
+from src.service.playback.provider_helpers import provider_error, storage_provider
 from src.service.transfers.downloads.common import (
-    build_task_movie_filter,
     download_provider,
     is_download_complete,
-    library_handle_for,
     normalize_state_filters,
-    provider_error,
     require_task,
     resolve_task_sort,
 )
-from src.service.transfers.downloads.resource_hash import canonical_info_hash
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.downloads.source_resolver import canonical_info_hash
+from src.service.transfers.imports.task_service import ImportTaskService
+
+
+class DownloadResourceBlacklistService:
+    """下载资源黑名单只读查询。"""
+
+    @staticmethod
+    def list_items(
+        query: DownloadResourceBlacklistQuery,
+    ) -> PageResponse[DownloadResourceBlacklistItemResource]:
+        total = DownloadResourceBlacklist.select().count()
+        rows = list(
+            DownloadResourceBlacklist.select()
+            .order_by(
+                DownloadResourceBlacklist.created_at.desc(),
+                DownloadResourceBlacklist.id.desc(),
+            )
+            .paginate(query.page, query.page_size)
+        )
+        hashes = [row.info_hash for row in rows]
+        latest_submissions: dict[str, DownloadSubmissionRecord] = {}
+        if hashes:
+            for record in (
+                DownloadSubmissionRecord.select()
+                .where(DownloadSubmissionRecord.info_hash.in_(hashes))
+                .order_by(DownloadSubmissionRecord.id.desc())
+            ):
+                latest_submissions.setdefault(record.info_hash, record)
+
+        items: list[DownloadResourceBlacklistItemResource] = []
+        for row in rows:
+            record = latest_submissions.get(row.info_hash)
+            latest_submission = (
+                DownloadResourceBlacklistSubmissionResource(
+                    movie_number=record.movie_number,
+                    indexer_name=record.indexer_name,
+                    title=record.title,
+                    client_id=record.client_id,
+                    task_id=record.task_id,
+                    submitted_at=record.created_at,
+                )
+                if record is not None
+                else None
+            )
+            items.append(
+                DownloadResourceBlacklistItemResource(
+                    info_hash=row.info_hash,
+                    blacklisted_at=row.created_at,
+                    latest_submission=latest_submission,
+                )
+            )
+        return PageResponse[DownloadResourceBlacklistItemResource](
+            items=items,
+            page=query.page,
+            page_size=query.page_size,
+            total=total,
+        )
 
 
 class DownloadTaskService:
-    DEFAULT_IMPORTABLE_STATUSES = {IMPORT_STATUS_PENDING, IMPORT_STATUS_FAILED, IMPORT_STATUS_SKIPPED}
+    DEFAULT_IMPORTABLE_STATUSES = {
+        IMPORT_STATUS_PENDING,
+        IMPORT_STATUS_FAILED,
+        IMPORT_STATUS_SKIPPED,
+    }
 
     @classmethod
     def list_tasks(
@@ -63,19 +120,17 @@ class DownloadTaskService:
         if client_id is not None:
             query = query.where(DownloadTask.client == client_id)
         if movie_number and movie_number.strip():
-            query = query.where(build_task_movie_filter(movie_number))
+            query = query.where(DownloadTask.movie == movie_number.strip())
         normalized_states = normalize_state_filters(state, field_name="state")
         if normalized_states is not None:
             query = query.where(DownloadTask.state.in_(tuple(sorted(normalized_states))))
         total = query.count()
         tasks = list(query.order_by(*resolve_task_sort(sort)).paginate(page, page_size))
-        movies_by_number = cls._load_movies_for_tasks(tasks)
-        blacklistable_task_ids = cls._load_blacklistable_task_ids(tasks)
         return PageResponse[DownloadTaskResource](
             items=DownloadTaskResource.from_models(
                 tasks,
-                movies_by_number=movies_by_number,
-                blacklistable_task_ids=blacklistable_task_ids,
+                movies_by_number=cls._load_movies_for_tasks(tasks),
+                blacklistable_task_ids=cls._load_blacklistable_task_ids(tasks),
             ),
             page=page,
             page_size=page_size,
@@ -88,8 +143,10 @@ class DownloadTaskService:
         if not numbers:
             return {}
         movies, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-        movies = movies.where(Movie.movie_number.in_(numbers))
-        return {movie.movie_number: movie for movie in movies}
+        return {
+            movie.movie_number: movie
+            for movie in movies.where(Movie.movie_number.in_(numbers))
+        }
 
     @staticmethod
     def _load_blacklistable_task_ids(tasks) -> set[int]:
@@ -101,7 +158,7 @@ class DownloadTaskService:
         if not task_ids:
             return set()
         latest_sources: dict[int, tuple[str, str]] = {}
-        records = (
+        for record in (
             DownloadSubmissionRecord.select(
                 DownloadSubmissionRecord.task_id,
                 DownloadSubmissionRecord.source_kind,
@@ -109,12 +166,10 @@ class DownloadTaskService:
             )
             .where(DownloadSubmissionRecord.task_id.in_(task_ids))
             .order_by(DownloadSubmissionRecord.id.desc())
-        )
-        for record in records:
+        ):
             if record.task_id is not None:
                 latest_sources.setdefault(
-                    record.task_id,
-                    (record.source_kind, record.info_hash),
+                    record.task_id, (record.source_kind, record.info_hash)
                 )
         return {
             task_id
@@ -132,8 +187,6 @@ class DownloadTaskService:
                 "Cannot delete a download task while importing media",
                 {"task_id": task.id},
             )
-        # 规范 hash 用于失败资源拉黑；失败/跳过的任务删除前必须拉黑资源，
-        # hash 无法规范化时保持原有语义：拒绝删除，不碰远端。
         info_hash = None
         if task.import_status in {IMPORT_STATUS_FAILED, IMPORT_STATUS_SKIPPED}:
             record = (
@@ -142,17 +195,13 @@ class DownloadTaskService:
                 .order_by(DownloadSubmissionRecord.id.desc())
                 .first()
             )
-            # 黑名单仍只保存 BT hash；eD2k/HTTP 任务删除时不能把资源 key 当 BTIH。
             if record is None or record.source_kind in {"magnet", "torrent"}:
-                candidate = (
-                    (record.info_hash if record else "") or task.remote_id
-                ).strip()
+                candidate = ((record.info_hash if record else "") or task.remote_id).strip()
                 if candidate:
                     info_hash = canonical_info_hash(candidate)
         try:
             download_provider(task.client).delete_task(
-                remote_id=task.remote_id,
-                delete_files=delete_files,
+                remote_id=task.remote_id, delete_files=delete_files
             )
         except ProviderOperationError as exc:
             if exc.code != "source_not_found":
@@ -165,7 +214,9 @@ class DownloadTaskService:
         }
         with get_database().atomic():
             if info_hash is not None:
-                DownloadResourceBlacklist.insert(info_hash=info_hash).on_conflict_ignore().execute()
+                DownloadResourceBlacklist.insert(
+                    info_hash=info_hash
+                ).on_conflict_ignore().execute()
             task.delete_instance()
         return removed
 
@@ -205,27 +256,17 @@ class DownloadTaskService:
             allowed_download_statuses=importable_statuses,
         )
         return DownloadTaskImportResponse(
-            task_id=task.id,
-            task_run_id=accepted.task_run_id,
-            status="accepted",
+            task_id=task.id, task_run_id=accepted.task_run_id, status="accepted"
         )
 
     @classmethod
-    def trigger_import_batch(
-        cls,
-        task_ids: list[int],
-    ) -> DownloadTaskBatchImportResponse:
-        """批量重新导入：只接受已下载完成且导入失败/跳过的任务。
-
-        校验不通过的 id 进 skipped 清单；有效任务按媒体库分组，每个库入队一次
-        批量任务运行。同库已有导入/迁移任务时新任务进入 pending 队列，不阻塞提交。
-        """
+    def trigger_import_batch(cls, task_ids: list[int]) -> DownloadTaskBatchImportResponse:
         retryable_statuses = {IMPORT_STATUS_FAILED, IMPORT_STATUS_SKIPPED}
         normalized_ids = list(dict.fromkeys(task_ids))
-        tasks = list(
-            DownloadTask.select().where(DownloadTask.id.in_(normalized_ids))
-        )
-        tasks_by_id = {task.id: task for task in tasks}
+        tasks_by_id = {
+            task.id: task
+            for task in DownloadTask.select().where(DownloadTask.id.in_(normalized_ids))
+        }
         skipped_task_ids: list[int] = []
         retryable_tasks: list[DownloadTask] = []
         for task_id in normalized_ids:
@@ -241,8 +282,7 @@ class DownloadTaskService:
             retryable_tasks.append(task)
         if not retryable_tasks:
             return DownloadTaskBatchImportResponse(
-                accepted_count=0,
-                skipped_task_ids=skipped_task_ids,
+                accepted_count=0, skipped_task_ids=skipped_task_ids
             )
         tasks_by_library: dict[int, list[DownloadTask]] = {}
         for task in retryable_tasks:
@@ -254,13 +294,11 @@ class DownloadTaskService:
                 allowed_statuses=retryable_statuses,
             )
         return DownloadTaskBatchImportResponse(
-            accepted_count=len(retryable_tasks),
-            skipped_task_ids=skipped_task_ids,
+            accepted_count=len(retryable_tasks), skipped_task_ids=skipped_task_ids
         )
 
     @classmethod
     def list_task_files(cls, task_id: int) -> list[DownloadTaskFileResource]:
-        """列出下载任务源内的文件；仅已完成且带来源引用的任务可查看。"""
         task = require_task(task_id)
         if task.completed_source_ref is None:
             raise ApiError(
@@ -269,16 +307,7 @@ class DownloadTaskService:
                 "该下载任务没有可查看的文件",
                 {"task_id": task.id},
             )
-        library = task.client.library
-        try:
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
-        except ProviderUnavailableError as exc:
-            raise ApiError(
-                503,
-                "provider_not_installed",
-                "媒体提供方未安装",
-                {"provider_key": library.provider_key},
-            ) from exc
+        storage = storage_provider(task.client.library)
         try:
             scanned = tuple(
                 storage.scan_import_source(source_ref=task.completed_source_ref)
@@ -293,8 +322,7 @@ class DownloadTaskService:
                 {"task_id": task.id},
             ) from exc
         files = sorted(
-            scanned,
-            key=lambda item: (item.relative_path.casefold(), item.relative_path),
+            scanned, key=lambda item: (item.relative_path.casefold(), item.relative_path)
         )
         return [
             DownloadTaskFileResource(

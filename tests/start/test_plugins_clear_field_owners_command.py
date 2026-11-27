@@ -7,7 +7,7 @@ def _invoke(monkeypatch, *args, affected: int = 3):
     runner = CliRunner()
     monkeypatch.setattr("src.start.commands._ensure_database_ready", lambda: None)
     monkeypatch.setattr(
-        "src.service.catalog.movie_ownership_gateway.MovieOwnershipGateway.release_plugin_owners",
+        "src.service.catalog.ownership_gateway.MovieOwnershipGateway.release_plugin_owners",
         lambda plugin_id, fields: affected,
     )
     return runner.invoke(main, ["plugins", "clear-field-owners", *args])
@@ -40,7 +40,7 @@ def test_plugins_clear_field_owners_reports_invalid_field(monkeypatch):
     runner = CliRunner()
     monkeypatch.setattr("src.start.commands._ensure_database_ready", lambda: None)
     monkeypatch.setattr(
-        "src.service.catalog.movie_ownership_gateway.MovieOwnershipGateway.release_plugin_owners",
+        "src.service.catalog.ownership_gateway.MovieOwnershipGateway.release_plugin_owners",
         lambda plugin_id, fields: (_ for _ in ()).throw(
             ValueError("非受保护字段: ['heat']")
         ),

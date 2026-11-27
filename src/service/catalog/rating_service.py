@@ -3,12 +3,7 @@ from collections.abc import Iterable
 
 from peewee import fn
 
-from src.api.exception.errors import ApiError
-from src.common.service_helpers import (
-    ensure_unique_name,
-    find_movie_by_number,
-    require_record,
-)
+from src.common.errors import ApiError
 from src.model import Movie, MovieRating, RatingDimension, get_database
 from src.schema.catalog.ratings import (
     MovieRatingResource,
@@ -16,6 +11,11 @@ from src.schema.catalog.ratings import (
     MovieRatingValueResource,
     RatingDimensionResource,
     RatingDimensionUpsertRequest,
+)
+from src.service.helpers import (
+    ensure_unique_name,
+    find_movie_by_number,
+    require_record,
 )
 
 # 维度最低分固定 1；新维度默认 1-5，可选 1-10/1-100；影片总分固定 1-5。

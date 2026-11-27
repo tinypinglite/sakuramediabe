@@ -5,7 +5,6 @@ from string import Formatter
 
 from src.i18n.catalog import CATALOG_DIR, _select_value, translate
 from src.i18n.locale import SUPPORTED_LANGUAGES
-from src.service.system.activity.task_text import TASK_NAME_REGISTRY
 
 
 def _load_catalog(filename: str) -> dict:
@@ -436,28 +435,18 @@ def test_catalogs_keep_key_and_placeholder_parity():
         assert _placeholders(zh[key]) == _placeholders(en[key]), key
 
 
-def test_every_registered_task_name_has_both_catalogs():
-    zh = _load_catalog("zh-CN.json")
-    en = _load_catalog("en.json")
-
-    for task_key in TASK_NAME_REGISTRY:
-        key = f"tasks.{task_key}.name"
-        assert key in zh, task_key
-        assert key in en, task_key
-
-
 def test_every_host_job_has_name_in_both_catalogs():
-    from src.scheduler.registry import JOB_REGISTRY_BY_KEY
+    from src.scheduler.registry import all_task_definitions
 
     zh = _load_catalog("zh-CN.json")
     en = _load_catalog("en.json")
 
-    for task_key, job_def in JOB_REGISTRY_BY_KEY.items():
+    for job_def in all_task_definitions():
         if job_def.plugin_id is not None:
             continue
-        key = f"tasks.{task_key}.name"
-        assert key in zh, task_key
-        assert key in en, task_key
+        key = f"tasks.{job_def.task_key}.name"
+        assert key in zh, job_def.task_key
+        assert key in en, job_def.task_key
 
 
 def test_host_notification_keys_exist_in_both_catalogs():

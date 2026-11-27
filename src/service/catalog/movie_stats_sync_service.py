@@ -13,7 +13,7 @@ from src.plugins.extensions.stats import (
     PluginMovieStatsSnapshot,
     validate_stats_snapshot,
 )
-from src.service.catalog.movie_stats_source_service import (
+from src.service.catalog.plugin_sources import (
     MovieStatsSourceService,
     MovieStatsSourceUnavailable,
 )

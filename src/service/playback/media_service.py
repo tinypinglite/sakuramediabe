@@ -1,34 +1,27 @@
+"""媒体列表、重复/多版本/失效管理、播放进度更新与删除服务。
+
+时刻 CRUD 见 ``media_point_service``；缩略图生成/重置见 ``media_thumbnail_service``。
+"""
+
+from __future__ import annotations
+
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Literal
-from uuid import uuid4
 
 import peewee
 from loguru import logger
 
-from src.api.exception.errors import ApiError
-from src.common.image_store import delete_image_file, read_image_bytes, write_image_file
-from src.common.media_paths import media_point_image_relative_path
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    paginate,
-    require_by_id,
-    require_record,
-    resolve_sort,
-    resolve_sort_expression,
-    validate_page,
-    with_movie_card_relations,
-)
-from src.common.text_search import split_search_terms
+from src.config.optional_services import image_search_enabled
 from src.model import (
     Actor,
     Image,
     Media,
     MediaLibrary,
-    MediaPoint,
     MediaProgress,
     MediaThumbnail,
-    MomentCollectionItem,
     Movie,
     MovieActor,
     MovieTag,
@@ -36,8 +29,8 @@ from src.model import (
     VideoCollection,
     VideoCollectionItem,
     VideoItem,
+    get_database,
 )
-from src.model.base import get_database
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
@@ -50,10 +43,7 @@ from src.schema.playback.media import (
     DuplicateMediaListItemResource,
     InvalidMediaResource,
     MediaListItemResource,
-    MediaPointCreateRequest,
     MediaPointKind,
-    MediaPointListItemResource,
-    MediaPointResource,
     MediaProgressResource,
     MediaProgressUpdateRequest,
     MediaThumbnailGenerationState,
@@ -63,45 +53,32 @@ from src.schema.playback.media import (
 from src.schema.videos.items import VideoCollectionRef
 from src.service.catalog.image_cleanup_service import ImageCleanupService
 
-# 直接从子模块导入：collections/__init__ 会引入 clip_collection_service -> playback 形成循环，
-# 绕开包级 __init__ 的初始化顺序依赖。
+# 直接从子模块导入，避免与 collections/__init__ 的反向初始化顺序纠缠。
 from src.service.collections.playlist_service import PlaylistService
 from src.service.discovery import get_qdrant_thumbnail_store
+from src.service.helpers import (
+    paginate,
+    require_by_id,
+    resolve_sort_expression,
+    validate_page,
+    with_movie_card_relations,
+)
 from src.service.playback.media_state_migration_service import (
     MediaStateMigrationResult,
     MediaStateMigrationService,
 )
 from src.service.playback.media_tag_service import MediaTagService
 from src.service.playback.media_thumbnail_service import MediaThumbnailService
+from src.service.playback.media_thumbnail_storage import ThumbnailAdoptionService
 from src.service.playback.operation_locks import (
     MEDIA_LOCK,
     MOVIE_MEDIA_LOCK,
     media_operation_lock,
 )
 from src.service.playback.provider_helpers import media_handle_for, provider_error
-from src.service.playback.search_filters import keyword_conditions
-from src.service.playback.thumbnails.adoption import ThumbnailAdoptionService
-from src.service.system.optional_services import image_search_enabled
-
-
-def _video_title_conditions(term: str) -> list:
-    """视频时刻按视频标题匹配：MediaPoint 只存 video_item_id 快照，走子查询。
-
-    title 的 `.contains()` 在 PostgreSQL 上是 ILIKE，无需再做大小写归一。
-    """
-    return [
-        MediaPoint.video_item_id.in_(
-            VideoItem.select(VideoItem.id).where(VideoItem.title.contains(term))
-        )
-    ]
 
 
 class MediaService:
-    MEDIA_POINT_SORT_FIELDS = {
-        "created_at:desc": [MediaPoint.created_at.desc(), MediaPoint.id.desc()],
-        "created_at:asc": [MediaPoint.created_at.asc(), MediaPoint.id.asc()],
-    }
-
     MEDIA_LIST_SORT_FIELD_MAP = {
         "file_size_bytes": Media.file_size_bytes,
         "heat": Movie.heat,
@@ -114,48 +91,7 @@ class MediaService:
         return require_by_id(Media, media_id, "media", error_message="Media not found")
 
     @staticmethod
-    def _to_media_point_resource(point: MediaPoint) -> MediaPointResource:
-        return MediaPointResource(
-            point_id=point.id,
-            media_id=point.media_id,
-            thumbnail_id=point.thumbnail_id,
-            offset_seconds=point.offset_seconds,
-            image=ImageResource.from_attributes_model(point.image),
-            created_at=point.created_at,
-        )
-
-    @staticmethod
-    def _point_query_with_image():
-        return (
-            MediaPoint.select(MediaPoint, Image).join(Image)
-        )
-
-    @staticmethod
-    def _require_thumbnail_for_media(media: Media, thumbnail_id: int) -> MediaThumbnail:
-        return require_record(
-            MediaThumbnail,
-            MediaThumbnail.id == thumbnail_id,
-            MediaThumbnail.media == media,
-            error_code="media_thumbnail_not_found",
-            error_message="Media thumbnail not found",
-            error_details={"media_id": media.id, "thumbnail_id": thumbnail_id},
-            query=MediaThumbnail.select(MediaThumbnail),
-        )
-
-    @classmethod
-    def _resolve_media_point_sort(cls, value: str | None) -> Sequence:
-        return resolve_sort(
-            value, cls.MEDIA_POINT_SORT_FIELDS,
-            default_key="created_at:desc", error_code="invalid_media_point_filter",
-        )
-
-    @staticmethod
-    def _validate_media_point_page(page: int, page_size: int) -> None:
-        validate_page(page, page_size, error_code="invalid_media_point_filter")
-
-    @staticmethod
-    def _media_point_kind_filter(kind: MediaPointKind):
-        # 按归属过滤：JAV 取有番号媒体，VIDEO 取非 JAV 视频媒体，ALL 不限制。
+    def _media_kind_filter(kind: MediaPointKind):
         if kind == MediaPointKind.JAV:
             return Media.movie.is_null(False)
         if kind == MediaPointKind.VIDEO:
@@ -260,11 +196,7 @@ class MediaService:
             [media.id for media in media_rows]
         )
         collections_by_video_id = cls._collections_by_video_id(
-            [
-                media.video_item_id
-                for media in media_rows
-                if media.video_item_id is not None
-            ]
+            [media.video_item_id for media in media_rows if media.video_item_id is not None]
         )
         return [
             cls._to_media_list_item_resource(
@@ -288,17 +220,12 @@ class MediaService:
                 VideoCollection.id,
                 VideoCollection.name,
             )
-            .join(
-                VideoCollection,
-                on=(VideoCollectionItem.collection == VideoCollection.id),
-            )
+            .join(VideoCollection, on=(VideoCollectionItem.collection == VideoCollection.id))
             .where(VideoCollectionItem.video_item.in_(video_ids))
             .order_by(VideoCollection.name.asc(), VideoCollection.id.asc())
         )
         for collection_row in collection_rows:
-            collections_by_video_id.setdefault(
-                collection_row.video_item_id, []
-            ).append(
+            collections_by_video_id.setdefault(collection_row.video_item_id, []).append(
                 VideoCollectionRef(
                     id=collection_row.collection.id,
                     name=collection_row.collection.name,
@@ -345,20 +272,15 @@ class MediaService:
     ) -> PageResponse[MediaListItemResource]:
         """跨 JAV 与 videos 域分页列出媒体，支持归属/库/女优/文件名筛选与排序。"""
         validate_page(page, page_size, error_code="invalid_media_filter")
-
         base_query = cls._media_list_query()
 
-        kind_filter = cls._media_point_kind_filter(kind)
+        kind_filter = cls._media_kind_filter(kind)
         if kind_filter is not None:
             base_query = base_query.where(kind_filter)
         if library_id is not None:
             base_query = base_query.where(Media.library == library_id)
         if actor_ids is not None:
-            # MovieActor.movie 指向 Movie.id，而 Media.movie 指向 Movie.movie_number，
-            # 两者不是同一标识符空间，须先转换成 movie_number 再筛 Media；
-            # 用 IN 子查询而非 JOIN，避免多女优命中同一影片时主查询出现重复行，
-            # 非 JAV 视频因 Media.movie 恒为 NULL 天然被排除，无需额外联动 kind。
-            # 子查询内联墓碑解析，避免每个 actor_id 一次额外查询。
+            # 子查询内联墓碑解析，避免每个 actor_id 一次额外查询，也避免 JOIN 造成重复行。
             canonical_actor_ids = Actor.select(
                 peewee.fn.COALESCE(Actor.merged_into, Actor.id)
             ).where(Actor.id.in_(actor_ids))
@@ -380,16 +302,11 @@ class MediaService:
         total = base_query.count()
         order_by = cls._build_media_list_sort(sort)
         rows = list(
-            base_query.order_by(*order_by)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+            base_query.order_by(*order_by).offset((page - 1) * page_size).limit(page_size)
         )
         items = cls._to_media_list_item_resources(rows)
         return PageResponse[MediaListItemResource](
-            items=items,
-            page=page,
-            page_size=page_size,
-            total=total,
+            items=items, page=page, page_size=page_size, total=total
         )
 
     @classmethod
@@ -403,12 +320,10 @@ class MediaService:
         include_processed: bool = False,
     ) -> PageResponse[MultiVersionMovieResource]:
         validate_page(page, page_size, error_code="invalid_media_filter")
-        current_snapshot = peewee.fn.STRING_AGG(
-            Media.id.cast("text"), ","
-        ).order_by(Media.id.asc())
-        stored_snapshot = peewee.fn.COALESCE(
-            Movie.multi_version_processed_snapshot, ""
+        current_snapshot = peewee.fn.STRING_AGG(Media.id.cast("text"), ",").order_by(
+            Media.id.asc()
         )
+        stored_snapshot = peewee.fn.COALESCE(Movie.multi_version_processed_snapshot, "")
         having = [peewee.fn.COUNT(Media.id) > 1]
         if not include_processed:
             having.append(stored_snapshot != current_snapshot)
@@ -437,9 +352,7 @@ class MediaService:
             groups = groups.where(~Media.movie.startswith("FC2"))
         total = groups.count()
         page_groups = list(
-            groups.order_by(
-                peewee.fn.MAX(Media.updated_at).desc(), Media.movie.asc()
-            )
+            groups.order_by(peewee.fn.MAX(Media.updated_at).desc(), Media.movie.asc())
             .offset((page - 1) * page_size)
             .limit(page_size)
             .tuples()
@@ -472,7 +385,9 @@ class MediaService:
                 for number, items in media_by_movie.items()
                 if len(items) > 1
             ],
-            page=page, page_size=page_size, total=total,
+            page=page,
+            page_size=page_size,
+            total=total,
         )
 
     @staticmethod
@@ -494,15 +409,9 @@ class MediaService:
             .tuples()
         ]
         if len(current_ids) < 2 or sorted(media_ids) != current_ids:
-            raise ApiError(
-                409,
-                "multi_version_changed",
-                "影片版本已变化，请刷新后重试",
-            )
+            raise ApiError(409, "multi_version_changed", "影片版本已变化，请刷新后重试")
         Movie.update(
-            multi_version_processed_snapshot=cls._multi_version_snapshot(
-                current_ids
-            )
+            multi_version_processed_snapshot=cls._multi_version_snapshot(current_ids)
         ).where(Movie.id == movie.id).execute()
 
     @staticmethod
@@ -531,11 +440,7 @@ class MediaService:
         )
         duplicate_hashes_query = (
             Media.select(Media.file_hash)
-            .where(
-                kind_filter,
-                Media.file_hash.is_null(False),
-                Media.file_hash != "",
-            )
+            .where(kind_filter, Media.file_hash.is_null(False), Media.file_hash != "")
             .group_by(Media.file_hash)
             .having(peewee.fn.COUNT(Media.id) > 1)
         )
@@ -570,7 +475,6 @@ class MediaService:
             media_by_hash[media.file_hash].append(
                 DuplicateMediaListItemResource(**item.model_dump())
             )
-
         return PageResponse[DuplicateMediaGroupResource](
             items=[
                 DuplicateMediaGroupResource(
@@ -584,147 +488,6 @@ class MediaService:
             page_size=page_size,
             total=total,
         )
-
-    @classmethod
-    def list_media_points(
-        cls,
-        *,
-        page: int = 1,
-        page_size: int = 20,
-        sort: str | None = None,
-        kind: MediaPointKind = MediaPointKind.JAV,
-        keyword: str | None = None,
-        exclude_collection_id: int | None = None,
-    ) -> PageResponse[MediaPointListItemResource]:
-        cls._validate_media_point_page(page, page_size)
-        start = (page - 1) * page_size
-        order_by = cls._resolve_media_point_sort(sort)
-        kind_filter = None
-        number_column = None
-        text_condition_builder = None
-        if kind == MediaPointKind.JAV:
-            kind_filter = MediaPoint.movie_number.is_null(False)
-            number_column = MediaPoint.movie_number
-        elif kind == MediaPointKind.VIDEO:
-            kind_filter = MediaPoint.video_item_id.is_null(False)
-            text_condition_builder = _video_title_conditions
-        else:
-            number_column = MediaPoint.movie_number
-            text_condition_builder = _video_title_conditions
-        points_query = cls._point_query_with_image()
-        if kind_filter is not None:
-            points_query = points_query.where(kind_filter)
-        for condition in keyword_conditions(
-            split_search_terms(
-                keyword, error_code="invalid_media_point_filter"
-            ),
-            number_column=number_column,
-            text_condition_builder=text_condition_builder,
-        ):
-            points_query = points_query.where(condition)
-        if exclude_collection_id is not None:
-            points_query = points_query.where(
-                MediaPoint.id.not_in(
-                    MomentCollectionItem.select(MomentCollectionItem.point).where(
-                        MomentCollectionItem.collection == exclude_collection_id
-                    )
-                )
-            )
-        total = points_query.count()
-        points = list(
-            points_query
-            .order_by(*order_by)
-            .offset(start)
-            .limit(page_size)
-        )
-        items = [
-            MediaPointListItemResource(
-                point_id=point.id,
-                media_id=point.media_id,
-                movie_number=point.movie_number,
-                video_item_id=point.video_item_id,
-                thumbnail_id=point.thumbnail_id,
-                offset_seconds=point.offset_seconds,
-                image=ImageResource.from_attributes_model(point.image),
-                created_at=point.created_at,
-            )
-            for point in points
-        ]
-        return PageResponse[MediaPointListItemResource](
-            items=items,
-            page=page,
-            page_size=page_size,
-            total=total,
-        )
-
-    @classmethod
-    def list_points(cls, media_id: int) -> list[MediaPointResource]:
-        cls._require_media(media_id)
-        points = (
-            cls._point_query_with_image()
-            .where(MediaPoint.media == media_id)
-            .order_by(MediaPoint.id)
-        )
-        return [cls._to_media_point_resource(point) for point in points]
-
-    @classmethod
-    def create_point(
-        cls,
-        media_id: int,
-        payload: MediaPointCreateRequest,
-    ) -> tuple[MediaPointResource, bool]:
-        media = cls._require_media(media_id)
-        thumbnail = cls._require_thumbnail_for_media(media, payload.thumbnail_id)
-        with get_database().atomic():
-            point = (
-                MediaPoint.select()
-                .where(
-                    MediaPoint.media == media,
-                    MediaPoint.thumbnail == thumbnail,
-                )
-                .order_by(MediaPoint.id)
-                .first()
-            )
-            if point is not None:
-                point = cls._point_query_with_image().where(MediaPoint.id == point.id).get()
-                return cls._to_media_point_resource(point), False
-
-            # 时刻钉图是用户资产：拷贝来源缩略图字节为自有副本，之后与缩略图生命周期解绑，
-            # 来源媒体重置/重生成缩略图都不会影响已钉下的时刻。
-            try:
-                image_bytes = read_image_bytes(thumbnail.image.origin)
-            except FileNotFoundError as exc:
-                raise ApiError(
-                    500, "thumbnail_image_missing", "缩略图文件缺失，无法创建时刻"
-                ) from exc
-            relative_path = media_point_image_relative_path(
-                f"{uuid4().hex}.webp"
-            ).as_posix()
-            write_image_file(relative_path, image_bytes)
-            try:
-                image = Image.create(origin=relative_path)
-                point = MediaPoint.create(
-                    media=media,
-                    thumbnail=thumbnail,
-                    image=image,
-                    movie_number=media.movie_number,
-                    video_item_id=media.video_item_id,
-                    offset_seconds=thumbnail.offset,
-                )
-                point = cls._point_query_with_image().where(MediaPoint.id == point.id).get()
-            except Exception:
-                delete_image_file(relative_path)
-                raise
-        return cls._to_media_point_resource(point), True
-
-    @classmethod
-    def delete_point_by_id(cls, point_id: int) -> None:
-        with get_database().atomic():
-            point = require_by_id(MediaPoint, point_id, "media_point")
-            image = point.image
-            point.delete_instance()
-            obsolete_paths = ImageCleanupService.delete_image_record_if_unused(image)
-        ImageCleanupService.delete_obsolete_image_files(obsolete_paths)
 
     @classmethod
     def update_progress(
@@ -766,28 +529,31 @@ class MediaService:
         sync_video_member: bool = True,
         migration_excluded_media_ids: frozenset[int] = frozenset(),
     ) -> None:
+        video_item_id_to_delete: int | None = None
         with media_operation_lock(MEDIA_LOCK, media_id):
             media = cls._require_media(media_id)
-            # 非 JAV 视频条目与媒体一一对应：删除媒体即删除条目，合集成员随外键级联清理。
-            # [sync_video_member] 仅供条目自身的删除链路关闭，避免递归回到这里。
+            # 非 JAV 视频条目与媒体一一对应：先退出单条媒体锁再交由 VideoItemService
+            # 统一删除关联媒体与条目，既保留并发锁检查又避免重入递归。
             if sync_video_member and media.video_item_id is not None:
-                from src.service.videos.video_item_service import VideoItemService
-
-                VideoItemService.delete_video(media.video_item_id)
-                return
-
-            movie_id = media.movie.id if media.movie_number else None
-            movie_lock = (
-                media_operation_lock(MOVIE_MEDIA_LOCK, movie_id)
-                if movie_id is not None
-                else nullcontext()
-            )
-            with movie_lock:
-                cls._delete_media_record(
-                    media,
-                    movie_id=movie_id,
-                    migration_excluded_media_ids=migration_excluded_media_ids,
+                video_item_id_to_delete = media.video_item_id
+            else:
+                movie_id = media.movie.id if media.movie_number else None
+                movie_lock = (
+                    media_operation_lock(MOVIE_MEDIA_LOCK, movie_id)
+                    if movie_id is not None
+                    else nullcontext()
                 )
+                with movie_lock:
+                    cls._delete_media_record(
+                        media,
+                        movie_id=movie_id,
+                        migration_excluded_media_ids=migration_excluded_media_ids,
+                    )
+
+        if video_item_id_to_delete is not None:
+            from src.service.videos.video_item_service import VideoItemService
+
+            VideoItemService.delete_video(video_item_id_to_delete)
 
     @staticmethod
     def _collect_unused_image_paths(image_ids: Sequence[int]) -> set[str]:
@@ -800,7 +566,6 @@ class MediaService:
 
     @staticmethod
     def _delete_media_vectors_best_effort(media: Media) -> None:
-        # 仅 JAV 媒体缩略图会进向量库；非 JAV 缩略图落 SKIPPED 从不入库，跳过空删省一次远端往返。
         if not media.movie_number or not image_search_enabled():
             return
         try:
@@ -824,14 +589,9 @@ class MediaService:
                 storage = MEDIA_PROVIDER_REGISTRY.storage_for(media_handle.library)
                 storage.delete_media(media=media_handle)
             except ProviderUnavailableError as exc:
-                raise ApiError(
-                    503,
-                    "provider_not_installed",
-                    "媒体提供方未安装",
-                ) from exc
+                raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
             except ProviderOperationError as exc:
                 if exc.code != "source_not_found":
-                    # Provider 已确认来源不存在时，继续清理本地元数据；其余错误统一映射。
                     raise provider_error(exc, include_details=False) from exc
         thumbnail_image_ids = [
             image_id
@@ -843,31 +603,22 @@ class MediaService:
         migration_result: MediaStateMigrationResult | None = None
 
         with get_database().atomic():
-            # 缩略图先按文件指纹归档：归档行持有 Image 引用，随后的清理不会删除
-            # 记录与物理文件，同 hash 文件再次入库即可直接收养。
             ThumbnailAdoptionService.archive_media_thumbnails(media)
             if movie_id is not None:
-                # 同一影片并发删除多个版本时，串行判定“是否已经删到最后一份”。
                 Movie.select(Movie.id).where(Movie.id == movie_id).for_update().get()
                 target = MediaStateMigrationService.resolve_target_media(
                     media,
                     excluded_media_ids=migration_excluded_media_ids,
                 )
                 if target is not None:
-                    migration_result = MediaStateMigrationService.migrate(
-                        media,
-                        target,
-                    )
+                    migration_result = MediaStateMigrationService.migrate(media, target)
                     obsolete_image_paths |= migration_result.obsolete_image_paths
 
-            # 清理播放进度和缩略图；时刻与切片仅置空来源引用。
             Media.delete().where(Media.id == media.id).execute()
             if movie_id is not None and not Media.select(Media.id).where(
                 Media.movie == media.movie_number
             ).exists():
-                # JAV 的 Media 是订阅补库结果。最后一份删除后由 catalog 状态域开启新一轮搜索；
-                # 未订阅影片会被更新条件过滤，非 JAV 媒体没有 movie_number，不会走到这里。
-                from src.service.catalog.movie_subscription_search_state_service import (
+                from src.service.catalog.movie_subscription_service import (
                     MovieSubscriptionSearchStateService,
                 )
 
@@ -892,48 +643,6 @@ class MediaService:
             )
 
         cls._delete_media_vectors_best_effort(media)
-
-    @classmethod
-    def force_reset_media_thumbnails(cls, media_ids: list[int]) -> int:
-        """删除已有缩略图产物并把生成状态重置为 pending，重生成交给定时任务。
-
-        时刻钉图与视频自选封面已拷贝为各自领域的用户资产，不在此处引用缩略图，
-        删除后即可整体重建；媒体正在处理时抛 409（与删除媒体一致），重试幂等。
-        """
-        media_rows = list(
-            Media.select(Media.id, Media.movie_number)
-            .where(Media.id.in_(media_ids), Media.valid == True)
-            .order_by(Media.id)
-        )
-        reset_count = 0
-        for media in media_rows:
-            with media_operation_lock(MEDIA_LOCK, media.id):
-                thumbnail_image_ids = [
-                    image_id
-                    for (image_id,) in MediaThumbnail.select(MediaThumbnail.image_id)
-                    .where(MediaThumbnail.media == media.id)
-                    .tuples()
-                ]
-                with get_database().atomic():
-                    MediaThumbnail.delete().where(
-                        MediaThumbnail.media == media.id
-                    ).execute()
-                    Media.update(
-                        **Media.thumbnail_reset_values(
-                            Media.THUMBNAIL_STATE_PENDING,
-                            # 显式重置要求真实重生成，本次不被同 hash 收养劫持。
-                            thumbnail_adoption_blocked=True,
-                            updated_at=utc_now_for_db(),
-                        )
-                    ).where(Media.id == media.id).execute()
-                    obsolete_image_paths = cls._collect_unused_image_paths(
-                        thumbnail_image_ids
-                    )
-
-                ImageCleanupService.delete_obsolete_image_files(obsolete_image_paths)
-                cls._delete_media_vectors_best_effort(media)
-                reset_count += 1
-        return reset_count
 
     @classmethod
     def list_thumbnails(cls, media_id: int) -> list[MediaThumbnailResource]:

@@ -1,10 +1,16 @@
+"""影片剧情图向量 Qdrant 存储。"""
+
+from __future__ import annotations
+
 from collections.abc import Sequence
 from functools import lru_cache
+from typing import Any
 
-from loguru import logger
 from pydantic import BaseModel
 
-from .qdrant_thumbnail_store import QdrantThumbnailStore, _qdrant_models
+from src.config.config import register_settings_reload_hook
+
+from .qdrant_base import QdrantDenseVectorStoreBase, qdrant_models
 
 
 class PlotImageVectorRecord(BaseModel):
@@ -19,73 +25,39 @@ class PlotImageVectorSearchHit(BaseModel):
     score: float
 
 
-class QdrantPlotImageStore(QdrantThumbnailStore):
+class QdrantPlotImageStore(QdrantDenseVectorStoreBase[PlotImageVectorSearchHit]):
     COLLECTION_NAME = "movie_plot_image_vectors_siglip2_v1"
     PAYLOAD_INDEX_FIELDS = ("movie_id",)
 
     def upsert_records(self, records: Sequence[PlotImageVectorRecord]) -> None:
         if not records:
             return
-        models = _qdrant_models()
-        self._upsert_points(
-            [
-                models.PointStruct(
-                    id=int(item.plot_image_id),
-                    vector=self._prepare_vector(item.vector),
-                    payload={"movie_id": int(item.movie_id)},
-                )
-                for item in records
-            ]
-        )
+        models = qdrant_models()
+        points = [
+            models.PointStruct(
+                id=int(item.plot_image_id),
+                vector=self._prepare_vector(item.vector),
+                payload={"movie_id": int(item.movie_id)},
+            )
+            for item in records
+        ]
+        self._upsert_points(points, collection_name=self.collection_name)
 
     def delete_by_plot_image_ids(self, plot_image_ids: Sequence[int]) -> None:
-        self.delete_by_thumbnail_ids(plot_image_ids)
+        self.delete_by_ids(plot_image_ids)
 
-    def search(
-        self,
-        query_vector: Sequence[float],
-        limit: int = 20,
-        offset: int = 0,
-        movie_ids: Sequence[int] | None = None,
-        exclude_movie_ids: Sequence[int] | None = None,
-    ) -> list[PlotImageVectorSearchHit]:
-        if limit <= 0:
-            raise ValueError("limit must be positive")
-        if offset < 0:
-            raise ValueError("offset must be non-negative")
-        models = _qdrant_models()
-        try:
-            if not self._collection_exists():
-                return []
-            result = self._get_client().query_points(
-                collection_name=self.collection_name,
-                query=self._prepare_vector(query_vector),
-                limit=int(limit),
-                offset=int(offset),
-                query_filter=self._build_filter(
-                    movie_ids=movie_ids, exclude_movie_ids=exclude_movie_ids
-                ),
-                search_params=models.SearchParams(hnsw_ef=self.HNSW_EF_SEARCH),
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Qdrant plot image search failed collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
-            return []
-        return [
-            PlotImageVectorSearchHit(
-                plot_image_id=int(point.id),
-                movie_id=int((point.payload or {})["movie_id"]),
-                score=max(0.0, min(1.0, (float(point.score or 0.0) + 1.0) / 2.0)),
-            )
-            for point in result.points
-        ]
+    def _parse_hit(self, point: Any) -> PlotImageVectorSearchHit:
+        payload = point.payload or {}
+        return PlotImageVectorSearchHit(
+            plot_image_id=int(point.id),
+            movie_id=int(payload["movie_id"]),
+            score=self._normalize_cosine_score(point.score),
+        )
 
 
 @lru_cache(maxsize=1)
 def get_qdrant_plot_image_store() -> QdrantPlotImageStore:
     return QdrantPlotImageStore()
+
+
+register_settings_reload_hook(get_qdrant_plot_image_store.cache_clear)

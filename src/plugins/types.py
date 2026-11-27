@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from src.common.errors import ImageDownloadError
 from src.schema.catalog.subtitles import (
     SubtitleAsset,
     SubtitleContent,
@@ -16,7 +17,6 @@ from src.schema.catalog.subtitles import (
     SubtitleImportStatus,
     SubtitleReadError,
 )
-from src.service.catalog.catalog_import_service import ImageDownloadError
 
 # 宿主固定的公开只读字段集合：插件通过 MovieSnapshot.values 能读到且只能读到
 # 这些字段。新 Movie 列不会因默认行为意外暴露；写入白名单（受保护字段）与

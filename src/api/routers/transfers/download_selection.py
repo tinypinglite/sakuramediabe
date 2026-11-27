@@ -7,7 +7,7 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionPreviewRequest,
     DownloadSelectionPreviewResponse,
 )
-from src.service.transfers.downloads.selection.policy_service import (
+from src.service.transfers.downloads.selection_policy_service import (
     DownloadSelectionPolicyService,
 )
 

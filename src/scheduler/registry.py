@@ -1,30 +1,37 @@
+"""统一后台任务注册表与显式插件引导。
+
+内建任务与队列任务作为纯静态声明存在；插件不再在模块 import 阶段偷偷加载，
+改由进程入口（API lifespan / APS 启动 / CLI aps 子命令）显式调用 ``bootstrap_plugins()``。
+"""
+
 from __future__ import annotations
+
+from threading import RLock
+from typing import Any
+
+from loguru import logger
 
 from src.config.config import settings
 from src.plugins.contracts import PluginRegistration
 from src.plugins.loader import PLUGIN_LOAD_ERRORS, load_enabled_plugins
 from src.plugins.provider_protocol import refresh_media_provider_registry
 from src.scheduler.contracts import JobDefinition
-from src.scheduler.queue_tasks import (
-    QUEUE_TASK_REGISTRY,
-    _run_gfriends_filetree_refresh,
-)
 from src.scheduler.ranking_plugin_adapter import apply_plugin_ranking_sources
-from src.service.catalog import (
-    ActorSubscriptionSyncParams,
-    MovieStatsSourceService,
-    MovieStatsSyncService,
-    SubscribedActorMovieSyncService,
-)
-from src.service.catalog.metadata_source_service import MetadataSourceService
-from src.service.catalog.movie_asset_pack_backfill_service import (
-    MovieAssetPackBackfillService,
-)
-from src.service.catalog.movie_review_source_service import MovieReviewSourceService
-from src.service.catalog.movie_subscription_search_state_service import (
+from src.service.catalog.image_pack_service import MovieAssetPackBackfillService
+from src.service.catalog.movie_stats_sync_service import MovieStatsSyncService
+from src.service.catalog.movie_subscription_service import (
     MovieSubscriptionSearchStateService,
 )
-from src.service.catalog.tag_name_normalize_service import TagNameNormalizeService
+from src.service.catalog.plugin_sources import (
+    MetadataSourceService,
+    MovieReviewSourceService,
+    MovieStatsSourceService,
+)
+from src.service.catalog.subscribed_actor_movie_sync_service import (
+    ActorSubscriptionSyncParams,
+    SubscribedActorMovieSyncService,
+)
+from src.service.catalog.tag_service import TagNameNormalizeService
 from src.service.discovery import (
     DailyRecommendationService,
     ImageSearchIndexService,
@@ -34,24 +41,123 @@ from src.service.discovery import (
 from src.service.playback import (
     MediaFileHashBackfillService,
     MediaTagRetagService,
+    MediaThumbnailPackBackfillService,
     MediaThumbnailService,
     MediaValidityScanService,
-)
-from src.service.playback.media_thumbnail_pack_backfill_service import (
-    MediaThumbnailPackBackfillService,
-)
-from src.service.playback.media_video_info_backfill_service import (
     MediaVideoInfoBackfillService,
 )
 from src.service.system import ActivityCleanupService
 from src.service.system.plugin_test_service import PluginTestService
-from src.service.transfers.downloads.auto_subscribed.auto_download_service import (
+from src.service.transfers.downloads.auto_download_service import (
     SubscribedMovieAutoDownloadService,
 )
 from src.service.transfers.downloads.sync_service import DownloadSyncService
 
 # ---------------------------------------------------------------------------
-# 任务注册表
+# 并发道定义
+# ---------------------------------------------------------------------------
+
+LANE_DEFAULT = "default"
+LANE_IMPORT = "import"
+LANE_TRANSFER = "transfer"
+LANE_BATCH = "batch"
+
+# batch 道单并发：用户批量操作按提交顺序串行执行，避免并发写争抢同一资源。
+LANE_CONCURRENCY: dict[str, int] = {
+    LANE_DEFAULT: 4,
+    LANE_IMPORT: 2,
+    LANE_TRANSFER: 1,
+    LANE_BATCH: 1,
+}
+
+
+# ---------------------------------------------------------------------------
+# 队列专属任务处理器与恢复钩子
+# ---------------------------------------------------------------------------
+
+
+def _run_library_import(reporter, params: dict[str, Any]) -> dict:
+    from src.service.transfers.imports.task_service import ImportTaskService
+
+    return ImportTaskService.execute(reporter, params)
+
+
+def _recover_library_imports() -> dict[str, int]:
+    from src.service.transfers.imports.task_service import ImportTaskService
+
+    return ImportTaskService.recover_interrupted_downloads()
+
+
+def _run_media_storage_transfer(reporter, params: dict[str, Any]) -> dict:
+    from src.service.transfers.media_transfer_service import MediaTransferTaskService
+
+    return MediaTransferTaskService.execute(reporter, params)
+
+
+def _recover_media_storage_transfers() -> dict[str, int]:
+    from src.service.transfers.media_transfer_service import MediaTransferTaskService
+
+    return MediaTransferTaskService.recover_interrupted_transfers()
+
+
+def _run_batch_operation(reporter, params: dict[str, Any]) -> dict:
+    from src.service.system.batch_operation_service import BatchOperationTaskService
+
+    return BatchOperationTaskService.execute(reporter, params)
+
+
+def _run_gfriends_filetree_refresh(_reporter, params: dict[str, Any]) -> dict:
+    from src.metadata.gfriends import refresh_gfriends_filetree
+
+    # cron 的 NULL 参数表示强制刷新；启动预热显式传 false。
+    force = params.get("force", True)
+    if not isinstance(force, bool):
+        raise TypeError("gfriends_filetree_refresh.force 必须是布尔值")
+    return refresh_gfriends_filetree(force=force)
+
+
+# ---------------------------------------------------------------------------
+# 队列专属任务（不暴露到 /system/jobs 和 CLI，但与内建任务共享同一套声明和恢复机制）
+# ---------------------------------------------------------------------------
+
+QUEUE_TASK_REGISTRY: dict[str, JobDefinition] = {
+    definition.task_key: definition
+    for definition in (
+        JobDefinition(
+            task_key="library_import",
+            log_name="library-import",
+            cli_name="library-import",
+            cli_help="执行一次媒体库导入",
+            manual_only=True,
+            handler=_run_library_import,
+            business_recovery=_recover_library_imports,
+            lane=LANE_IMPORT,
+        ),
+        JobDefinition(
+            task_key="media_storage_transfer",
+            log_name="media-storage-transfer",
+            cli_name="media-storage-transfer",
+            cli_help="执行一次媒体存储迁移",
+            manual_only=True,
+            handler=_run_media_storage_transfer,
+            business_recovery=_recover_media_storage_transfers,
+            lane=LANE_TRANSFER,
+        ),
+        JobDefinition(
+            task_key="batch_operation",
+            log_name="batch-operation",
+            cli_name="batch-operation",
+            cli_help="执行一次用户批量操作（批量删除、合集成员增删等）",
+            manual_only=True,
+            handler=_run_batch_operation,
+            lane=LANE_BATCH,
+        ),
+    )
+}
+
+
+# ---------------------------------------------------------------------------
+# 内建定时/手动任务注册表
 # ---------------------------------------------------------------------------
 
 BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
@@ -261,8 +367,6 @@ def _build_job_registry(
     queue_task_keys = set(QUEUE_TASK_REGISTRY)
     rejected_plugins: set[str] = set()
 
-    # 三字段唯一性校验：内建与内建冲突是开发错误直接抛；
-    # 插件参与的冲突一律隔离插件，保证坏插件不会拖垮服务启动。
     for field_name in ("task_key", "cli_name", "log_name"):
         owners: dict[str, str] = {}
         for job in jobs:
@@ -277,7 +381,6 @@ def _build_job_registry(
                         f"任务注册冲突 field={field_name} value={value} "
                         f"owners={previous_owner},{owner}"
                     )
-                # 插件与内建/插件冲突：内建任务必须保留，隔离冲突的插件。
                 offender = owner if owner != "core" else previous_owner
                 PLUGIN_LOAD_ERRORS[offender] = {
                     "stage": "registry_conflict",
@@ -290,7 +393,6 @@ def _build_job_registry(
                 continue
             owners[value] = owner
 
-    # 队列专属 key 冲突同样只隔离插件。
     result: list[JobDefinition] = [*builtin_jobs]
     for plugin in plugins:
         if plugin.plugin_id in rejected_plugins:
@@ -311,33 +413,94 @@ def _build_job_registry(
     return result
 
 
-# 显式启用插件在 import 阶段完整加载；单个插件失败记入 PLUGIN_LOAD_ERRORS 并隔离。
-LOADED_PLUGINS: tuple[PluginRegistration, ...] = load_enabled_plugins(
-    settings.plugins,
-    root_dir=settings.plugins.root_dir,
-)
-# 排行榜来源合并：来源冲突的插件整插件隔离（任务也不注册）。
-_REJECTED_RANKING_PLUGINS: set[str] = apply_plugin_ranking_sources(LOADED_PLUGINS)
-_ACTIVE_PLUGINS: tuple[PluginRegistration, ...] = tuple(
-    plugin
-    for plugin in LOADED_PLUGINS
-    if plugin.plugin_id not in _REJECTED_RANKING_PLUGINS
-)
-JOB_REGISTRY: list[JobDefinition] = _build_job_registry(
-    BUILTIN_JOB_REGISTRY,
-    _ACTIVE_PLUGINS,
-)
-# 任务注册阶段也可能隔离插件；最终 provider registry 只能保留完整通过
-# 所有宿主注册表的插件，避免被拒插件仍出现在媒体库 provider catalog。
-_ACTIVE_PLUGINS = tuple(
-    plugin
-    for plugin in _ACTIVE_PLUGINS
-    if PLUGIN_LOAD_ERRORS.get(plugin.plugin_id, {}).get("stage")
-    != "registry_conflict"
-)
-refresh_media_provider_registry(_ACTIVE_PLUGINS)
-MetadataSourceService.register(_ACTIVE_PLUGINS)
-MovieReviewSourceService.register(_ACTIVE_PLUGINS)
-MovieStatsSourceService.register(_ACTIVE_PLUGINS)
-PluginTestService.register(_ACTIVE_PLUGINS)
-JOB_REGISTRY_BY_KEY: dict[str, JobDefinition] = {job.task_key: job for job in JOB_REGISTRY}
+# import 期只发布内建静态任务，不触发任何插件执行。
+JOB_REGISTRY: list[JobDefinition] = _build_job_registry(BUILTIN_JOB_REGISTRY, ())
+JOB_REGISTRY_BY_KEY: dict[str, JobDefinition] = {
+    job.task_key: job for job in JOB_REGISTRY
+}
+
+_BOOTSTRAP_LOCK = RLock()
+_PLUGINS_BOOTSTRAPPED = False
+_ACTIVE_PLUGINS: tuple[PluginRegistration, ...] = ()
+
+
+def bootstrap_plugins(*, force: bool = False) -> tuple[PluginRegistration, ...]:
+    """显式加载已启用插件并同步所有宿主注册表（幂等）。"""
+    global _PLUGINS_BOOTSTRAPPED, _ACTIVE_PLUGINS
+    with _BOOTSTRAP_LOCK:
+        if _PLUGINS_BOOTSTRAPPED and not force:
+            return _ACTIVE_PLUGINS
+        loaded_plugins = load_enabled_plugins(
+            settings.plugins,
+            root_dir=settings.plugins.root_dir,
+        )
+        rejected_ranking_plugins = apply_plugin_ranking_sources(loaded_plugins)
+        active = tuple(
+            plugin
+            for plugin in loaded_plugins
+            if plugin.plugin_id not in rejected_ranking_plugins
+        )
+        built_jobs = _build_job_registry(BUILTIN_JOB_REGISTRY, active)
+        filtered = tuple(
+            plugin
+            for plugin in active
+            if PLUGIN_LOAD_ERRORS.get(plugin.plugin_id, {}).get("stage")
+            != "registry_conflict"
+        )
+        # 若排行/任务冲突淘汰了部分插件，重刷 provider registry 剔除被拒插件。
+        if len(filtered) != len(loaded_plugins):
+            refresh_media_provider_registry(filtered)
+        MetadataSourceService.register(filtered)
+        MovieReviewSourceService.register(filtered)
+        MovieStatsSourceService.register(filtered)
+        PluginTestService.register(filtered)
+
+        JOB_REGISTRY[:] = built_jobs
+        JOB_REGISTRY_BY_KEY.clear()
+        JOB_REGISTRY_BY_KEY.update({job.task_key: job for job in built_jobs})
+        _ACTIVE_PLUGINS = filtered
+        _PLUGINS_BOOTSTRAPPED = True
+        return _ACTIVE_PLUGINS
+
+
+def all_task_definitions() -> tuple[JobDefinition, ...]:
+    """返回所有内建、插件与队列专属任务声明。"""
+    return (*JOB_REGISTRY_BY_KEY.values(), *QUEUE_TASK_REGISTRY.values())
+
+
+def get_task_definition(task_key: str) -> JobDefinition | None:
+    return JOB_REGISTRY_BY_KEY.get(task_key) or QUEUE_TASK_REGISTRY.get(task_key)
+
+
+def lane_task_keys(lane: str) -> set[str]:
+    """扫描全部注册任务（含内建/插件/队列），按 lane 精确路由。"""
+    return {
+        definition.task_key
+        for definition in all_task_definitions()
+        if definition.lane == lane
+    }
+
+
+def non_default_lane_task_keys() -> set[str]:
+    """default 道领取时排除的 key：专属道任务不允许被 default 道抢走。"""
+    return {
+        definition.task_key
+        for definition in all_task_definitions()
+        if definition.lane != LANE_DEFAULT
+    }
+
+
+def recover_business_states(task_keys: set[str]) -> None:
+    """按任务声明的 business_recovery 钩子联动清理领域中断状态。"""
+    for task_key in sorted(task_keys):
+        job_def = get_task_definition(task_key)
+        if job_def is None or job_def.business_recovery is None:
+            continue
+        try:
+            logger.info(
+                "Recovering business state task_key={} stats={}",
+                task_key,
+                job_def.business_recovery(),
+            )
+        except Exception:
+            logger.exception("Business recovery failed task_key={}", task_key)

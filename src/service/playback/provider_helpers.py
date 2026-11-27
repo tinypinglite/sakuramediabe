@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.model import Media, MediaLibrary
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -12,6 +12,7 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
     ProviderUnavailableError,
 )
+from src.service.helpers import require_by_id
 
 PROVIDER_ERROR_STATUS_CODES: dict[str, int] = {
     "invalid_config": 422,
@@ -38,6 +39,38 @@ def provider_error(
         else None
     )
     return ApiError(status_code, f"provider_{exc.code}", exc.safe_message, details)
+
+
+def require_library(library_id: int) -> MediaLibrary:
+    return require_by_id(
+        MediaLibrary,
+        library_id,
+        "media_library",
+        error_message="Media library not found",
+        error_details_key="library_id",
+    )
+
+
+def library_import_scope_key(*, library: MediaLibrary) -> str:
+    """同库导入/迁移任务按此键 FIFO 排队；执行层保证同键最多一个 running。"""
+    return f"library_import:{library.id}"
+
+
+def storage_provider(
+    library: MediaLibrary, *, include_details: bool = True
+):
+    """获取媒体库绑定的存储提供方，并统一转换未安装与操作错误。"""
+    try:
+        return MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
+    except ProviderUnavailableError as exc:
+        raise ApiError(
+            503,
+            "provider_not_installed",
+            "媒体提供方未安装",
+            {"provider_key": library.provider_key} if include_details else None,
+        ) from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=include_details) from exc
 
 
 def require_media_provider(provider_key: str):

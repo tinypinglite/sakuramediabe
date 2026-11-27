@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from src.service.playback.thumbnails.task_service import (
+from src.service.playback.media_thumbnail_service import (
     MediaThumbnailTaskService,
     ThumbnailGenerationOutcome,
 )

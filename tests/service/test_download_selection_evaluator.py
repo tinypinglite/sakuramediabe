@@ -6,7 +6,7 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionRanking,
     DownloadSelectionRules,
 )
-from src.service.transfers.downloads.selection.evaluator import (
+from src.service.transfers.downloads.selection_evaluator import (
     evaluate_and_rank,
     evaluate_candidate,
     normalize_match_text,

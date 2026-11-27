@@ -4,9 +4,8 @@ from collections.abc import Collection
 
 from peewee import IntegrityError, chunked
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import find_movie_by_number
 from src.model import (
     PLAYLIST_KIND_CUSTOM,
     ClipCollection,
@@ -21,6 +20,7 @@ from src.service.collections.clip_collection_service import (
 from src.service.collections.moment_collection_service import (
     MomentCollectionService,
 )
+from src.service.helpers import find_movie_by_number
 
 
 class PluginCollectionService:

@@ -11,11 +11,11 @@ from src.model import (
     VideoCollection,
 )
 from src.plugins.provider_protocol import RemoteDownloadTask
-from src.service.transfers.downloads import download_source as download_source_module
 from src.service.transfers.downloads import request_service as request_service_module
+from src.service.transfers.downloads import source_resolver as download_source_module
 from src.service.transfers.downloads.request_service import DownloadRequestService
 from src.service.transfers.imports.import_service import MediaImportService
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -409,3 +409,20 @@ def test_manual_request_persists_failed_record_when_remote_task_already_imported
     record = DownloadSubmissionRecord.select().order_by(DownloadSubmissionRecord.id.desc()).get()
     assert record.state == "failed"
     assert record.error_code == "download_task_already_imported"
+
+
+def test_manual_jav_matches_existing_movie_number_case_insensitively(manual_context):
+    from src.model import Movie
+
+    Movie.create(javdb_id="th-n0646", movie_number="n0646", title="Tokyo Hot")
+
+    result = DownloadRequestService().create_manual_request(
+        client_id=manual_context.client.id,
+        media_kind="jav",
+        source_uri=f"magnet:?xt=urn:btih:{HASH}",
+        movie_number="N0646",
+    )
+
+    task = DownloadTask.get_by_id(result.task.id)
+    assert task.movie == "n0646"
+    assert DownloadSubmissionRecord.get().movie_number == "n0646"

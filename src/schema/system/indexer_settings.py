@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from src.config.config import IndexerKind
+from src.common.constants import IndexerKind
 from src.schema.common.base import SchemaModel
 
 

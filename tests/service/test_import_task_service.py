@@ -21,7 +21,7 @@ from src.plugins.provider_protocol import (
 )
 from src.schema.transfers.media_import import ImportRequest, ImportResult
 from src.service.system.task_queue_service import TaskQueueService
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 
 def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkeypatch):
@@ -48,7 +48,7 @@ def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkey
         ),
     )
     monkeypatch.setattr(
-        "src.service.transfers.shared.import_task_service.create_new_media_reminder",
+        "src.service.transfers.imports.task_service.create_new_media_reminder",
         lambda **kwargs: notices.append(kwargs),
     )
     reporter = SimpleNamespace(progress_callback=None, task_run_id=42)
@@ -231,7 +231,7 @@ def test_import_notification_reports_unique_movie_count(monkeypatch, batch, has_
         lambda task_id, status: statuses.append((task_id, status)),
     )
     monkeypatch.setattr(
-        "src.service.transfers.shared.import_notifications.NotificationService.create_once",
+        "src.service.transfers.imports.task_service.NotificationService.create_once",
         lambda draft: notices.append(draft),
     )
     items = [

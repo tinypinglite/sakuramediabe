@@ -9,7 +9,7 @@ from src.schema.system.plugins import (
     MetadataSourceOrderResource,
     MetadataSourceResource,
 )
-from src.service.catalog.metadata_source_service import MetadataSourceService
+from src.service.catalog.plugin_sources import MetadataSourceService
 
 router = APIRouter(
     prefix="/system/metadata-sources",

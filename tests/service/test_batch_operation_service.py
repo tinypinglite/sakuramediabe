@@ -2,11 +2,11 @@
 
 from src.api.exception.errors import ApiError
 from src.model import BackgroundTaskRun
-from src.scheduler.queue_tasks import (
+from src.scheduler.registry import (
     LANE_BATCH,
     LANE_CONCURRENCY,
-    NON_DEFAULT_LANE_TASK_KEYS,
     lane_task_keys,
+    non_default_lane_task_keys,
 )
 from src.schema.system.batch_operations import BatchOperationRequest
 from src.service.system.batch_operation_service import BatchOperationTaskService
@@ -30,7 +30,7 @@ def _params(operation: str, ids: list[int], **extra):
 def test_batch_operation_uses_dedicated_single_worker_lane():
     assert LANE_CONCURRENCY[LANE_BATCH] == 1
     assert lane_task_keys(LANE_BATCH) == {BatchOperationTaskService.TASK_KEY}
-    assert BatchOperationTaskService.TASK_KEY in NON_DEFAULT_LANE_TASK_KEYS
+    assert BatchOperationTaskService.TASK_KEY in non_default_lane_task_keys()
 
 
 def test_enqueue_creates_pending_rows_in_fifo_order(test_db):

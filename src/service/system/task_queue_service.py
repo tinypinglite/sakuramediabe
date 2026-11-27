@@ -122,9 +122,9 @@ class TaskQueueService:
                 and task_run.lease_expires_at is not None
                 and task_run.lease_expires_at < current
             ):
-                # 只处理当前 bootstrap 冲突行；其它过期租约仍由 worker housekeeper 负责。
-                TaskRunService.fail_task_run(
-                    task_run.id,
+                # 已持有行锁，直接在锁内完成失败收口。
+                TaskRunService.fail_locked_task_run(
+                    task_run,
                     error_message=translate(
                         "system.queue.bootstrap_lease_expired",
                         default=BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
@@ -133,7 +133,6 @@ class TaskQueueService:
                         INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
                     },
                 )
-                task_run = BackgroundTaskRun.get_by_id(task_run.id)
             return task_run
 
     @classmethod
@@ -237,16 +236,16 @@ class TaskQueueService:
                 .order_by(BackgroundTaskRun.id.asc())
                 .for_update()
             )
-            return [
-                TaskRunService.fail_task_run(
-                    task_run.id,
-                    error_message=translate(
-                        "system.queue.interrupted_on_restart",
-                        default=INTERRUPTED_ERROR_MESSAGE,
-                    ),
+            message = translate(
+                "system.queue.interrupted_on_restart",
+                default=INTERRUPTED_ERROR_MESSAGE,
+            )
+            for task_run in interrupted:
+                TaskRunService.fail_locked_task_run(
+                    task_run,
+                    error_message=message,
                 )
-                for task_run in interrupted
-            ]
+            return interrupted
 
     @classmethod
     def recover_expired_leases(
@@ -283,13 +282,12 @@ class TaskQueueService:
                     or task_run.lease_expires_at >= current
                 ):
                     continue
-                recovered_run = TaskRunService.fail_task_run(
-                    task_run.id,
+                if TaskRunService.fail_locked_task_run(
+                    task_run,
                     error_message=message,
                     result_summary={
                         INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
                     },
-                )
-                if recovered_run.state == "failed":
-                    recovered.append(recovered_run)
+                ):
+                    recovered.append(task_run)
         return recovered

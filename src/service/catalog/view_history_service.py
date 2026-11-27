@@ -1,5 +1,4 @@
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import with_movie_card_relations
 from src.model import (
     VIEW_HISTORY_ENTITY_ACTOR,
     VIEW_HISTORY_ENTITY_MOVIE,
@@ -15,7 +14,8 @@ from src.schema.catalog.view_history import (
     ViewHistoryListResource,
 )
 from src.service.catalog.actor_service import ActorService
-from src.service.catalog.movie_list_media_service import attach_movie_list_media
+from src.service.catalog.movie_query_service import hydrate_movie_cards
+from src.service.helpers import with_movie_card_relations
 
 
 class ViewHistoryService:
@@ -106,12 +106,7 @@ class ViewHistoryService:
             Movie.select().where(Movie.id.in_(movie_ids))
         )
         movies = list(query)
-        # 与影片列表页同一套批量装配（含 can_play / media_items），单条 SELECT 取整页媒体。
-        attach_movie_list_media(movies)
-        return {
-            resource.id: resource
-            for resource in MovieListItemResource.from_items(movies)
-        }
+        return {resource.id: resource for resource in hydrate_movie_cards(movies)}
 
     @classmethod
     def _load_actor_resources(

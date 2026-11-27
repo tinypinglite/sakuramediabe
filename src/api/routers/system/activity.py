@@ -10,7 +10,11 @@ from src.schema.system.activity import (
     TaskRunAttentionResource,
     TaskRunResource,
 )
-from src.service.system import ActivityService
+from src.service.system import (
+    NotificationService,
+    TaskRunService,
+    get_activity_bootstrap,
+)
 
 router = APIRouter(
     tags=["activity"],
@@ -19,7 +23,7 @@ router = APIRouter(
 
 
 @router.get("/system/activity/bootstrap", response_model=ActivityBootstrapResource)
-def get_activity_bootstrap(
+def get_activity_bootstrap_endpoint(
     notification_category: str | None = Query(default=None),
     task_state: str | None = Query(default=None),
     task_key: str | None = Query(default=None),
@@ -27,7 +31,7 @@ def get_activity_bootstrap(
     task_sort: str | None = Query(default=None),
     task_scope: str | None = Query(default=None),
 ):
-    return ActivityService.get_activity_bootstrap(
+    return get_activity_bootstrap(
         notification_category=notification_category,
         task_state=task_state,
         task_key=task_key,
@@ -44,7 +48,7 @@ def list_notifications(
     category: str | None = Query(default=None),
     is_read: bool | None = Query(default=None),
 ):
-    return ActivityService.list_notifications(
+    return NotificationService.list_notifications(
         page=page,
         page_size=page_size,
         category=category,
@@ -54,7 +58,7 @@ def list_notifications(
 
 @router.patch("/system/notifications", response_model=NotificationUpdateResponse)
 def update_notifications_read_state(payload: NotificationUpdateRequest):
-    return ActivityService.update_notifications_read_state(
+    return NotificationService.update_notifications_read_state(
         ids=None if payload.all else payload.ids,
         is_read=payload.is_read,
     )
@@ -62,7 +66,7 @@ def update_notifications_read_state(payload: NotificationUpdateRequest):
 
 @router.get("/system/task-runs/active", response_model=list[TaskRunResource])
 def list_active_task_runs():
-    return ActivityService.list_active_task_runs()
+    return TaskRunService.list_active_task_runs()
 
 
 @router.get("/system/task-runs", response_model=PageResponse[TaskRunResource])
@@ -75,7 +79,7 @@ def list_task_runs(
     sort: str | None = Query(default=None),
     scope: str | None = Query(default=None),
 ):
-    return ActivityService.list_task_runs(
+    return TaskRunService.list_task_runs(
         page=page,
         page_size=page_size,
         state=state,
@@ -91,9 +95,9 @@ def list_task_runs(
 )
 def list_attention_task_runs(limit: int = Query(default=50, ge=1, le=100)):
     # 静态路径必须声明在 /system/task-runs/{task_run_id} 之前，否则会被当成 id。
-    return ActivityService.list_attention_task_runs(limit=limit)
+    return TaskRunService.list_attention_task_runs(limit=limit)
 
 
 @router.get("/system/task-runs/{task_run_id}", response_model=TaskRunResource)
 def get_task_run(task_run_id: int):
-    return ActivityService.get_task_run(task_run_id)
+    return TaskRunService.get_task_run(task_run_id)

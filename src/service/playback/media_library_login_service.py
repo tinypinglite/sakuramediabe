@@ -10,7 +10,7 @@ from typing import Any
 
 from loguru import logger
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.plugins.provider_protocol import (
     PreparedLibraryLogin,
     ProviderOperationError,

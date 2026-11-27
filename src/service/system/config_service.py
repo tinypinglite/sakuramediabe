@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.config.config import (
     Settings,
     load_persisted_settings,

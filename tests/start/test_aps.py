@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from click.testing import CliRunner
 
-from src.scheduler.logging import _TASK_LEVELS, _TASK_SINKS, get_task_logger
+from src.common.logging import _TASK_LEVELS, _TASK_SINKS, get_task_logger
 from src.scheduler.registry import JOB_REGISTRY, JOB_REGISTRY_BY_KEY
 from src.service.system import TaskRunConflictError
 from src.start.aps import (
@@ -27,7 +27,7 @@ def _patch_command_database_prepare(monkeypatch):
 def _isolate_task_log_dir(monkeypatch, tmp_path):
     # 本地开发机没有容器里的 /data/logs，统一把任务日志写到 pytest 临时目录。
     monkeypatch.setattr(
-        "src.scheduler.logging.settings.scheduler.log_dir",
+        "src.common.logging.settings.scheduler.log_dir",
         str(tmp_path / "logs"),
     )
 
@@ -76,7 +76,7 @@ def test_aps_cli_commands_run_job(monkeypatch, cli_name):
         assert trigger_type == "manual"
         return type("TaskRun", (), {"id": 7, "state": "pending"})()
 
-    monkeypatch.setattr("src.start.aps.run_job", fake_run_job)
+    monkeypatch.setattr("src.service.system.job_service.run_job", fake_run_job)
 
     runner = CliRunner()
     result = runner.invoke(main, ["aps", cli_name])
@@ -183,7 +183,7 @@ def test_aps_subcommand_prepares_database_before_running_job(monkeypatch):
 
     runner = CliRunner()
     monkeypatch.setattr("src.start.commands._ensure_database_ready", fake_prepare_database)
-    monkeypatch.setattr("src.start.aps.run_job", fake_run_job)
+    monkeypatch.setattr("src.service.system.job_service.run_job", fake_run_job)
 
     result = runner.invoke(main, ["aps", "sync-movie-stats"])
 
@@ -205,7 +205,7 @@ def test_aps_manual_subcommand_exits_with_click_error_when_task_conflicts(monkey
         },
     )()
     monkeypatch.setattr(
-        "src.start.aps.run_job",
+        "src.service.system.job_service.run_job",
         lambda *args, **kwargs: (_ for _ in ()).throw(TaskRunConflictError(blocking_task_run)),
     )
 
@@ -628,7 +628,7 @@ def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
     test_db, monkeypatch
 ):
     from src.model import BackgroundTaskRun, SystemNotification
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
     from src.service.system.task_queue_service import (
         LEASE_EXPIRED_ERROR_MESSAGE,
         TaskQueueService,
@@ -645,7 +645,7 @@ def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
         job_id="test_business_failed_bootstrap",
     )
     scheduler.get_job("test_business_failed_bootstrap").func()
-    ActivityService.fail_task_run(
+    TaskRunService.fail_task_run(
         running.id,
         error_message=LEASE_EXPIRED_ERROR_MESSAGE,
     )
@@ -784,7 +784,7 @@ def test_run_job_scheduled_delegates_to_enqueue(monkeypatch):
     marker = object()
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
     monkeypatch.setattr(
-        "src.start.aps.enqueue_scheduled_job",
+        "src.service.system.job_service.enqueue_scheduled_job",
         lambda job_def: captured.append(job_def.task_key) or marker,
     )
 
@@ -802,8 +802,8 @@ def test_run_job_scheduled_delegates_to_enqueue(monkeypatch):
 def test_get_task_logger_reuses_same_sink_for_same_task(monkeypatch, tmp_path):
     _TASK_SINKS.clear()
     _TASK_LEVELS.clear()
-    monkeypatch.setattr("src.scheduler.logging.settings.scheduler.log_dir", str(tmp_path))
-    monkeypatch.setattr("src.scheduler.logging.settings.logging.level", "WARNING")
+    monkeypatch.setattr("src.common.logging.settings.scheduler.log_dir", str(tmp_path))
+    monkeypatch.setattr("src.common.logging.settings.logging.level", "WARNING")
 
     added_sinks = []
 
@@ -811,7 +811,7 @@ def test_get_task_logger_reuses_same_sink_for_same_task(monkeypatch, tmp_path):
         added_sinks.append(kwargs["level"])
         return len(added_sinks)
 
-    monkeypatch.setattr("src.scheduler.logging.logger.add", fake_add)
+    monkeypatch.setattr("src.common.logging.logger.add", fake_add)
 
     get_task_logger("actor-subscription-sync")
     get_task_logger("actor-subscription-sync")
@@ -823,7 +823,7 @@ def test_get_task_logger_reuses_same_sink_for_same_task(monkeypatch, tmp_path):
 def test_get_task_logger_recreates_sink_when_level_changes(monkeypatch, tmp_path):
     _TASK_SINKS.clear()
     _TASK_LEVELS.clear()
-    monkeypatch.setattr("src.scheduler.logging.settings.scheduler.log_dir", str(tmp_path))
+    monkeypatch.setattr("src.common.logging.settings.scheduler.log_dir", str(tmp_path))
 
     events = {"add": [], "remove": []}
 
@@ -832,16 +832,16 @@ def test_get_task_logger_recreates_sink_when_level_changes(monkeypatch, tmp_path
         events["add"].append((sink_id, kwargs["level"]))
         return sink_id
 
-    monkeypatch.setattr("src.scheduler.logging.logger.add", fake_add)
+    monkeypatch.setattr("src.common.logging.logger.add", fake_add)
     monkeypatch.setattr(
-        "src.scheduler.logging.logger.remove",
+        "src.common.logging.logger.remove",
         lambda sink_id: events["remove"].append(sink_id),
     )
 
-    monkeypatch.setattr("src.scheduler.logging.settings.logging.level", "INFO")
+    monkeypatch.setattr("src.common.logging.settings.logging.level", "INFO")
     get_task_logger("actor-subscription-sync")
 
-    monkeypatch.setattr("src.scheduler.logging.settings.logging.level", "ERROR")
+    monkeypatch.setattr("src.common.logging.settings.logging.level", "ERROR")
     get_task_logger("actor-subscription-sync")
 
     assert events["add"] == [(1, "INFO"), (2, "ERROR")]
@@ -993,11 +993,11 @@ def test_task_worker_fails_run_with_unregistered_task_key(test_db):
 
 
 def test_default_lane_never_claims_import_lane_tasks(test_db):
-    from src.scheduler.queue_tasks import NON_DEFAULT_LANE_TASK_KEYS, lane_task_keys
-    from src.service.system import ActivityService
+    from src.scheduler.registry import lane_task_keys, non_default_lane_task_keys
+    from src.service.system import TaskRunService
     from src.service.system.task_queue_service import TaskQueueService
 
-    queued = ActivityService.create_task_run(
+    queued = TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         params={
@@ -1009,7 +1009,7 @@ def test_default_lane_never_claims_import_lane_tasks(test_db):
 
     # default 道排除专属道任务；import 道能领到。
     assert (
-        TaskQueueService.claim_next(exclude_task_keys=NON_DEFAULT_LANE_TASK_KEYS) is None
+        TaskQueueService.claim_next(exclude_task_keys=non_default_lane_task_keys()) is None
     )
     claimed = TaskQueueService.claim_next(include_task_keys=lane_task_keys("import"))
     assert claimed is not None and claimed.id == queued.id
@@ -1018,9 +1018,9 @@ def test_default_lane_never_claims_import_lane_tasks(test_db):
 def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypatch):
     from src.model import BackgroundTaskRun
     from src.scheduler.contracts import JobDefinition
-    from src.scheduler.queue_tasks import QUEUE_TASK_REGISTRY
+    from src.scheduler.registry import QUEUE_TASK_REGISTRY
     from src.scheduler.worker import TaskWorker
-    from src.service.system import ActivityService
+    from src.service.system import TaskRunService
     from src.service.system.task_queue_service import TaskQueueService
 
     calls = []
@@ -1037,7 +1037,7 @@ def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypa
             lane="import",
         ),
     )
-    queued = ActivityService.create_task_run(
+    queued = TaskRunService.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         params={

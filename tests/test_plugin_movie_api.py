@@ -206,7 +206,7 @@ def test_import_movie_by_number_returns_snapshot(test_db, monkeypatch):
     MovieActor.create(movie=movie, actor=actor)
     MovieTag.create(movie=movie, tag=tag)
 
-    from src.service.catalog.metadata_source_service import MetadataSourceService
+    from src.service.catalog.plugin_sources import MetadataSourceService
 
     monkeypatch.setattr(
         MetadataSourceService,

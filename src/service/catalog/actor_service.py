@@ -4,7 +4,6 @@
 阅读入口建议从 ``list_actors``、``get_actor_movie_ids``、``search_gfriends`` 开始。
 """
 
-import json
 import operator
 import shutil
 import tempfile
@@ -20,16 +19,10 @@ from peewee import JOIN, Case, fn
 from PIL import Image as PillowImage
 from PIL import ImageOps, UnidentifiedImageError
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.han_variants import han_script_variants
 from src.common.media_paths import media_image_root_path, normalize_asset_dir_name
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import (
-    build_ordered_expressions,
-    playable_exists_expression,
-    require_by_id,
-    resolve_sort_expression,
-)
 from src.common.text_search import split_search_terms
 from src.metadata.gfriends import get_gfriends_directory
 from src.model import Actor, Image, Movie, MovieActor, MovieTag, Tag, get_database
@@ -54,15 +47,21 @@ from src.schema.catalog.actors import (
 )
 from src.schema.catalog.movies import TagListItemResource
 from src.schema.common.pagination import PageResponse
-from src.service.catalog.actor_ownership_gateway import (
-    MANUAL_ACTOR_FIELD_OWNER,
-    ActorOwnershipGateway,
-)
 from src.service.catalog.actor_resolution_service import (
     ActorLookupIndex,
     ActorResolutionService,
 )
 from src.service.catalog.image_cleanup_service import ImageCleanupService
+from src.service.catalog.ownership_gateway import (
+    MANUAL_ACTOR_FIELD_OWNER,
+    ActorOwnershipGateway,
+)
+from src.service.helpers import (
+    build_ordered_expressions,
+    playable_exists_expression,
+    require_by_id,
+    resolve_sort_expression,
+)
 
 
 class _ProfileImageWriteConflict(Exception):
@@ -383,10 +382,6 @@ class ActorService:
         )
         return canonical or actor
 
-    @staticmethod
-    def _year_expression():
-        return year_expression(Movie.release_date)
-
     @classmethod
     def list_actors(
         cls,
@@ -442,7 +437,7 @@ class ActorService:
         today = utc_now_for_db().date()
         scope_conditions = cls._actor_scope_conditions(gender, subscription_status)
         scope_conditions.append(Actor.merged_into.is_null())
-        aggregate_query = (
+        aggregate = (
             Actor.select(
                 fn.COUNT(Actor.id).alias("actor_count"),
                 fn.COUNT(Actor.birthday).alias("birthday_count"),
@@ -452,10 +447,9 @@ class ActorService:
                 fn.MIN(Actor.height_cm).alias("min_height"),
                 fn.MAX(Actor.height_cm).alias("max_height"),
             )
+            .where(*scope_conditions)
+            .get()
         )
-        if scope_conditions:
-            aggregate_query = aggregate_query.where(*scope_conditions)
-        aggregate = aggregate_query.get()
         normalized_cup = cls._normalized_cup_expression()
         cup_rows = (
             Actor.select(
@@ -653,29 +647,12 @@ class ActorService:
                 existing_alias_name="",
             )
 
-        assignments = [f"{field} = %s" for field in changes]
-        params = list(changes.values())
-        scalar_fields = set(changes) & (cls.ACTOR_PROFILE_EDITABLE_FIELDS - {"display_name_override"})
-        if scalar_fields:
-            assignments.append("field_owners = field_owners || %s::jsonb")
-            params.append(
-                json.dumps(
-                    {field: "host:manual" for field in scalar_fields},
-                    ensure_ascii=False,
-                )
-            )
-        if scalar_fields:
-            assignments.append("mutation_revision = mutation_revision + 1")
-        assignments.append("updated_at = now()")
-        params.append(actor.id)
-        cursor = get_database().execute_sql(
-            f"""
-            UPDATE actor SET {", ".join(assignments)}
-            WHERE id = %s
-            """,
-            params,
+        scalar_fields = set(changes) & (
+            cls.ACTOR_PROFILE_EDITABLE_FIELDS - {"display_name_override"}
         )
-        if cursor.rowcount != 1:
+        if not ActorOwnershipGateway.update_host_manual(
+            actor.id, changes, tracked_fields=scalar_fields
+        ):
             raise ApiError(404, "actor_not_found", "演员不存在")
         return cls.get_actor_detail(actor.id)
 
@@ -742,6 +719,33 @@ class ActorService:
             ImageCleanupService.delete_obsolete_image_files(obsolete_paths)
 
     @classmethod
+    def _commit_profile_image_override(
+        cls,
+        actor: Actor,
+        relative_path: Path,
+        rendered: bytes,
+        apply_update,
+    ) -> bool:
+        """统一头像写盘、事务挂接与冲突/异常回滚清理。"""
+        cls._write_profile_image_file(relative_path, rendered)
+        old_override = (
+            actor.profile_image_override if actor.profile_image_override_id else None
+        )
+        try:
+            with get_database().atomic():
+                image = Image.create(origin=relative_path.as_posix())
+                if not apply_update(image.id):
+                    raise _ProfileImageWriteConflict()
+        except _ProfileImageWriteConflict:
+            (media_image_root_path() / relative_path).unlink(missing_ok=True)
+            return False
+        except Exception:
+            (media_image_root_path() / relative_path).unlink(missing_ok=True)
+            raise
+        cls._cleanup_profile_override(old_override)
+        return True
+
+    @classmethod
     def upload_profile_image(
         cls,
         actor_id: int,
@@ -753,19 +757,15 @@ class ActorService:
         actor = cls._require_actor(actor_id)
         rendered = cls._render_profile_image_webp(content, content_type)
         relative_path = Path("actors") / "manual" / f"{actor.id}-{uuid4().hex}.webp"
-        cls._write_profile_image_file(relative_path, rendered)
-        old_override = actor.profile_image_override if actor.profile_image_override_id else None
-        try:
-            with get_database().atomic():
-                image = Image.create(origin=relative_path.as_posix())
-                if not ActorOwnershipGateway.set_manual_profile_image_override(
-                    actor.id, image.id
-                ):
-                    raise ApiError(404, "actor_not_found", "演员不存在")
-        except Exception:
-            (media_image_root_path() / relative_path).unlink(missing_ok=True)
-            raise
-        cls._cleanup_profile_override(old_override)
+        if not cls._commit_profile_image_override(
+            actor,
+            relative_path,
+            rendered,
+            lambda image_id: ActorOwnershipGateway.set_manual_profile_image_override(
+                actor.id, image_id
+            ),
+        ):
+            raise ApiError(404, "actor_not_found", "演员不存在")
         return cls.get_actor_detail(actor.id)
 
     @classmethod
@@ -793,23 +793,14 @@ class ActorService:
             / normalize_asset_dir_name(plugin_id)
             / f"{actor.id}-{uuid4().hex}.webp"
         )
-        cls._write_profile_image_file(relative_path, rendered)
-        old_override = actor.profile_image_override if actor.profile_image_override_id else None
-        try:
-            with get_database().atomic():
-                image = Image.create(origin=relative_path.as_posix())
-                if not ActorOwnershipGateway.replace_profile_image_override(
-                    actor.id, plugin_id, image.id, expected_revision
-                ):
-                    raise _ProfileImageWriteConflict()
-        except _ProfileImageWriteConflict:
-            (media_image_root_path() / relative_path).unlink(missing_ok=True)
-            return False
-        except Exception:
-            (media_image_root_path() / relative_path).unlink(missing_ok=True)
-            raise
-        cls._cleanup_profile_override(old_override)
-        return True
+        return cls._commit_profile_image_override(
+            actor,
+            relative_path,
+            rendered,
+            lambda image_id: ActorOwnershipGateway.replace_profile_image_override(
+                actor.id, plugin_id, image_id, expected_revision
+            ),
+        )
 
     @classmethod
     def clear_profile_image_override(
@@ -887,10 +878,10 @@ class ActorService:
     @classmethod
     def get_actor_years(cls, actor_id: int) -> list[YearResource]:
         actor = cls._require_actor(actor_id)
-        year_expression = cls._year_expression()
+        release_year = year_expression(Movie.release_date)
         query = (
             Movie.select(
-                year_expression.alias("year"),
+                release_year.alias("year"),
                 fn.COUNT(Movie.id).alias("movie_count"),
             )
             .join(MovieActor, JOIN.INNER, on=(MovieActor.movie == Movie.id))
@@ -898,8 +889,8 @@ class ActorService:
                 MovieActor.actor == actor.id,
                 Movie.release_date.is_null(False),
             )
-            .group_by(year_expression)
-            .order_by(year_expression.desc())
+            .group_by(release_year)
+            .order_by(release_year.desc())
         )
         years = []
         for row in query:

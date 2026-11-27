@@ -2,7 +2,7 @@
 
 跑在 APS 进程内：N 条领取线程 + 1 条 housekeeper 线程。
 - 领取线程：``claim_next`` 拿到行后按统一 JobDefinition 解析 executor，
-  经 ``ActivityService.run_task(task_run_id=...)`` 复用同一行执行；
+  经 ``TaskExecutionService.run_task(task_run_id=...)`` 复用同一行执行；
 - housekeeper：为在飞行的 run 续租；回收租约过期的队列行并联动业务恢复钩子。
 """
 
@@ -12,20 +12,21 @@ import threading
 
 from loguru import logger
 
-from src.common.database import ensure_database_ready
 from src.config.config import settings
+from src.config.optional_services import job_disabled_reason
 from src.model import BackgroundTaskRun
+from src.model.base import ensure_database_ready
 from src.scheduler.contracts import JobExecutionError
-from src.scheduler.queue_tasks import (
+from src.scheduler.registry import (
     LANE_CONCURRENCY,
     LANE_DEFAULT,
-    NON_DEFAULT_LANE_TASK_KEYS,
-    QUEUE_TASK_REGISTRY,
+    all_task_definitions,
+    get_task_definition,
     lane_task_keys,
+    non_default_lane_task_keys,
+    recover_business_states,
 )
-from src.scheduler.registry import JOB_REGISTRY_BY_KEY
-from src.service.system import ActivityService
-from src.service.system.optional_services import job_disabled_reason
+from src.service.system import TaskExecutionService, TaskRunService
 from src.service.system.task_queue_service import (
     DEFAULT_LEASE_SECONDS,
     TaskQueueService,
@@ -56,7 +57,7 @@ class TaskWorker:
         interrupted = TaskQueueService.recover_interrupted_runs()
         recoverable_task_keys = {
             definition.task_key
-            for definition in (*JOB_REGISTRY_BY_KEY.values(), *QUEUE_TASK_REGISTRY.values())
+            for definition in all_task_definitions()
             if definition.business_recovery is not None
         }
         recoverable_task_keys.update(run.task_key for run in interrupted)
@@ -90,7 +91,7 @@ class TaskWorker:
         ensure_database_ready()
         # default 道排除专属道任务；专属道只领取本道任务。
         include_task_keys = None if lane == LANE_DEFAULT else lane_task_keys(lane)
-        exclude_task_keys = NON_DEFAULT_LANE_TASK_KEYS if lane == LANE_DEFAULT else None
+        exclude_task_keys = non_default_lane_task_keys() if lane == LANE_DEFAULT else None
         while not self._stop.is_set():
             try:
                 task_run = TaskQueueService.claim_next(
@@ -108,12 +109,10 @@ class TaskWorker:
             self._execute(task_run)
 
     def _execute(self, task_run: BackgroundTaskRun) -> None:
-        queue_def = QUEUE_TASK_REGISTRY.get(task_run.task_key)
-        job_def = JOB_REGISTRY_BY_KEY.get(task_run.task_key)
-        definition = job_def or queue_def
+        definition = get_task_definition(task_run.task_key)
         reason = job_disabled_reason(task_run.task_key)
         if reason:
-            ActivityService.complete_task_run(task_run.id, result_summary={"skipped": True, "reason": reason}, result_text=reason, notify_result=False)
+            TaskRunService.complete_task_run(task_run.id, result_summary={"skipped": True, "reason": reason}, result_text=reason, notify_result=False)
             return
         try:
             if definition is None:
@@ -121,7 +120,7 @@ class TaskWorker:
             func = definition.build_executor(task_run.params)
         except JobExecutionError as exc:
             # 插件停用、持久参数与声明不匹配等情况明确失败，避免无限重领。
-            ActivityService.fail_task_run(
+            TaskRunService.fail_task_run(
                 task_run.id,
                 error_message=str(exc),
             )
@@ -129,7 +128,7 @@ class TaskWorker:
         with self._lock:
             self._in_flight[task_run.id] = task_run.task_key
         try:
-            ActivityService.run_task(
+            TaskExecutionService.run_task(
                 func=func,
                 task_run_id=task_run.id,
                 log_task_name=definition.log_name,
@@ -174,6 +173,4 @@ class TaskWorker:
 
     @staticmethod
     def _run_business_recovery(task_keys: set[str]) -> None:
-        from src.start.recovery import recover_business_states
-
         recover_business_states(task_keys)

@@ -1,3 +1,5 @@
+"""影片字幕查询、读取与资产写入/登记。"""
+
 from __future__ import annotations
 
 import hashlib
@@ -5,10 +7,15 @@ import os
 import stat
 from pathlib import Path
 
-from src.api.exception.errors import ApiError
+from loguru import logger
+
 from src.common import build_signed_subtitle_url
-from src.common.media_paths import movie_subtitle_dir
-from src.common.service_helpers import require_record
+from src.common.errors import ApiError
+from src.common.media_paths import (
+    MOVIE_SUBTITLE_EXTENSIONS,
+    allocate_next_movie_subtitle_path,
+    movie_subtitle_dir,
+)
 from src.common.subtitle_paths import ensure_movie_subtitle_path
 from src.model import Movie, Subtitle
 from src.schema.catalog.subtitles import (
@@ -16,19 +23,55 @@ from src.schema.catalog.subtitles import (
     MovieSubtitleListResource,
     SubtitleAsset,
     SubtitleContent,
+    SubtitleImportResult,
+    SubtitleImportStatus,
     SubtitleReadError,
 )
+from src.service.helpers import find_movie_by_number, require_record
 
 MAX_SUBTITLE_CONTENT_BYTES = 10 * 1024 * 1024
 
 
+def _prepare_movie_subtitle_target_path(
+    movie_number: str, *, extension: str = ".srt"
+) -> Path:
+    normalized_extension = extension.lower()
+    if not normalized_extension.startswith(".") or len(normalized_extension) > 16:
+        raise ValueError("invalid subtitle extension")
+    movie_subtitle_dir(movie_number).mkdir(parents=True, exist_ok=True)
+    return allocate_next_movie_subtitle_path(movie_number, extension=normalized_extension)
+
+
+def _sha256_file(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class MovieSubtitleService:
+    @staticmethod
+    def resolve_subtitle_file_path(subtitle_id: int) -> Path:
+        subtitle = Subtitle.get_or_none(Subtitle.id == subtitle_id)
+        if subtitle is None:
+            raise ApiError(404, "subtitle_not_found", "字幕不存在")
+        return ensure_movie_subtitle_path(subtitle.movie, subtitle.file_path)
+
     @staticmethod
     def _require_subtitle_movie(movie_id: int) -> Movie:
         movie = Movie.get_or_none(Movie.id == movie_id)
         if movie is None:
             raise SubtitleReadError("movie_not_found", "影片不存在")
         return movie
+
+    @staticmethod
+    def _subtitle_query(movie: Movie):
+        return (
+            Subtitle.select(Subtitle)
+            .where(Subtitle.movie == movie)
+            .order_by(Subtitle.created_at.desc(), Subtitle.id.desc())
+        )
 
     @classmethod
     def list_subtitle_assets(cls, movie_id: int) -> tuple[SubtitleAsset, ...]:
@@ -43,13 +86,15 @@ class MovieSubtitleService:
                     continue
             except (ApiError, OSError, RuntimeError):
                 continue
-            items.append(SubtitleAsset(
-                subtitle_id=subtitle.id,
-                file_name=path.name,
-                format=path.suffix.lower().lstrip("."),
-                size_bytes=info.st_size,
-                created_at=subtitle.created_at,
-            ))
+            items.append(
+                SubtitleAsset(
+                    subtitle_id=subtitle.id,
+                    file_name=path.name,
+                    format=path.suffix.lower().lstrip("."),
+                    size_bytes=info.st_size,
+                    created_at=subtitle.created_at,
+                )
+            )
         return tuple(items)
 
     @classmethod
@@ -96,88 +141,80 @@ class MovieSubtitleService:
             error_message="影片不存在",
             error_details={"movie_number": movie_number},
         )
-        # 读接口保持纯读，只返回当前仍然可访问的字幕项。
-        items = cls._build_subtitle_items(movie)
-        return MovieSubtitleListResource(
-            movie_number=movie.movie_number,
-            items=items,
-        )
-
-    @classmethod
-    def sync_movie_subtitles(cls, movie: Movie) -> dict[str, int]:
-        discovered_paths = cls._discover_subtitle_paths(movie)
-        existing_items = list(cls._subtitle_query(movie))
-        existing_by_path: dict[str, Subtitle] = {}
-        deleted_count = 0
-
-        # 先清理已经失效的字幕记录，避免后续列表继续暴露坏链接。
-        for subtitle in existing_items:
-            try:
-                normalized_path = str(ensure_movie_subtitle_path(movie, subtitle.file_path))
-            except ApiError:
-                subtitle.delete_instance()
-                deleted_count += 1
-                continue
-            if not Path(normalized_path).exists():
-                subtitle.delete_instance()
-                deleted_count += 1
-                continue
-            existing_by_path[normalized_path] = subtitle
-
-        created_count = 0
-        for subtitle_path in discovered_paths:
-            key = str(subtitle_path)
-            if key in existing_by_path:
-                continue
-            existing_by_path[key] = Subtitle.create(movie=movie, file_path=key)
-            created_count += 1
-
-        return {
-            "created_subtitles": created_count,
-            "deleted_subtitles": deleted_count,
-            "total_subtitles": len(existing_by_path),
-        }
-
-    @staticmethod
-    def _subtitle_query(movie: Movie):
-        return (
-            Subtitle.select(Subtitle)
-            .where(Subtitle.movie == movie)
-            .order_by(Subtitle.created_at.desc(), Subtitle.id.desc())
-        )
-
-    @classmethod
-    def _build_subtitle_items(cls, movie: Movie) -> list[MovieSubtitleItemResource]:
         items: list[MovieSubtitleItemResource] = []
         for subtitle in cls._subtitle_query(movie):
             try:
                 absolute_path = ensure_movie_subtitle_path(movie, subtitle.file_path)
             except ApiError:
                 continue
-            if not absolute_path.exists() or not absolute_path.is_file():
+            if not absolute_path.is_file():
                 continue
             items.append(
                 MovieSubtitleItemResource(
                     subtitle_id=subtitle.id,
                     url=build_signed_subtitle_url(subtitle.id),
                     created_at=subtitle.created_at,
-                    file_name=Path(absolute_path).name,
+                    file_name=absolute_path.name,
                 )
             )
-        return items
+        return MovieSubtitleListResource(movie_number=movie.movie_number, items=items)
 
     @classmethod
-    def _discover_subtitle_paths(cls, movie: Movie) -> list[Path]:
-        """扫描该影片标准字幕目录下的 .srt 文件。"""
-        scan_root = movie_subtitle_dir(movie.movie_number)
-        if not scan_root.is_dir():
-            return []
-        discovered_paths: list[Path] = []
-        for subtitle_path in sorted(scan_root.iterdir(), key=lambda item: item.name.lower()):
-            if not subtitle_path.is_file() or subtitle_path.suffix.lower() != ".srt":
-                continue
+    def movie_subtitle_hashes(cls, movie: Movie) -> set[str]:
+        """该影片已登记字幕的内容指纹集合。"""
+        hashes: set[str] = set()
+        for subtitle in Subtitle.select().where(Subtitle.movie == movie):
             try:
-                discovered_paths.append(ensure_movie_subtitle_path(movie, subtitle_path))
-            except ApiError:
+                absolute_path = ensure_movie_subtitle_path(movie, subtitle.file_path)
+            except Exception as exc:
+                logger.warning(
+                    "Subtitle path invalid movie_id={} subtitle_id={} detail={}",
+                    movie.id,
+                    subtitle.id,
+                    exc,
+                )
                 continue
-        return discovered_paths
+            if absolute_path.is_file():
+                hashes.add(_sha256_file(absolute_path))
+        return hashes
+
+    @classmethod
+    def import_subtitle_content(
+        cls,
+        movie_number: str,
+        content: bytes,
+        filename: str,
+        language: str | None = None,
+    ) -> SubtitleImportResult:
+        """按番号写入一段字幕内容（插件下载场景）。"""
+        del language  # Subtitle 模型暂无语言列，参数保留供后续版本使用。
+        movie = find_movie_by_number(movie_number)
+        if movie is None:
+            return SubtitleImportResult(
+                status=SubtitleImportStatus.MOVIE_NOT_FOUND,
+                reason=f"影片不存在: {movie_number}",
+            )
+
+        suffix = Path(filename or "").suffix.lower()
+        if suffix not in MOVIE_SUBTITLE_EXTENSIONS:
+            return SubtitleImportResult(
+                status=SubtitleImportStatus.INVALID_FORMAT,
+                reason=f"不支持的扩展名: {suffix or '无'}（支持 {', '.join(MOVIE_SUBTITLE_EXTENSIONS)}）",
+            )
+
+        content_hash = hashlib.sha256(content).hexdigest()
+        if content_hash in cls.movie_subtitle_hashes(movie):
+            return SubtitleImportResult(status=SubtitleImportStatus.DUPLICATE)
+
+        target_path = _prepare_movie_subtitle_target_path(
+            movie.movie_number, extension=suffix
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+        tmp_path.write_bytes(content)
+        os.replace(tmp_path, target_path)
+        subtitle = Subtitle.create(movie=movie, file_path=str(target_path))
+        return SubtitleImportResult(
+            status=SubtitleImportStatus.IMPORTED,
+            subtitle_id=subtitle.id,
+        )

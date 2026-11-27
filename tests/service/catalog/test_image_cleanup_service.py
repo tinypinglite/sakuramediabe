@@ -8,7 +8,7 @@ from src.common.media_paths import (
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie, MoviePlotImage
 from src.service.catalog.image_cleanup_service import ImageCleanupService
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def _prepare_packed_media(tmp_path, monkeypatch):

@@ -3,7 +3,7 @@ from unittest.mock import Mock
 import pytest
 
 from src.config.config import settings
-from src.service.system.status_service import StatusService
+from src.service.discovery.image_search_index_service import ImageSearchIndexService
 
 
 @pytest.mark.parametrize('qdrant,image', [(False, False), (True, False), (True, True)])
@@ -13,8 +13,8 @@ def test_capability_endpoint_only_reads_configuration(client, account_user, monk
     monkeypatch.setattr(settings.qdrant, 'enabled', qdrant)
     monkeypatch.setattr(settings.image_search, 'enabled', image)
     probe = Mock(side_effect=AssertionError('unexpected probe'))
-    monkeypatch.setattr(StatusService, '_probe_embedding_service', probe)
-    monkeypatch.setattr(StatusService, '_probe_image_search_vector_store', probe)
+    monkeypatch.setattr(ImageSearchIndexService, '_probe_embedding_service', probe)
+    monkeypatch.setattr(ImageSearchIndexService, '_probe_vector_store', probe)
     response = client.get('/status/capabilities', headers=headers)
     assert response.status_code == 200
     assert response.json() == {'movie_similarity': qdrant, 'image_search': qdrant and image}

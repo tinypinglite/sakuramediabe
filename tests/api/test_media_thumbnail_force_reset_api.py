@@ -3,9 +3,9 @@ from types import SimpleNamespace
 
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaPoint, MediaThumbnail, Movie
-from src.service.playback import media_service
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
-from src.service.playback.thumbnails.task_service import MediaThumbnailTaskService
+from src.service.playback import media_thumbnail_service
+from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def _auth_headers(client, username: str) -> dict[str, str]:
@@ -21,7 +21,7 @@ def _prepare_media_with_pack(
     image_root = tmp_path / "assets"
     monkeypatch.setattr(settings.media, "import_image_root_path", str(image_root))
     monkeypatch.setattr(
-        media_service,
+        media_thumbnail_service,
         "get_qdrant_thumbnail_store",
         lambda: SimpleNamespace(delete_by_media_id=lambda _media_id: None),
     )

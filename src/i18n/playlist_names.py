@@ -10,14 +10,14 @@
 
 from __future__ import annotations
 
-from src.i18n.catalog import translate
-from src.i18n.locale import SUPPORTED_LANGUAGES
-from src.model import (
+from src.common.constants import (
     FAVORITES_PLAYLIST_NAME,
     PLAYLIST_KIND_FAVORITES,
     PLAYLIST_KIND_RECENTLY_PLAYED,
     RECENTLY_PLAYED_PLAYLIST_NAME,
 )
+from src.i18n.catalog import translate
+from src.i18n.locale import SUPPORTED_LANGUAGES
 
 SYSTEM_PLAYLIST_NAME_KEYS = {
     PLAYLIST_KIND_FAVORITES: "playlists.system.favorites.name",

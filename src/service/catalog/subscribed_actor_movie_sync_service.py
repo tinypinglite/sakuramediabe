@@ -8,7 +8,6 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
 from src.common import normalize_movie_number
-from src.common.service_helpers import find_movie_by_number
 from src.i18n import translate
 from src.model import Actor, MovieActor
 from src.model.catalog.actors import split_actor_alias_name
@@ -18,9 +17,10 @@ from src.plugins.extensions.metadata import (
     PluginActorMovieQuery,
     PluginActorRef,
 )
-from src.service.catalog.catalog_import_service import CatalogImportService
-from src.service.catalog.metadata_source_service import MetadataSourceService
-from src.service.catalog.movie_ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
+from src.service.catalog.movie_metadata_service import CatalogImportService
+from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
+from src.service.catalog.plugin_sources import MetadataSourceService
+from src.service.helpers import find_movie_by_number
 
 MAX_PAGES_PER_SOURCE = 500
 

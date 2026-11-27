@@ -179,7 +179,7 @@ def patch_types_stub(
         flags=re.MULTILINE,
     )
     source = re.sub(
-        r"^from src\.service\.catalog\.catalog_import_service import .*\n",
+        r"^from src\.(?:common\.errors|service\.catalog\.\w+) import .*ImageDownloadError.*\n",
         "",
         source,
         flags=re.MULTILINE,

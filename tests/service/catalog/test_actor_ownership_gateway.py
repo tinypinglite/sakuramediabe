@@ -1,5 +1,5 @@
 from src.model import Actor
-from src.service.catalog.actor_ownership_gateway import ActorOwnershipGateway
+from src.service.catalog.ownership_gateway import ActorOwnershipGateway
 
 
 def test_update_host_source_gender(test_db):

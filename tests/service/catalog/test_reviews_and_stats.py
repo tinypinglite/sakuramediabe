@@ -6,7 +6,7 @@ from src.config.config import settings
 from src.model import Movie
 from src.plugins.extensions.reviews import PluginMovieReview
 from src.plugins.extensions.stats import PluginMovieStatsSnapshot
-from src.service.catalog.movie_review_source_service import (
+from src.service.catalog.plugin_sources import (
     MovieReviewSourceService,
     MovieReviewsUnavailable,
 )

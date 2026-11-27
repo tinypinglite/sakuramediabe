@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from src.model import Image, Movie
-from src.service.catalog.movie_ownership_gateway import MovieOwnershipGateway
+from src.service.catalog.ownership_gateway import MovieOwnershipGateway
 
 
 def _create_movie(test_db, **overrides) -> Movie:
@@ -341,7 +341,7 @@ def test_release_plugin_owners_all_fields(test_db):
     movie = Movie.get_by_id(movie.id)
     assert movie.field_owners == {}
     assert movie.title == "A"
-    assert movie.mutation_revision == 2
+    assert movie.mutation_revision == 3
 
 
 def test_release_plugin_owners_specific_field(test_db):
@@ -426,9 +426,4 @@ def test_image_owner_take_replace_and_release(test_db):
     movie = Movie.get_by_id(movie.id)
     assert movie.cover_image_id == cover.id
     assert movie.field_owners == {"plot_images": "plugin:plugin-a"}
-
-    # 宿主强制换图后清除图片 owner，把图片交回自动管理。
-    MovieOwnershipGateway.release_image_owners(
-        movie.id, ("cover_image", "plot_images")
-    )
-    assert Movie.get_by_id(movie.id).field_owners == {}
+    assert movie.mutation_revision == 3

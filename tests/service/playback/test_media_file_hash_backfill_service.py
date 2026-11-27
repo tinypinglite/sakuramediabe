@@ -3,7 +3,7 @@ from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
 )
-from src.service.playback.media_file_hash_backfill_service import (
+from src.service.playback.media_maintenance_service import (
     MediaFileHashBackfillService,
 )
 

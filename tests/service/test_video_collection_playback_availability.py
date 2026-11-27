@@ -40,7 +40,7 @@ def test_collection_keeps_members_when_one_provider_is_missing(monkeypatch):
         VideoCollectionService, "_require_collection", lambda _id: VideoCollection(id=1)
     )
     monkeypatch.setattr(
-        VideoItemService, "_media_stats", lambda _ids: {1: (1, True), 2: (1, True)}
+        VideoItemService, "media_stats", lambda _ids: {1: (1, True), 2: (1, True)}
     )
 
     def require(provider_key):

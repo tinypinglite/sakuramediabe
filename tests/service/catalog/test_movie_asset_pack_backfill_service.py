@@ -9,10 +9,10 @@ from src.common.media_paths import (
 )
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie, MoviePlotImage
-from src.service.catalog.movie_asset_pack_backfill_service import (
+from src.service.catalog.image_pack_service import (
     MovieAssetPackBackfillService,
 )
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def _reporter():

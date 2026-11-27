@@ -6,18 +6,19 @@ from datetime import timedelta
 
 from loguru import logger
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.media_import_status import IMPORT_STATUS_PENDING, IMPORT_STATUS_RUNNING
 from src.common.runtime_time import utc_now_for_db
 from src.model import DownloadClient, DownloadTask
 from src.plugins.provider_protocol import ProviderOperationError
 from src.schema.transfers.downloads import DownloadClientSyncResponse
 from src.service.transfers.downloads.common import (
+    download_provider,
     provider_error,
     require_client,
     validate_remote_download_task,
 )
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 # 幽灵任务清理的保守判据（模块常量，暂不开放配置）。
 # 单次远端快照缺席不足以判定任务已删除：分页漂移、任务注册可见性延迟、与提交
@@ -39,8 +40,6 @@ class DownloadSyncService:
     def _provider(self, client):
         if self.provider_factory is not None:
             return self.provider_factory(client)
-        from src.service.transfers.downloads.common import download_provider
-
         return download_provider(client)
 
     def sync_client(self, client_id: int) -> DownloadClientSyncResponse:
@@ -237,7 +236,7 @@ class DownloadSyncService:
         return summary
 
     def enqueue_auto_imports(self) -> dict[str, int]:
-        recovered_count = self._recover_orphaned_imports()
+        recovered_count = ImportTaskService.recover_interrupted_downloads()
         queued_count = 0
         tasks_by_library: dict[int, list[DownloadTask]] = {}
         for task in DownloadTask.select().where(
@@ -273,8 +272,4 @@ class DownloadSyncService:
         return {"queued_count": queued_count, "recovered_count": recovered_count}
 
     def recover_orphaned_imports_only(self) -> dict[str, int]:
-        return {"recovered_count": self._recover_orphaned_imports()}
-
-    @staticmethod
-    def _recover_orphaned_imports() -> int:
-        return ImportTaskService.recover_interrupted_downloads()
+        return {"recovered_count": ImportTaskService.recover_interrupted_downloads()}

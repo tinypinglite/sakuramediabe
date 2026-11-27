@@ -5,7 +5,7 @@ from pathlib import Path
 
 import portalocker
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 
 
 @contextmanager

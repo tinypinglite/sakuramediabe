@@ -6,13 +6,13 @@ from threading import Barrier
 import pytest
 
 from src.model import BackgroundTaskRun, SystemNotification
-from src.service.system import ActivityService
+from src.service.system import TaskExecutionService, TaskRunService
 from src.service.system.activity import NotificationDraft, NotificationService
 from src.service.system.activity.task_execution import TaskRunFinalizedError
 
 
 def _create_pending_run(*, task_key: str, mutex_key: str) -> BackgroundTaskRun:
-    return ActivityService.create_task_run(
+    return TaskRunService.create_task_run(
         task_key=task_key,
         task_name=task_key,
         trigger_type="manual",
@@ -27,14 +27,14 @@ def test_mark_running_never_revives_terminal_run(test_db, terminal_state):
         mutex_key=f"mark-terminal:{terminal_state}",
     )
     if terminal_state == "completed":
-        ActivityService.complete_task_run(run.id, notify_result=False)
+        TaskRunService.complete_task_run(run.id, notify_result=False)
     else:
-        ActivityService.fail_task_run(
+        TaskRunService.fail_task_run(
             run.id, error_message="terminal", notify_result=False
         )
     before = BackgroundTaskRun.get_by_id(run.id)
 
-    returned = ActivityService.mark_task_run_running(run.id)
+    returned = TaskRunService.mark_task_run_running(run.id)
     after = BackgroundTaskRun.get_by_id(run.id)
 
     assert returned.state == terminal_state
@@ -46,10 +46,10 @@ def test_mark_running_never_revives_terminal_run(test_db, terminal_state):
 
 def test_repeated_mark_running_does_not_rewrite_running_row(test_db):
     run = _create_pending_run(task_key="mark-running-once", mutex_key="mark-running-once")
-    first = ActivityService.mark_task_run_running(run.id)
+    first = TaskRunService.mark_task_run_running(run.id)
     before = BackgroundTaskRun.get_by_id(run.id)
 
-    second = ActivityService.mark_task_run_running(run.id)
+    second = TaskRunService.mark_task_run_running(run.id)
     after = BackgroundTaskRun.get_by_id(run.id)
 
     assert first.state == "running"
@@ -61,19 +61,19 @@ def test_repeated_mark_running_does_not_rewrite_running_row(test_db):
 def test_completed_run_rejects_duplicate_complete_and_late_fail(test_db):
     mutex_key = "terminal-cas:completed"
     run = _create_pending_run(task_key="terminal-completed", mutex_key=mutex_key)
-    ActivityService.complete_task_run(
+    TaskRunService.complete_task_run(
         run.id,
         result_summary={"failed_count": 1, "winner": "completed"},
         result_text="completed winner",
     )
     winner = BackgroundTaskRun.get_by_id(run.id)
 
-    duplicate = ActivityService.complete_task_run(
+    duplicate = TaskRunService.complete_task_run(
         run.id,
         result_summary={"duplicate_complete": True},
         result_text="duplicate",
     )
-    late_failure = ActivityService.fail_task_run(
+    late_failure = TaskRunService.fail_task_run(
         run.id,
         error_message="late failure",
         result_summary={"late_fail": True},
@@ -106,19 +106,19 @@ def test_completed_run_rejects_duplicate_complete_and_late_fail(test_db):
 def test_failed_run_rejects_duplicate_fail_and_late_complete(test_db):
     mutex_key = "terminal-cas:failed"
     run = _create_pending_run(task_key="terminal-failed", mutex_key=mutex_key)
-    ActivityService.fail_task_run(
+    TaskRunService.fail_task_run(
         run.id,
         error_message="first failure",
         result_summary={"winner": "failed"},
     )
     winner = BackgroundTaskRun.get_by_id(run.id)
 
-    duplicate = ActivityService.fail_task_run(
+    duplicate = TaskRunService.fail_task_run(
         run.id,
         error_message="duplicate failure",
         result_summary={"duplicate_fail": True},
     )
-    late_complete = ActivityService.complete_task_run(
+    late_complete = TaskRunService.complete_task_run(
         run.id,
         result_summary={"late_complete": True, "failed_count": 1},
     )
@@ -158,7 +158,7 @@ def test_complete_and_fail_race_has_single_terminal_winner_and_notification(test
         # 每条线程使用 Peewee 的线程本地连接，真实触发 PostgreSQL 行锁竞争。
         with test_db.connection_context():
             barrier.wait()
-            return ActivityService.complete_task_run(
+            return TaskRunService.complete_task_run(
                 run.id,
                 result_summary={
                     "winner": "completed",
@@ -169,7 +169,7 @@ def test_complete_and_fail_race_has_single_terminal_winner_and_notification(test
     def fail() -> str:
         with test_db.connection_context():
             barrier.wait()
-            return ActivityService.fail_task_run(
+            return TaskRunService.fail_task_run(
                 run.id,
                 error_message="concurrent failure",
                 result_summary={"winner": "failed"},
@@ -195,7 +195,7 @@ def test_terminal_run_rejects_progress_without_any_write(test_db):
         task_key="terminal-progress",
         mutex_key="terminal-progress",
     )
-    ActivityService.fail_task_run(
+    TaskRunService.fail_task_run(
         run.id,
         error_message="terminal",
         result_summary={"winner": "failed"},
@@ -203,7 +203,7 @@ def test_terminal_run_rejects_progress_without_any_write(test_db):
     )
     before = BackgroundTaskRun.get_by_id(run.id)
 
-    returned = ActivityService.update_task_run_progress(
+    returned = TaskRunService.update_task_run_progress(
         run.id,
         current=99,
         total=100,
@@ -235,7 +235,7 @@ def test_progress_and_terminal_race_never_revives_stale_active_snapshot(test_db)
     def progress() -> str:
         with test_db.connection_context():
             barrier.wait()
-            return ActivityService.update_task_run_progress(
+            return TaskRunService.update_task_run_progress(
                 stale.id,
                 current=1,
                 total=2,
@@ -246,7 +246,7 @@ def test_progress_and_terminal_race_never_revives_stale_active_snapshot(test_db)
     def complete() -> str:
         with test_db.connection_context():
             barrier.wait()
-            return ActivityService.complete_task_run(
+            return TaskRunService.complete_task_run(
                 run.id,
                 result_summary={"winner": "completed"},
                 notify_result=False,
@@ -273,15 +273,15 @@ def test_run_task_does_not_execute_terminal_run(test_db, terminal_state):
         mutex_key=f"run-terminal-{terminal_state}",
     )
     if terminal_state == "completed":
-        ActivityService.complete_task_run(run.id, notify_result=False)
+        TaskRunService.complete_task_run(run.id, notify_result=False)
     else:
-        ActivityService.fail_task_run(
+        TaskRunService.fail_task_run(
             run.id, error_message="already failed", notify_result=False
         )
     calls: list[str] = []
 
     with pytest.raises(TaskRunFinalizedError) as exc_info:
-        ActivityService.run_task(
+        TaskExecutionService.run_task(
             task_run_id=run.id,
             func=lambda _reporter: calls.append("executed"),
             notify_result=False,
@@ -299,7 +299,7 @@ def test_run_task_success_observes_persisted_failed_winner(test_db):
     )
 
     def func(_reporter):
-        ActivityService.fail_task_run(
+        TaskRunService.fail_task_run(
             run.id,
             error_message="persisted failure",
             result_summary={"winner": "failed"},
@@ -308,7 +308,7 @@ def test_run_task_success_observes_persisted_failed_winner(test_db):
         return {"local": "success"}
 
     with pytest.raises(TaskRunFinalizedError) as exc_info:
-        ActivityService.run_task(
+        TaskExecutionService.run_task(
             task_run_id=run.id,
             func=func,
             notify_result=False,
@@ -328,14 +328,14 @@ def test_run_task_exception_observes_persisted_completed_winner(test_db):
     )
 
     def func(_reporter):
-        ActivityService.complete_task_run(
+        TaskRunService.complete_task_run(
             run.id,
             result_summary={"winner": "completed"},
             notify_result=False,
         )
         raise RuntimeError("late local failure")
 
-    result = ActivityService.run_task(
+    result = TaskExecutionService.run_task(
         task_run_id=run.id,
         func=func,
         notify_result=False,

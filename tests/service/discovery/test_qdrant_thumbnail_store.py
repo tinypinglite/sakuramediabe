@@ -2,6 +2,9 @@ import pytest
 from qdrant_client import models
 from qdrant_client.http.exceptions import ResponseHandlingException
 
+from src.service.discovery.qdrant_movie_similarity_store import (
+    QdrantMovieSimilarityStore,
+)
 from src.service.discovery.qdrant_plot_image_store import QdrantPlotImageStore
 from src.service.discovery.qdrant_thumbnail_store import (
     QdrantThumbnailStore,
@@ -86,7 +89,7 @@ def test_upsert_retries_response_handling_failure_with_fresh_client(monkeypatch)
     sleeps = []
     monkeypatch.setattr(store, "_create_client", lambda _timeout: next(clients))
     monkeypatch.setattr(
-        "src.service.discovery.qdrant_thumbnail_store.time.sleep", sleeps.append
+        "src.service.discovery.qdrant_base.time.sleep", sleeps.append
     )
 
     store.upsert_records([_record()])
@@ -107,7 +110,7 @@ def test_upsert_reraises_after_response_handling_retries_are_exhausted(monkeypat
     sleeps = []
     monkeypatch.setattr(store, "_create_client", lambda _timeout: next(client_iterator))
     monkeypatch.setattr(
-        "src.service.discovery.qdrant_thumbnail_store.time.sleep", sleeps.append
+        "src.service.discovery.qdrant_base.time.sleep", sleeps.append
     )
 
     with pytest.raises(ResponseHandlingException):
@@ -146,3 +149,20 @@ def test_scalar_indices_use_on_disk_exact_match_integer_schema(store_type, expec
         }
         for _ in expected_fields
     ]
+
+
+def test_similarity_store_upsert_retries_response_handling_failure(monkeypatch):
+    store = QdrantMovieSimilarityStore()
+    first_client = _RetryClient(fail=True)
+    second_client = _RetryClient(fail=False)
+    clients = iter((first_client, second_client))
+    sleeps = []
+    monkeypatch.setattr(store, "_create_client", lambda _timeout: next(clients))
+    monkeypatch.setattr("src.service.discovery.qdrant_base.time.sleep", sleeps.append)
+
+    store.upsert_sparse_points("movie_metadata_similarity_v1_test", [(1, [2], [0.5])])
+
+    assert first_client.calls == 1
+    assert first_client.closed is True
+    assert second_client.calls == 1
+    assert sleeps == [3]

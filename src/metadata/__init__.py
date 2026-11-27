@@ -1,22 +1,25 @@
-from src.metadata._providers.exceptions import (
-    MetadataProviderError,
-    MetadataProviderUnavailable,
-)
-from src.metadata.gfriends import GfriendsActorImageResolver, get_gfriends_directory
-from src.metadata.provider import (
+from src.metadata.errors import (
     MetadataError,
     MetadataNotFoundError,
-    MetadataRequestClient,
+    MetadataProviderError,
+    MetadataProviderUnavailable,
     MetadataRequestError,
+)
+from src.metadata.gfriends import (
+    GfriendsActorCandidate,
+    GfriendsActorImageResolver,
+    get_gfriends_directory,
+    refresh_gfriends_filetree,
 )
 
 __all__ = [
+    "GfriendsActorCandidate",
     "GfriendsActorImageResolver",
     "MetadataError",
     "MetadataNotFoundError",
     "MetadataProviderError",
     "MetadataProviderUnavailable",
-    "MetadataRequestClient",
     "MetadataRequestError",
     "get_gfriends_directory",
+    "refresh_gfriends_filetree",
 ]

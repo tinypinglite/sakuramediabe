@@ -16,9 +16,9 @@ from src.model import (
     MoviePlotImage,
 )
 from src.service.discovery.embedding_client import EmbeddingClientError
-from src.service.discovery.image_search_index_service import ImageSearchIndexService
-from src.service.discovery.image_search_index_space_service import (
+from src.service.discovery.image_search_index_service import (
     ImageSearchIndexRebuildRequiredError,
+    ImageSearchIndexService,
 )
 
 

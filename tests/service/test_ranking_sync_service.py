@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.common.service_helpers import find_movie_by_number
+from src.service.helpers import find_movie_by_number
 from src.model import Movie, RankingItem
 from src.service.discovery.ranking_service import (
     RANKING_SOURCE_OWNERS,

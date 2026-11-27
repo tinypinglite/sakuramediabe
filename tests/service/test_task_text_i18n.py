@@ -7,12 +7,11 @@ from src.scheduler.contracts import JobDefinition
 from src.schema.transfers.media_import import ImportRequest
 from src.service.system.activity.notifications import NotificationService
 from src.service.system.activity.task_text import (
-    TASK_NAME_REGISTRY,
     resolve_job_cli_help,
     resolve_job_task_name,
     resolve_task_name,
 )
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 
 @contextmanager
@@ -58,9 +57,15 @@ def test_resolve_task_name_translates_host_task():
 
 
 def test_every_registered_task_has_english_name():
-    with _language("en"):
-        for task_key, zh_name in TASK_NAME_REGISTRY.items():
-            assert resolve_task_name(task_key) != zh_name, task_key
+    from src.scheduler.registry import all_task_definitions
+
+    for job_def in all_task_definitions():
+        if job_def.plugin_id is not None:
+            continue
+        zh_name = translate(f"tasks.{job_def.task_key}.name", locale="zh-CN")
+        with _language("en"):
+            assert resolve_task_name(job_def.task_key) != zh_name, job_def.task_key
+            assert resolve_task_name(job_def.task_key, zh_name) != zh_name, job_def.task_key
 
 
 def test_resolve_task_name_preserves_dynamic_name():

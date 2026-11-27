@@ -42,7 +42,9 @@ from src.service.catalog import (
     MovieListFilter,
     MovieMetadataImportService,
     MovieMetadataRefreshService,
+    MovieQueryService,
     MovieService,
+    MovieSubscriptionService,
     MovieSubtitleService,
     MovieWatchService,
 )
@@ -108,7 +110,7 @@ def list_movies(
         blacklisted=blacklisted,
         rated=rated,
     )
-    return MovieService.list_movies(
+    return MovieQueryService.list_movies(
         filters,
         sort=sort,
         query=query,
@@ -122,17 +124,17 @@ def list_movies(
     response_model=MovieInteractionFilterOptionsResource,
 )
 def get_movie_interaction_filter_options():
-    return MovieService.get_interaction_filter_options()
+    return MovieQueryService.get_interaction_filter_options()
 
 
 @router.get("/latest", response_model=PageResponse[MovieListItemResource])
 def list_latest_movies(page: int = 1, page_size: int = 20):
-    return MovieService.list_latest_movies(page=page, page_size=page_size)
+    return MovieQueryService.list_latest_movies(page=page, page_size=page_size)
 
 
 @router.post("/by-series", response_model=PageResponse[MovieListItemResource])
 def list_movies_by_series(payload: MovieSeriesListRequest):
-    return MovieService.list_movies_by_series(
+    return MovieQueryService.list_movies_by_series(
         series_id=payload.series_id,
         sort=payload.sort,
         page=payload.page,
@@ -142,12 +144,14 @@ def list_movies_by_series(payload: MovieSeriesListRequest):
 
 @router.get("/subscribed-actors/latest", response_model=PageResponse[MovieListItemResource])
 def list_subscribed_actor_latest_movies(page: int = 1, page_size: int = 20):
-    return MovieService.list_subscribed_actor_latest_movies(page=page, page_size=page_size)
+    return MovieQueryService.list_subscribed_actor_latest_movies(
+        page=page, page_size=page_size
+    )
 
 
 @router.post("/search/parse-number", response_model=MovieNumberParseResponse)
 def parse_movie_number(payload: MovieNumberParseRequest):
-    return MovieService.parse_movie_number_query(payload.query)
+    return MovieQueryService.parse_movie_number_query(payload.query)
 
 
 @router.get("/{movie_number}/collection-status", response_model=MovieCollectionStatusResource)
@@ -170,12 +174,12 @@ def mark_movie_collection_type(payload: MovieCollectionMarkRequest):
 
 @router.post("/subscriptions", response_model=MovieSubscriptionBatchResponse)
 def batch_subscribe_movies(payload: MovieSubscriptionBatchRequest):
-    return MovieService.batch_set_subscription(payload.movie_numbers)
+    return MovieSubscriptionService.batch_set_subscription(payload.movie_numbers)
 
 
 @router.post("/unsubscriptions", response_model=MovieSubscriptionBatchResponse)
 def batch_unsubscribe_movies(payload: MovieSubscriptionBatchRequest):
-    return MovieService.batch_unsubscribe_movies(payload.movie_numbers)
+    return MovieSubscriptionService.batch_unsubscribe_movies(payload.movie_numbers)
 
 
 @router.put("/blacklist", status_code=status.HTTP_204_NO_CONTENT)
@@ -296,11 +300,11 @@ def get_movie_detail(movie_number: str):
 
 @router.put("/{movie_number}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def subscribe_movie(movie_number: str):
-    MovieService.set_subscription(movie_number, True)
+    MovieSubscriptionService.set_subscription(movie_number, True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/{movie_number}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def unsubscribe_movie(movie_number: str):
-    MovieService.unsubscribe_movie(movie_number)
+    MovieSubscriptionService.unsubscribe_movie(movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

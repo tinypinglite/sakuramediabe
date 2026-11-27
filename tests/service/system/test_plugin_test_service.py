@@ -18,7 +18,7 @@ from src.plugins import (
     PluginMovieStatsSource,
     PluginRegistration,
 )
-from src.service.catalog.metadata_source_service import MetadataSourceService
+from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.system.plugin_test_service import (
     PluginTestCapabilityUnsupported,
     PluginTestService,

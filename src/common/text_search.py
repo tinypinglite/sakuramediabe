@@ -3,7 +3,7 @@
 影片与演员两个列表接口共用同一套词法，保证两端语义一致。
 """
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 
 SEARCH_TERM_MAX_LENGTH = 64
 SEARCH_TERM_MAX_COUNT = 6

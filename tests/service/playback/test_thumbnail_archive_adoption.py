@@ -22,8 +22,11 @@ from src.plugins.provider_protocol import (
 )
 from src.service.playback import media_service
 from src.service.playback.media_service import MediaService
-from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
-from src.service.playback.thumbnails.task_service import MediaThumbnailTaskService
+from src.service.playback.media_thumbnail_service import (
+    MediaThumbnailService,
+    MediaThumbnailTaskService,
+)
+from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 from src.service.transfers.imports.import_service import MediaImportService
 
 FILE_HASH = "a" * 64
@@ -364,7 +367,7 @@ def test_force_reset_regenerates_instead_of_adopting(test_db, monkeypatch, tmp_p
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: GeneratingStorage()
     )
 
-    reset_count = MediaService.force_reset_media_thumbnails([target.id])
+    reset_count = MediaThumbnailService.force_reset_media_thumbnails([target.id])
 
     assert reset_count == 1
     assert Media.get_by_id(target.id).thumbnail_adoption_blocked is True

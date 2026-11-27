@@ -4,7 +4,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
-from src.config.config import settings
+from src.config.config import register_settings_reload_hook, settings
 
 
 class EmbeddingSpace(BaseModel):
@@ -145,3 +145,6 @@ class EmbeddingClient:
 @lru_cache(maxsize=1)
 def get_embedding_client() -> EmbeddingClient:
     return EmbeddingClient()
+
+
+register_settings_reload_hook(get_embedding_client.cache_clear)

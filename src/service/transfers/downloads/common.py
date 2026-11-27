@@ -5,14 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 
-from src.api.exception.errors import ApiError
-from src.common.service_helpers import require_by_id, resolve_sort
+from src.common.errors import ApiError
 from src.model import (
     DownloadClient,
     DownloadTask,
     Indexer,
     IndexerDownloadClient,
-    MediaLibrary,
 )
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -21,14 +19,10 @@ from src.plugins.provider_protocol import (
     ProviderUnavailableError,
     RemoteDownloadTask,
 )
-from src.service.playback.provider_helpers import (
-    library_handle_for,
-    provider_error,
-    require_media_provider,
-)
+from src.service.helpers import require_by_id, resolve_sort
+from src.service.playback.provider_helpers import library_handle_for, provider_error
 
 DOWNLOAD_STATES = {"queued", "downloading", "completed", "failed"}
-DOWNLOAD_COMPLETE_STATES = {"completed"}
 TASK_SORT_FIELDS = {
     "created_at:desc": (DownloadTask.created_at.desc(), DownloadTask.id.desc()),
     "created_at:asc": (DownloadTask.created_at.asc(), DownloadTask.id.asc()),
@@ -49,16 +43,6 @@ def require_client(client_id: int) -> DownloadClient:
     )
 
 
-def require_library(library_id: int) -> MediaLibrary:
-    return require_by_id(
-        MediaLibrary,
-        library_id,
-        "media_library",
-        error_message="Media library not found",
-        error_details_key="library_id",
-    )
-
-
 def require_task(task_id: int) -> DownloadTask:
     return require_by_id(
         DownloadTask,
@@ -67,10 +51,6 @@ def require_task(task_id: int) -> DownloadTask:
         error_message="Download task not found",
         error_details_key="task_id",
     )
-
-
-def library_provider(library: MediaLibrary):
-    return require_media_provider(library.provider_key)
 
 
 def download_client_handle(client: DownloadClient) -> DownloadClientHandle:
@@ -82,8 +62,6 @@ def download_client_handle(client: DownloadClient) -> DownloadClientHandle:
 
 
 def download_provider(client: DownloadClient):
-    # ``download_for`` performs structural validation at the call boundary.  No
-    # provider-specific branch or fallback belongs in the host.
     try:
         return MEDIA_PROVIDER_REGISTRY.download_for(download_client_handle(client))
     except ProviderUnavailableError as exc:
@@ -105,7 +83,6 @@ def validate_non_empty(value: str, code: str, message: str) -> str:
 
 
 def validate_remote_download_task(remote_task: object) -> RemoteDownloadTask:
-    """Validate the small provider result shape before writing the task ledger."""
     if not isinstance(remote_task, RemoteDownloadTask):
         raise ApiError(502, "provider_invalid_response", "下载提供方返回了无效任务")
     if remote_task.state == "completed" and not remote_task.completed_source_ref:
@@ -132,27 +109,18 @@ def resolve_preferred_client(clients: Sequence[DownloadClient]) -> DownloadClien
             "download_request_client_resolution_failed",
             "Indexer has no bound download clients",
         )
-    # Binding order is the only host-visible ordering.  Provider capability
-    # or kind tables would duplicate bundle knowledge in the host.
     return clients[0]
 
 
 def require_indexer(indexer_name: str) -> Indexer:
     normalized = (indexer_name or "").strip()
-    if not normalized:
-        raise ApiError(
-            422,
-            "download_request_indexer_not_found",
-            "Indexer not found",
-            {"indexer_name": indexer_name},
-        )
-    indexer = Indexer.get_or_none(Indexer.name == normalized)
+    indexer = Indexer.get_or_none(Indexer.name == normalized) if normalized else None
     if indexer is None:
         raise ApiError(
             422,
             "download_request_indexer_not_found",
             "Indexer not found",
-            {"indexer_name": normalized},
+            {"indexer_name": normalized or indexer_name},
         )
     return indexer
 
@@ -190,9 +158,5 @@ def resolve_task_sort(value: str | None) -> Sequence:
     )
 
 
-def build_task_movie_filter(movie_number: str):
-    return DownloadTask.movie == (movie_number or "").strip()
-
-
 def is_download_complete(state: str) -> bool:
-    return state in DOWNLOAD_COMPLETE_STATES
+    return state == "completed"

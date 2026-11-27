@@ -1,5 +1,5 @@
 from src.model import Image, Movie, MoviePlotImage
-from src.service.discovery.movie_plot_image_search_service import (
+from src.service.discovery.image_search_service import (
     MoviePlotImageSearchService,
 )
 from src.service.discovery.qdrant_plot_image_store import PlotImageVectorSearchHit

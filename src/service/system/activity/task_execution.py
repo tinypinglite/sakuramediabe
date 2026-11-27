@@ -8,8 +8,9 @@ from typing import Any
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.common.logging import get_task_logger
 from src.model import BackgroundTaskRun
-from src.service.system.activity.task_runs import merge_summary
+from src.service.system.activity.task_runs import TaskRunService, merge_summary
 from src.service.system.language_service import task_language_scope
 
 
@@ -58,16 +59,10 @@ class TaskRunReporter(BaseModel):
         text: str | None = None,
         summary_patch: dict[str, Any] | None = None,
     ) -> None:
-        """上报一次进度。
-
-        ``text`` 是已渲染好的进度文案；宿主任务的文案由调用方用
-        ``translate()`` 按当前语言渲染，插件可以传任意自由文本。
-        """
+        """上报一次进度。"""
         if summary_patch:
             self.summary = merge_summary(self.summary, summary_patch)
-        from src.service.system.activity.facade import ActivityService
-
-        ActivityService.update_task_run_progress(
+        TaskRunService.update_task_run_progress(
             self.task_run_id,
             current=current,
             total=total,
@@ -86,41 +81,28 @@ class TaskRunReporter(BaseModel):
 
 class TaskExecutionService:
     @staticmethod
-    def create_task_reporter(task_run_id: int) -> TaskRunReporter:
-        return TaskRunReporter(task_run_id=task_run_id)
-
-    @classmethod
     def run_task(
-        cls,
         *,
         func: Callable[[TaskRunReporter], Any],
         task_run_id: int,
         log_task_name: str | None = None,
         notify_result: bool = True,
     ) -> Any:
-        if log_task_name:
-            from src.scheduler.logging import get_task_logger
-
-            task_logger = get_task_logger(log_task_name)
-        else:
-            task_logger = None
-
+        task_logger = get_task_logger(log_task_name) if log_task_name else None
         ctx = logger.contextualize(task=log_task_name) if log_task_name else nullcontext()
         with ctx, task_language_scope():
             if task_logger:
                 task_logger.info("Scheduler task started")
             started_at = time.time()
-            task_run = BackgroundTaskRun.get_by_id(task_run_id)
-            task_run = cls.mark_task_run_running(task_run.id)
+            task_run = TaskRunService.mark_task_run_running(task_run_id)
             if task_run.state != "running":
-                # terminal run 绝不能再次进入插件/领域执行体。队列 worker 传入的行已由
-                # claim_next 置 running，因此 running 原样返回仍是合法的预领取执行。
+                # terminal run 绝不能再次进入执行体；队列 worker 预领取的 running 原样放行。
                 raise TaskRunFinalizedError(task_run)
-            reporter = cls.create_task_reporter(task_run.id)
+            reporter = TaskRunReporter(task_run_id=task_run.id)
             try:
                 result = func(reporter)
             except Exception as exc:
-                failed_run, transitioned = cls._fail_task_run_transition(
+                failed_run, transitioned = TaskRunService._fail_task_run_transition(
                     task_run.id,
                     error_message=str(exc),
                     result_summary=reporter.summary,
@@ -128,8 +110,6 @@ class TaskExecutionService:
                 )
                 if not transitioned:
                     if failed_run.state == "completed":
-                        # 本执行体虽抛错，但另一路已经成功收口；调用者必须观察持久
-                        # completed，而不是继续传播这条迟到异常。
                         if task_logger:
                             task_logger.warning(
                                 "Scheduler task exception ignored after persisted completion"
@@ -146,16 +126,14 @@ class TaskExecutionService:
             result_summary = reporter.summary
             if isinstance(result, dict):
                 result_summary = merge_summary(result_summary, result)
-            completed_run, transitioned = cls._complete_task_run_transition(
+            completed_run, transitioned = TaskRunService._complete_task_run_transition(
                 task_run.id,
                 result_summary=result_summary,
                 notify_result=notify_result,
             )
             if not transitioned:
                 if completed_run.state == "failed":
-                    # 本地执行成功也不能覆盖已持久化的失败终态。
                     raise TaskRunFinalizedError(completed_run)
-                # 另一执行器已先完成时，以数据库 summary 作为可观察结果。
                 return dict(completed_run.result_summary or {})
             if task_logger:
                 elapsed_ms = int((time.time() - started_at) * 1000)

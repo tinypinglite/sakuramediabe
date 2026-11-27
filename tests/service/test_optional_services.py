@@ -11,7 +11,7 @@ from src.config.config import (
     initialize_optional_services,
     settings,
 )
-from src.service.system.optional_services import (
+from src.config.optional_services import (
     capabilities,
     job_disabled_reason,
     require_image_search,
@@ -97,6 +97,7 @@ def test_effective_capabilities(monkeypatch, qdrant, image, expected):
 
 
 def test_disabled_status_and_recommendations_never_probe(monkeypatch):
+    from src.service.discovery.image_search_index_service import ImageSearchIndexService
     from src.service.discovery.moment_recommendation_service import (
         MomentRecommendationService,
     )
@@ -105,8 +106,8 @@ def test_disabled_status_and_recommendations_never_probe(monkeypatch):
     monkeypatch.setattr(settings.qdrant, 'enabled', False)
     monkeypatch.setattr(settings.image_search, 'enabled', False)
     embedding = Mock(side_effect=AssertionError('unexpected probe'))
-    monkeypatch.setattr(StatusService, '_probe_embedding_service', embedding)
-    monkeypatch.setattr(StatusService, '_probe_image_search_vector_store', embedding)
+    monkeypatch.setattr(ImageSearchIndexService, '_probe_embedding_service', embedding)
+    monkeypatch.setattr(ImageSearchIndexService, '_probe_vector_store', embedding)
     status = StatusService.get_image_search_status()
     assert status.enabled is False
     store = Mock()
@@ -119,12 +120,13 @@ def test_disabled_status_and_recommendations_never_probe(monkeypatch):
 
 def test_disabled_jobs_never_queue_or_bootstrap(monkeypatch):
     from src.scheduler.registry import JOB_REGISTRY_BY_KEY
-    from src.start.aps import _bootstrap_movie_similarity_index, submit_manual_job
+    from src.service.system.job_service import submit_manual_job
+    from src.start.aps import _bootstrap_movie_similarity_index
     monkeypatch.setattr(settings.qdrant, 'enabled', False)
     monkeypatch.setattr(settings.image_search, 'enabled', False)
-    monkeypatch.setattr('src.start.aps.ensure_database_ready', lambda: None)
+    monkeypatch.setattr('src.service.system.job_service.ensure_database_ready', lambda: None)
     enqueue = Mock(side_effect=AssertionError('unexpected enqueue'))
-    monkeypatch.setattr('src.start.aps.TaskQueueService.enqueue', enqueue)
+    monkeypatch.setattr('src.service.system.job_service.TaskQueueService.enqueue', enqueue)
     for name in ['image_search_index', 'movie_similarity_recompute']:
         with pytest.raises(ApiError):
             submit_manual_job(JOB_REGISTRY_BY_KEY[name])
@@ -149,10 +151,10 @@ def test_saving_optional_services_requires_restart_and_keeps_runtime(monkeypatch
 
 def test_disabled_queued_job_completes_without_handler(monkeypatch):
     from src.scheduler.worker import TaskWorker
-    from src.service.system.activity import ActivityService
+    from src.service.system.activity import TaskRunService
     monkeypatch.setattr(settings.image_search, "enabled", False)
     complete = Mock()
-    monkeypatch.setattr(ActivityService, "complete_task_run", complete)
+    monkeypatch.setattr(TaskRunService, "complete_task_run", complete)
     TaskWorker()._execute(Mock(task_key="image_search_index", id=123))
     assert complete.call_args.kwargs["result_summary"]["skipped"] is True
     assert complete.call_args.kwargs["notify_result"] is False

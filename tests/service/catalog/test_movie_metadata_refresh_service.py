@@ -7,7 +7,7 @@ from PIL import Image as PillowImage
 
 from src.api.exception.errors import ApiError
 from src.config.config import settings
-from src.metadata.provider import MetadataNotFoundError
+from src.metadata.errors import MetadataNotFoundError
 from src.model import Actor, Image, Movie, MovieActor, MoviePlotImage, MovieTag, Tag
 from src.model.catalog.movies import MOVIE_ACTOR_LIST_FIELD
 from src.plugins.extensions.metadata import (
@@ -15,12 +15,12 @@ from src.plugins.extensions.metadata import (
     PluginMovieMetadata,
 )
 from src.service.catalog.actor_resolution_service import ActorResolutionService
-from src.service.catalog.metadata_source_service import (
+from src.service.catalog.movie_metadata_service import (
+    MovieMetadataRefreshService,
+)
+from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceService,
-)
-from src.service.catalog.movie_metadata_refresh_service import (
-    MovieMetadataRefreshService,
 )
 
 

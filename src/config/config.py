@@ -4,7 +4,7 @@ import pathlib
 import secrets
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -29,7 +29,7 @@ from pydantic_settings import (
     TomlConfigSettingsSource,
 )
 
-from src.plugins.manifest import PLUGIN_ID_PATTERN
+from src.common.constants import PLUGIN_ID_PATTERN
 
 DEFAULT_SIGLIP2_INFERENCE_URL = "http://siglip2-embed:8080"
 
@@ -59,11 +59,6 @@ def _check_http_url(value: str, label: str, info: ValidationInfo | None) -> str:
 
 class DatabaseEngine(str, Enum):
     POSTGRES = "postgres"
-
-
-class IndexerKind(str, Enum):
-    PT = "pt"
-    BT = "bt"
 
 
 class Database(BaseModel):
@@ -316,6 +311,13 @@ def get_settings() -> Settings:
 
 settings = Settings()
 _SETTINGS_WRITE_LOCK = RLock()
+_SETTINGS_RELOAD_HOOKS: list[Callable[[], None]] = []
+
+
+def register_settings_reload_hook(hook: Callable[[], None]) -> None:
+    """注册运行时配置刷新后的缓存清理钩子，避免配置层反向依赖上层服务。"""
+    if hook not in _SETTINGS_RELOAD_HOOKS:
+        _SETTINGS_RELOAD_HOOKS.append(hook)
 
 
 @contextmanager
@@ -333,23 +335,8 @@ def load_persisted_settings() -> Settings:
 def refresh_runtime_settings(new_settings: Settings) -> None:
     for field_name in Settings.model_fields:
         setattr(settings, field_name, getattr(new_settings, field_name))
-    # 运行时配置更新后，需要同时清理依赖配置的缓存单例。
-    try:
-        from src.service.discovery import (
-            get_image_search_service,
-            get_movie_plot_image_search_service,
-            get_qdrant_plot_image_store,
-            get_qdrant_thumbnail_store,
-        )
-        from src.service.discovery.embedding_client import get_embedding_client
-
-        get_image_search_service.cache_clear()
-        get_movie_plot_image_search_service.cache_clear()
-        get_qdrant_plot_image_store.cache_clear()
-        get_qdrant_thumbnail_store.cache_clear()
-        get_embedding_client.cache_clear()
-    except Exception:
-        pass
+    for hook in tuple(_SETTINGS_RELOAD_HOOKS):
+        hook()
 
 
 def _build_persistable_settings(settings_to_persist: Settings) -> dict[str, Any]:
@@ -357,34 +344,38 @@ def _build_persistable_settings(settings_to_persist: Settings) -> dict[str, Any]
     return json.loads(settings_to_persist.model_dump_json())
 
 
+def _atomic_write_toml(settings_path: Path, payload: dict[str, Any]) -> None:
+    """同目录临时文件落盘 + fsync + replace，避免进程重启时读到半截 TOML。"""
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(settings_path.stat().st_mode) if settings_path.exists() else None
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=settings_path.parent,
+            prefix=f".{settings_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            file.write(toml.dumps(payload))
+            file.flush()
+            os.fsync(file.fileno())
+        if mode is not None:
+            temporary_path.chmod(mode)
+        os.replace(temporary_path, settings_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def persist_settings(new_settings: Settings) -> bool:
     """原子写入配置文件，不改变当前进程的 settings 快照。"""
     with settings_write_lock():
         serializable_settings = _build_persistable_settings(new_settings)
         settings_path = Path(Settings.model_config["toml_file"])
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        mode = stat.S_IMODE(settings_path.stat().st_mode) if settings_path.exists() else None
-        temporary_path: Path | None = None
-        try:
-            # 同目录临时文件完成落盘后再 replace，避免进程重启时读到半截 TOML。
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=settings_path.parent,
-                prefix=f".{settings_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as file:
-                temporary_path = Path(file.name)
-                file.write(toml.dumps(serializable_settings))
-                file.flush()
-                os.fsync(file.fileno())
-            if mode is not None:
-                temporary_path.chmod(mode)
-            os.replace(temporary_path, settings_path)
-        finally:
-            if temporary_path is not None and temporary_path.exists():
-                temporary_path.unlink()
+        _atomic_write_toml(settings_path, serializable_settings)
     return True
 
 
@@ -421,11 +412,7 @@ def _ensure_auth_secrets() -> dict[str, str]:
 
 
 def initialize_optional_services(*, existing_deployment: bool) -> None:
-    """为旧配置补写可选服务开关，只补缺失键，重复执行保留用户选择。
-
-    正常升级链路由 ``wait-db`` 的 ``ensure_runtime_config`` 落盘完整配置（含开关），
-    这里兜底绕过 wait-db 直接执行 migrate 的场景。
-    """
+    """为旧配置补写可选服务开关，只补缺失键，重复执行保留用户选择。"""
     with settings_write_lock():
         path = Path(Settings.model_config["toml_file"])
         values = toml.load(path) if path.exists() else {}
@@ -439,65 +426,37 @@ def initialize_optional_services(*, existing_deployment: bool) -> None:
                 changed = True
         if not changed:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-                temporary_path = Path(file.name)
-                file.write(toml.dumps(values))
-            if path.exists():
-                temporary_path.chmod(stat.S_IMODE(path.stat().st_mode))
-            temporary_path.replace(path)
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+        _atomic_write_toml(path, values)
         for section in ("qdrant", "image_search"):
             getattr(settings, section).enabled = values[section]["enabled"]
 
 
 def ensure_runtime_config(*, existing_deployment: bool = False) -> bool:
-    """首次启动自举运行配置。
+    """首次启动自举运行配置，幂等返回是否发生写盘。"""
+    with settings_write_lock():
+        secret_updates = _ensure_auth_secrets()
+        settings_path = Path(Settings.model_config["toml_file"])
+        file_missing_or_empty = (
+            not settings_path.exists()
+            or not settings_path.read_text(encoding="utf-8").strip()
+        )
 
-    - 始终先确保鉴权密钥就绪（secret_key 空/占位/旧硬编码、file_signature_secret 为空时生成随机值），
-      并写回内存全局 settings。
-    - 目标 config.toml 缺失或为空时，写入一份含全部配置项默认值（含已生成密钥）的完整文件；
-      旧库（``existing_deployment=True``）把可选服务开关写为开启，保持升级前能力。
-    - 目标 config.toml 已有内容时，只补齐缺失的 [auth] 密钥。
-    仅当确有写盘时返回 True，幂等。
-    """
-    secret_updates = _ensure_auth_secrets()
+        if file_missing_or_empty:
+            default_settings = Settings()
+            default_settings.auth.secret_key = settings.auth.secret_key
+            default_settings.auth.file_signature_secret = settings.auth.file_signature_secret
+            if existing_deployment:
+                default_settings.qdrant.enabled = True
+                default_settings.image_search.enabled = True
+            _atomic_write_toml(settings_path, _build_persistable_settings(default_settings))
+            logger.info("Bootstrapped full default config with generated secrets at {}", settings_path)
+            return True
 
-    settings_path = Path(Settings.model_config["toml_file"])
-    # 文件缺失或内容为空白，都视为需要写入一份完整默认配置。
-    file_missing_or_empty = (
-        not settings_path.exists()
-        or not settings_path.read_text(encoding="utf-8").strip()
-    )
+        existing_config: dict[str, Any] = toml.load(settings_path)
+        if not secret_updates:
+            return False
 
-    if file_missing_or_empty:
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        # 目标文件缺失/为空时写入全量默认配置：以 Settings()（此刻读取缺失/空源即得默认值）为基准，
-        # 叠加已生成的密钥后整体落盘，与运行进程内存中的密钥保持一致。
-        default_settings = Settings()
-        default_settings.auth.secret_key = settings.auth.secret_key
-        default_settings.auth.file_signature_secret = settings.auth.file_signature_secret
-        if existing_deployment:
-            # 旧库的配置丢失时不能落成默认关闭：否则用户升级后可选能力静默消失。
-            default_settings.qdrant.enabled = True
-            default_settings.image_search.enabled = True
-        serializable_settings = _build_persistable_settings(default_settings)
-        with open(settings_path, "w", encoding="utf-8") as file:
-            file.write(toml.dumps(serializable_settings))
-        logger.info("Bootstrapped full default config with generated secrets at {}", settings_path)
+        existing_config.setdefault("auth", {}).update(secret_updates)
+        _atomic_write_toml(settings_path, existing_config)
+        logger.info("Persisted generated auth secrets: {}", ", ".join(sorted(secret_updates)))
         return True
-
-    # 文件已有内容：只改动必要字段，避免 model_dump 丢弃模型外字段。
-    existing_config: dict[str, Any] = toml.load(settings_path)
-    if not secret_updates:
-        return False
-
-    existing_config.setdefault("auth", {}).update(secret_updates)
-    with open(settings_path, "w", encoding="utf-8") as file:
-        file.write(toml.dumps(existing_config))
-    logger.info("Persisted generated auth secrets: {}", ", ".join(sorted(secret_updates)))
-    return True

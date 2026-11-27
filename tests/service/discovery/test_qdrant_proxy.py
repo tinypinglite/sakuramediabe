@@ -1,5 +1,9 @@
 from src.config.config import settings
-from src.service.discovery import qdrant_movie_similarity_store, qdrant_thumbnail_store
+from src.service.discovery import (
+    qdrant_base,
+    qdrant_movie_similarity_store,
+    qdrant_thumbnail_store,
+)
 
 
 class _CapturingQdrantClient:
@@ -13,7 +17,7 @@ def test_thumbnail_store_disables_environment_proxy(monkeypatch):
         api_key="secret",
     )
     monkeypatch.setattr(
-        qdrant_thumbnail_store,
+        qdrant_base,
         "QdrantClient",
         _CapturingQdrantClient,
     )
@@ -36,7 +40,7 @@ def test_movie_similarity_store_disables_environment_proxy(monkeypatch):
         api_key="secret",
     )
     monkeypatch.setattr(
-        qdrant_movie_similarity_store,
+        qdrant_base,
         "QdrantClient",
         _CapturingQdrantClient,
     )

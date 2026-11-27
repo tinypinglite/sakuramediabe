@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import paginate, validate_page
 from src.i18n import current_language, translate
 from src.i18n.catalog import translate_for_display
 from src.i18n.locale import DEFAULT_LANGUAGE
@@ -14,6 +13,7 @@ from src.schema.system.activity import (
     NotificationResource,
     NotificationUpdateResponse,
 )
+from src.service.helpers import paginate
 from src.service.system.activity.task_text import (
     has_failed_summary,
     normalize_allowed_filter,
@@ -22,11 +22,6 @@ from src.service.system.activity.task_text import (
 from src.service.system.language_service import language_scope_if_needed
 
 ALLOWED_NOTIFICATION_CATEGORIES = {"reminder", "info", "warning", "error"}
-
-# 序列化/查询入口带 notification 前缀是刻意的：ActivityService 门面把本类与
-# TaskRunService 多继承在一起，base 之间一旦出现同名方法，cls.xxx 就会被 MRO
-# 静默解析到另一侧。名字不撞则 cls. 自引用天然安全，护栏见
-# tests/test_architecture_boundaries.py。
 
 
 @dataclass(frozen=True)
@@ -242,7 +237,6 @@ class NotificationService:
         category: str | None = None,
         is_read: bool | None = None,
     ) -> PageResponse[NotificationResource]:
-        validate_page(page, page_size, error_code="invalid_pagination")
         return cls.page_notifications(
             cls.build_notification_query(category=category, is_read=is_read),
             page=page,

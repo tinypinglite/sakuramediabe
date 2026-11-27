@@ -2,6 +2,7 @@ from .base import (
     BaseModel,
     create_database,
     database_proxy,
+    ensure_database_ready,
     get_database,
     init_database,
 )
@@ -144,6 +145,7 @@ __all__ = [
     "ViewHistory",
     "create_database",
     "database_proxy",
+    "ensure_database_ready",
     "get_database",
     "init_database",
 ]

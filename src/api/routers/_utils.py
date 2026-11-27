@@ -14,7 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from src.api.exception.errors import ApiError
-from src.common.range_streaming import range_requests_response
+from src.api.routers._range_streaming import range_requests_response
 from src.common.runtime_time import serialize_runtime_local
 
 

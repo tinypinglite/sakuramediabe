@@ -10,9 +10,9 @@ from src.schema.catalog.subscriptions import (
     MovieSubscriptionStatusCountsResource,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.catalog import MovieSubscriptionService
-from src.service.catalog.movie_subscription_search_state_service import (
+from src.service.catalog.movie_subscription_service import (
     MovieSubscriptionSearchStateService,
+    MovieSubscriptionService,
 )
 
 # 独立顶层资源而非挂在 /movies 下：避免与 /movies/{movie_number} 抢路由，也不用依赖 router

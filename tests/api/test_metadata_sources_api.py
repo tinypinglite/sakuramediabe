@@ -1,6 +1,6 @@
 from src.config.config import settings
 from src.plugins import PluginMetadataSource
-from src.service.catalog.metadata_source_service import MetadataSourceService
+from src.service.catalog.plugin_sources import MetadataSourceService
 
 
 def _login(client, username: str) -> str:

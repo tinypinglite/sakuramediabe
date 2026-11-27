@@ -11,7 +11,7 @@ from click.testing import CliRunner
 from src.model import Actor
 from src.model.catalog.actors import PROTECTED_ACTOR_FIELDS
 from src.plugins import PluginContext
-from src.service.catalog.actor_ownership_gateway import ActorOwnershipGateway
+from src.service.catalog.ownership_gateway import ActorOwnershipGateway
 
 
 @pytest.fixture

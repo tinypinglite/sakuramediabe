@@ -26,7 +26,7 @@ from src.schema.transfers.media_transfer import (
     MediaStorageTransferCandidatesRequest,
     MediaStorageTransferRequest,
 )
-from src.service.transfers.shared.media_transfer_task_service import (
+from src.service.transfers.media_transfer_service import (
     MediaTransferTaskService as Service,
 )
 

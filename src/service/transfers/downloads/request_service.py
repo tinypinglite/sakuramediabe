@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.media_import_status import IMPORT_STATUS_PENDING
-from src.common.movie_numbers import movie_number_lookup_values, normalize_movie_number
+from src.common.movie_numbers import normalize_movie_number
 from src.model import (
     DownloadResourceBlacklist,
     DownloadSubmissionRecord,
@@ -25,21 +25,22 @@ from src.schema.transfers.downloads import (
     DownloadRequestCreateResponse,
     DownloadTaskResource,
 )
+from src.service.helpers import find_movie_by_number
+from src.service.playback.provider_helpers import provider_error
 from src.service.transfers.downloads.common import (
     download_provider,
     list_indexer_clients,
-    provider_error,
     require_client,
     require_indexer,
     resolve_preferred_client,
     validate_non_empty,
     validate_remote_download_task,
 )
-from src.service.transfers.downloads.download_source import (
+from src.service.transfers.downloads.source_resolver import (
     resolve_manual_download_source,
+    resolve_resource_hash,
     resource_suffix,
 )
-from src.service.transfers.downloads.resource_hash import resolve_resource_hash
 
 
 class DownloadRequestService:
@@ -57,14 +58,87 @@ class DownloadRequestService:
     def _clear_media_replacement_pending(movie_number: str | None) -> None:
         if not movie_number:
             return
-        # 只有真正新建远端任务才算补库请求被受理；复用已有任务既不会重新下载，
-        # 也不会重跑导入，标记留着让调度换下一个候选。
         Movie.update(media_replacement_pending=False).where(
             Movie.movie_number == movie_number,
             Movie.media_replacement_pending == True,
         ).execute()
 
-    def create_request(self, payload: DownloadRequestCreateRequest) -> DownloadRequestCreateResponse:
+    def _persist_task(
+        self,
+        *,
+        client,
+        remote_task: RemoteDownloadTask,
+        record: DownloadSubmissionRecord,
+        task_fields: dict,
+        clear_replacement_movie_number: str | None,
+        reject_non_pending: bool = False,
+        requested_display_name: str | None = None,
+    ) -> DownloadRequestCreateResponse:
+        conflict_task_id: int | None = None
+        with get_database().atomic():
+            task = DownloadTask.get_or_none(
+                (DownloadTask.client == client)
+                & (DownloadTask.remote_id == remote_task.remote_id)
+            )
+            if (
+                reject_non_pending
+                and task is not None
+                and task.import_status != IMPORT_STATUS_PENDING
+            ):
+                conflict_task_id = task.id
+            else:
+                if task is None:
+                    create_fields = dict(task_fields)
+                    if requested_display_name is not None:
+                        create_fields["display_name"] = requested_display_name or None
+                    task = DownloadTask.create(
+                        client=client,
+                        remote_id=remote_task.remote_id,
+                        import_status=IMPORT_STATUS_PENDING,
+                        **create_fields,
+                    )
+                    created = True
+                else:
+                    update_fields = dict(task_fields)
+                    if requested_display_name is not None:
+                        update_fields["display_name"] = (
+                            requested_display_name or task.display_name
+                        )
+                    for field, value in update_fields.items():
+                        setattr(task, field, value)
+                    task.save(
+                        only=[getattr(DownloadTask, field) for field in update_fields]
+                    )
+                    created = False
+                record.task_id = task.id
+                record.save(only=[DownloadSubmissionRecord.task_id])
+                if created:
+                    self._clear_media_replacement_pending(
+                        clear_replacement_movie_number
+                    )
+        if conflict_task_id is not None:
+            record.state = "failed"
+            record.error_code = "download_task_already_imported"
+            record.save(
+                only=[
+                    DownloadSubmissionRecord.state,
+                    DownloadSubmissionRecord.error_code,
+                ]
+            )
+            raise ApiError(
+                409,
+                "download_task_already_imported",
+                "该资源已有下载任务且已进入导入流程",
+                {"task_id": conflict_task_id},
+            )
+        return DownloadRequestCreateResponse(
+            task=DownloadTaskResource.from_model(task),
+            created=created,
+        )
+
+    def create_request(
+        self, payload: DownloadRequestCreateRequest
+    ) -> DownloadRequestCreateResponse:
         client = self._resolve_client(payload)
         movie_number = validate_non_empty(
             payload.movie_number,
@@ -103,30 +177,18 @@ class DownloadRequestService:
             resource_key=resource_key,
             display_name=display_name,
         )
-        task_fields = {
-            "movie": movie_number,
-            "name": remote_task.name or display_name,
-            "state": remote_task.state,
-            "progress": remote_task.progress,
-            "completed_source_ref": remote_task.completed_source_ref,
-        }
-        with get_database().atomic():
-            task, created = DownloadTask.get_or_create(
-                client=client,
-                remote_id=remote_task.remote_id,
-                defaults={**task_fields, "import_status": IMPORT_STATUS_PENDING},
-            )
-            if not created:
-                for field, value in task_fields.items():
-                    setattr(task, field, value)
-                task.save(only=[getattr(DownloadTask, field) for field in task_fields])
-            record.task_id = task.id
-            record.save(only=[DownloadSubmissionRecord.task_id])
-            if created:
-                self._clear_media_replacement_pending(movie_number)
-        return DownloadRequestCreateResponse(
-            task=DownloadTaskResource.from_model(task),
-            created=created,
+        return self._persist_task(
+            client=client,
+            remote_task=remote_task,
+            record=record,
+            task_fields={
+                "movie": movie_number,
+                "name": remote_task.name or display_name,
+                "state": remote_task.state,
+                "progress": remote_task.progress,
+                "completed_source_ref": remote_task.completed_source_ref,
+            },
+            clear_replacement_movie_number=movie_number,
         )
 
     def create_manual_request(
@@ -145,11 +207,7 @@ class DownloadRequestService:
         """用户手动提交磁力链或上传种子；不经过索引器，下载器必选。"""
         if media_kind not in {"jav", "video"}:
             raise ApiError(422, "invalid_media_kind", "无效的媒体类型")
-        # 先校验纯输入，再查库，错误顺序与用户填写顺序一致。
-        if media_kind == "jav":
-            movie_number = self._manual_movie_number(movie_number)
-        else:
-            movie_number = None
+        movie_number = self._manual_movie_number(movie_number) if media_kind == "jav" else None
         client = require_client(client_id)
         if collection_id is not None:
             if media_kind != "video":
@@ -178,17 +236,13 @@ class DownloadRequestService:
                 "当前下载器不支持该来源类型",
                 {"source_kind": resolved.kind},
             )
-        info_hash = resolved.info_hash
-        source_uri = resolved.source_uri
-        torrent_name = resolved.display_name
         supports_torrent_bytes = (
             resolved.kind == "torrent"
             and MEDIA_PROVIDER_REGISTRY.supports_torrent_bytes(
                 client.library.provider_key
             )
         )
-
-        self._ensure_not_blacklisted(info_hash)
+        self._ensure_not_blacklisted(resolved.info_hash)
 
         existing_task_id = (
             DownloadSubmissionRecord.select(DownloadSubmissionRecord.task_id)
@@ -216,7 +270,7 @@ class DownloadRequestService:
         requested_name = (display_name or "").strip()[:255]
         base_name = (
             requested_name
-            or torrent_name
+            or resolved.display_name
             or movie_number
             or resource_suffix(resolved.resource_key)
         )
@@ -228,73 +282,32 @@ class DownloadRequestService:
             movie_number=movie_number or "",
             indexer_name="manual",
             title=base_name,
-            release_title=torrent_name,
+            release_title=resolved.display_name,
             description=None,
-            source_uri=source_uri,
-            info_hash=info_hash,
+            source_uri=resolved.source_uri,
+            info_hash=resolved.info_hash,
             source_kind=resolved.kind,
             resource_key=resolved.resource_key,
             display_name=provider_display_name,
             torrent_bytes=torrent_bytes if supports_torrent_bytes else None,
         )
-
-        task_fields = {
-            "movie": movie_number,
-            "media_kind": media_kind,
-            "collection_id": collection_id,
-            "delete_source_after_import": bool(delete_source_after_import),
-            "name": remote_task.name or provider_display_name,
-            "state": remote_task.state,
-            "progress": remote_task.progress,
-            "completed_source_ref": remote_task.completed_source_ref,
-        }
-        conflict_task_id: int | None = None
-        with get_database().atomic():
-            task = DownloadTask.get_or_none(
-                (DownloadTask.client == client)
-                & (DownloadTask.remote_id == remote_task.remote_id)
-            )
-            if task is not None and task.import_status != IMPORT_STATUS_PENDING:
-                conflict_task_id = task.id
-            else:
-                if task is None:
-                    task = DownloadTask.create(
-                        client=client,
-                        remote_id=remote_task.remote_id,
-                        import_status=IMPORT_STATUS_PENDING,
-                        display_name=requested_name or None,
-                        **task_fields,
-                    )
-                    created = True
-                else:
-                    # 重提同一资源且未填写名字时保留上一次的用户命名。
-                    task_fields["display_name"] = requested_name or task.display_name
-                    for field, value in task_fields.items():
-                        setattr(task, field, value)
-                    task.save(only=[getattr(DownloadTask, field) for field in task_fields])
-                    created = False
-                record.task_id = task.id
-                record.save(only=[DownloadSubmissionRecord.task_id])
-                if created and media_kind == "jav":
-                    self._clear_media_replacement_pending(movie_number)
-        if conflict_task_id is not None:
-            record.state = "failed"
-            record.error_code = "download_task_already_imported"
-            record.save(
-                only=[
-                    DownloadSubmissionRecord.state,
-                    DownloadSubmissionRecord.error_code,
-                ]
-            )
-            raise ApiError(
-                409,
-                "download_task_already_imported",
-                "该资源已有下载任务且已进入导入流程",
-                {"task_id": conflict_task_id},
-            )
-        return DownloadRequestCreateResponse(
-            task=DownloadTaskResource.from_model(task),
-            created=created,
+        return self._persist_task(
+            client=client,
+            remote_task=remote_task,
+            record=record,
+            task_fields={
+                "movie": movie_number,
+                "media_kind": media_kind,
+                "collection_id": collection_id,
+                "delete_source_after_import": bool(delete_source_after_import),
+                "name": remote_task.name or provider_display_name,
+                "state": remote_task.state,
+                "progress": remote_task.progress,
+                "completed_source_ref": remote_task.completed_source_ref,
+            },
+            clear_replacement_movie_number=movie_number if media_kind == "jav" else None,
+            reject_non_pending=True,
+            requested_display_name=requested_name,
         )
 
     def _submit_source(
@@ -361,12 +374,7 @@ class DownloadRequestService:
                 "invalid_download_request_movie_number",
                 "JAV 手动下载必须填写番号",
             )
-        candidates = movie_number_lookup_values(raw)
-        movie = (
-            Movie.get_or_none(Movie.movie_number.in_(candidates))
-            if candidates
-            else None
-        )
+        movie = find_movie_by_number(raw)
         if movie is not None:
             return movie.movie_number
         normalized = normalize_movie_number(raw)
@@ -380,8 +388,6 @@ class DownloadRequestService:
 
     @staticmethod
     def _provider_display_name(base: str, suffix: str) -> str:
-        # 115 以 <name>-<hash6> 识别托管目录；qB 也沿用同一目录命名。
-        # 先截名字再加后缀，保证总长不超过 display_name 列的 255。
         suffix = suffix[:6]
         name = " ".join((base or "").split())[:248] or suffix
         if name.lower().endswith(f"-{suffix}"):

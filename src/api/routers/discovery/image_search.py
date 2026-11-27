@@ -13,6 +13,7 @@ from fastapi import (
 
 from src.api.routers._utils import parse_csv_positive_ints
 from src.api.routers.deps import db_deps, get_current_user
+from src.config.optional_services import require_image_search
 from src.schema.discovery import (
     ImageSearchSessionPageResource,
     MoviePlotImageSearchSessionPageResource,
@@ -22,7 +23,6 @@ from src.service.discovery import (
     get_movie_plot_image_search_service,
     normalize_image_search_query,
 )
-from src.service.system.optional_services import require_image_search
 
 router = APIRouter(
     prefix="/image-search",

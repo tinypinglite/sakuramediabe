@@ -5,7 +5,7 @@ import pytest
 from src.api.exception.errors import ApiError
 from src.model import BackgroundTaskRun, MediaLibrary
 from src.schema.transfers.media_import import ImportMetadataSearchResponse
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 
 def _failure_item(library_id):
@@ -84,7 +84,7 @@ def test_failed_item_search_uses_only_the_requested_number(test_db, monkeypatch)
     seen = []
     expected = ImportMetadataSearchResponse(movie_number="ABC-001")
     monkeypatch.setattr(
-        "src.service.catalog.movie_metadata_search_service.MovieMetadataSearchService.search_by_number",
+        "src.service.transfers.imports.metadata_search_service.MovieMetadataSearchService.search_by_number",
         lambda movie_number: (seen.append(movie_number) or expected),
     )
 
@@ -118,7 +118,7 @@ def test_retry_is_enqueued_and_worker_marks_original_item_resolved(test_db, monk
         retry_failed_file,
     )
     monkeypatch.setattr(
-        "src.service.catalog.metadata_source_service.MetadataSourceService.is_plugin_enabled",
+        "src.service.catalog.plugin_sources.MetadataSourceService.is_plugin_enabled",
         lambda _plugin_id: True,
     )
 

@@ -1,5 +1,5 @@
 from src.schema.transfers.download_selection import DownloadSelectionRanking
-from src.service.transfers.downloads.selection.defaults import (
+from src.service.transfers.downloads.selection_policy_service import (
     legacy_selection_rules,
     new_user_selection_rules,
 )

@@ -1,14 +1,22 @@
+"""图搜向量索引构建、嵌入空间兼容性维护、重建入队与健康探针。"""
+
+from __future__ import annotations
+
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from loguru import logger
 
-from src.api.exception.errors import ApiError
+from src.common.errors import ApiError
 from src.common.image_store import read_image_bytes
-from src.common.service_helpers import emit_progress
+from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
+from src.config.optional_services import image_search_enabled
 from src.model import (
+    BackgroundTaskRun,
     Image,
+    ImageSearchIndexState,
     ImageSearchSession,
     Media,
     MediaThumbnail,
@@ -16,14 +24,17 @@ from src.model import (
     MoviePlotImage,
 )
 from src.model.base import get_database
+from src.schema.system.status import (
+    StatusEmbeddingServiceSummary,
+    StatusImageSearchIndexingSummary,
+    StatusImageSearchIndexSpaceSummary,
+    StatusImageSearchResource,
+    StatusImageSearchVectorStoreSummary,
+)
 from src.service.discovery.embedding_client import (
     EmbeddingClientError,
     get_embedding_client,
 )
-from src.service.discovery.image_search_index_space_service import (
-    ImageSearchIndexSpaceService,
-)
-from src.service.discovery.image_search_service import normalize_image_search_query
 from src.service.discovery.qdrant_plot_image_store import (
     PlotImageVectorRecord,
     QdrantPlotImageStore,
@@ -34,6 +45,117 @@ from src.service.discovery.qdrant_thumbnail_store import (
     ThumbnailVectorRecord,
     get_qdrant_thumbnail_store,
 )
+from src.service.helpers import emit_progress
+
+INDEX_SPACE_STATE_READY = "ready"
+INDEX_SPACE_STATE_REBUILD_REQUIRED = "rebuild_required"
+INDEX_SPACE_STATE_UNINITIALIZED = "uninitialized"
+INDEX_SPACE_STATE_UNAVAILABLE = "unavailable"
+IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE = "image_search_index_rebuild_required"
+
+
+@dataclass(frozen=True)
+class ImageSearchIndexSpaceStatus:
+    state: str
+    indexed_space_id: str | None
+    current_space_id: str | None
+
+
+class ImageSearchIndexRebuildRequiredError(RuntimeError):
+    def __init__(self, status: ImageSearchIndexSpaceStatus) -> None:
+        super().__init__(
+            "Image search index must be rebuilt for the current embedding space"
+        )
+        self.status = status
+
+    @property
+    def details(self) -> dict[str, str | None]:
+        return {
+            "reason": (
+                "space_id_changed"
+                if self.status.indexed_space_id
+                else "historical_space_unknown"
+            ),
+            "indexed_space_id": self.status.indexed_space_id,
+            "current_space_id": self.status.current_space_id,
+        }
+
+
+class ImageSearchIndexSpaceService:
+    """维护图搜索索引与当前嵌入服务之间的空间兼容性。"""
+
+    @classmethod
+    def get_status(cls, current_space_id: str | None) -> ImageSearchIndexSpaceStatus:
+        state = ImageSearchIndexState.get_or_none(ImageSearchIndexState.id == 1)
+        indexed_space_id = state.indexed_space_id if state is not None else None
+        normalized_current_space_id = (current_space_id or "").strip() or None
+
+        if normalized_current_space_id is None:
+            return ImageSearchIndexSpaceStatus(
+                state=INDEX_SPACE_STATE_UNAVAILABLE,
+                indexed_space_id=indexed_space_id,
+                current_space_id=None,
+            )
+        if indexed_space_id == normalized_current_space_id:
+            return ImageSearchIndexSpaceStatus(
+                state=INDEX_SPACE_STATE_READY,
+                indexed_space_id=indexed_space_id,
+                current_space_id=normalized_current_space_id,
+            )
+        if indexed_space_id is not None or cls._has_completed_index_records():
+            return ImageSearchIndexSpaceStatus(
+                state=INDEX_SPACE_STATE_REBUILD_REQUIRED,
+                indexed_space_id=indexed_space_id,
+                current_space_id=normalized_current_space_id,
+            )
+        return ImageSearchIndexSpaceStatus(
+            state=INDEX_SPACE_STATE_UNINITIALIZED,
+            indexed_space_id=None,
+            current_space_id=normalized_current_space_id,
+        )
+
+    @classmethod
+    def ensure_search_ready(cls, current_space_id: str) -> None:
+        status = cls.get_status(current_space_id)
+        if status.state == INDEX_SPACE_STATE_REBUILD_REQUIRED:
+            raise ImageSearchIndexRebuildRequiredError(status)
+
+    @classmethod
+    def prepare_for_indexing(cls, current_space_id: str) -> None:
+        status = cls.get_status(current_space_id)
+        if status.state == INDEX_SPACE_STATE_READY:
+            return
+        if status.state == INDEX_SPACE_STATE_UNINITIALIZED:
+            ImageSearchIndexState.create(id=1, indexed_space_id=current_space_id)
+            return
+        raise ImageSearchIndexRebuildRequiredError(status)
+
+    @classmethod
+    def set_indexed_space(cls, current_space_id: str) -> None:
+        state = ImageSearchIndexState.get_or_none(ImageSearchIndexState.id == 1)
+        if state is None:
+            ImageSearchIndexState.create(id=1, indexed_space_id=current_space_id)
+            return
+        if state.indexed_space_id != current_space_id:
+            state.indexed_space_id = current_space_id
+            state.save(only=[ImageSearchIndexState.indexed_space_id])
+
+    @staticmethod
+    def _has_completed_index_records() -> bool:
+        return bool(
+            MediaThumbnail.select()
+            .where(
+                MediaThumbnail.image_search_index_status
+                == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+            )
+            .exists()
+            or MoviePlotImage.select()
+            .where(
+                MoviePlotImage.image_search_index_status
+                == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+            )
+            .exists()
+        )
 
 
 class ImageSearchIndexService:
@@ -401,6 +523,10 @@ class ImageSearchIndexService:
             payload.startswith(b"RIFF") and payload[8:12] == b"WEBP"
         ):
             return payload
+        from src.service.discovery.image_search_service import (
+            normalize_image_search_query,
+        )
+
         return normalize_image_search_query(payload)
 
     def _embed_image_payloads(
@@ -470,11 +596,152 @@ class ImageSearchIndexService:
     def delete_media_vectors(self, media_id: int) -> None:
         self.store.delete_by_media_id(media_id)
 
+    @classmethod
+    def get_status(cls) -> StatusImageSearchResource:
+        """探查图搜嵌入服务、Qdrant 集合、待索引统计与嵌入空间状态。"""
+        if not image_search_enabled():
+            return StatusImageSearchResource(
+                enabled=False,
+                healthy=False,
+                checked_at=utc_now_for_db(),
+                embedding_service=StatusEmbeddingServiceSummary(healthy=False),
+                image_search_vector_store=StatusImageSearchVectorStoreSummary(
+                    healthy=False,
+                    url=settings.qdrant.url,
+                    collection_name=QdrantThumbnailStore.COLLECTION_NAME,
+                    exists=False,
+                ),
+                indexing=StatusImageSearchIndexingSummary(
+                    pending_thumbnails=0, failed_thumbnails=0
+                ),
+                index_space=StatusImageSearchIndexSpaceSummary(
+                    state=INDEX_SPACE_STATE_UNAVAILABLE
+                ),
+            )
+        embedding_service = cls._probe_embedding_service()
+        vector_store = cls._probe_vector_store()
+        index_space = ImageSearchIndexSpaceService.get_status(
+            embedding_service.space_id if embedding_service.healthy else None
+        )
+        return StatusImageSearchResource(
+            enabled=True,
+            healthy=bool(embedding_service.healthy and vector_store.healthy),
+            checked_at=utc_now_for_db(),
+            embedding_service=embedding_service,
+            image_search_vector_store=vector_store,
+            indexing=cls._indexing_status(),
+            index_space=StatusImageSearchIndexSpaceSummary(
+                state=index_space.state,
+                indexed_space_id=index_space.indexed_space_id,
+                current_space_id=index_space.current_space_id,
+                is_rebuilding=cls._is_rebuilding(),
+            ),
+        )
+
+    @staticmethod
+    def _probe_embedding_service() -> StatusEmbeddingServiceSummary:
+        endpoint = str(settings.image_search.inference_base_url)
+        try:
+            space = get_embedding_client().describe()
+        except EmbeddingClientError as exc:
+            return StatusEmbeddingServiceSummary(
+                healthy=False, endpoint=endpoint, error=exc.message
+            )
+        except Exception as exc:
+            return StatusEmbeddingServiceSummary(
+                healthy=False, endpoint=endpoint, error=str(exc)
+            )
+        return StatusEmbeddingServiceSummary(
+            healthy=True,
+            endpoint=endpoint,
+            space_id=space.space_id,
+            dimension=space.dimension,
+            modalities=sorted(space.modalities),
+        )
+
+    @staticmethod
+    def _probe_vector_store() -> StatusImageSearchVectorStoreSummary:
+        try:
+            store = get_qdrant_thumbnail_store()
+            status = store.inspect_status()
+            return StatusImageSearchVectorStoreSummary(
+                healthy=bool(status.get("healthy", False)),
+                url=str(status.get("url", getattr(store, "url", ""))),
+                collection_name=str(
+                    status.get("collection_name", getattr(store, "collection_name", ""))
+                ),
+                exists=bool(status.get("exists", False)),
+                points_count=(
+                    int(status["points_count"])
+                    if status.get("points_count") is not None
+                    else None
+                ),
+                vector_size=(
+                    int(status["vector_size"])
+                    if status.get("vector_size") is not None
+                    else None
+                ),
+                vector_dtype=(
+                    str(status["vector_dtype"])
+                    if status.get("vector_dtype") is not None
+                    else None
+                ),
+                collection_status=(
+                    str(status["collection_status"])
+                    if status.get("collection_status") is not None
+                    else None
+                ),
+                error=str(status["error"]) if status.get("error") else None,
+            )
+        except Exception as exc:
+            return StatusImageSearchVectorStoreSummary(
+                healthy=False,
+                url=str(settings.qdrant.url),
+                collection_name=QdrantThumbnailStore.COLLECTION_NAME,
+                exists=False,
+                error=str(exc),
+            )
+
+    @staticmethod
+    def _indexing_status() -> StatusImageSearchIndexingSummary:
+        pending = (
+            MediaThumbnail.select()
+            .where(
+                MediaThumbnail.image_search_index_status
+                == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
+            )
+            .count()
+        )
+        failed = (
+            MediaThumbnail.select()
+            .where(
+                MediaThumbnail.image_search_index_status
+                == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED
+            )
+            .count()
+        )
+        return StatusImageSearchIndexingSummary(
+            pending_thumbnails=int(pending),
+            failed_thumbnails=int(failed),
+        )
+
+    @staticmethod
+    def _is_rebuilding() -> bool:
+        task_run = (
+            BackgroundTaskRun.select(BackgroundTaskRun.params)
+            .where(
+                BackgroundTaskRun.task_key == "image_search_index",
+                BackgroundTaskRun.state.in_(("pending", "running")),
+            )
+            .first()
+        )
+        return task_run is not None and (task_run.params or {}).get("reset") is True
+
 
 class ImageSearchResetService:
     @classmethod
     def reset(cls) -> dict[str, int]:
-        from src.service.system.optional_services import require_image_search
+        from src.config.optional_services import require_image_search
         from src.service.system.task_queue_service import (
             TaskQueueConflictError,
             TaskQueueService,

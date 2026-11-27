@@ -297,11 +297,11 @@ def test_image_search_status_endpoint_returns_healthy_payload(client, account_us
             }
 
     monkeypatch.setattr(
-        "src.service.system.status_service.get_embedding_client",
+        "src.service.discovery.image_search_index_service.get_embedding_client",
         lambda: _FakeClient(),
     )
     monkeypatch.setattr(
-        "src.service.system.status_service.get_qdrant_thumbnail_store",
+        "src.service.discovery.image_search_index_service.get_qdrant_thumbnail_store",
         lambda: _FakeStore(),
     )
 
@@ -370,11 +370,11 @@ def test_image_search_status_endpoint_returns_failure_payload_when_embedding_pro
             }
 
     monkeypatch.setattr(
-        "src.service.system.status_service.get_embedding_client",
+        "src.service.discovery.image_search_index_service.get_embedding_client",
         lambda: _FakeClient(),
     )
     monkeypatch.setattr(
-        "src.service.system.status_service.get_qdrant_thumbnail_store",
+        "src.service.discovery.image_search_index_service.get_qdrant_thumbnail_store",
         lambda: _FakeStore(),
     )
 

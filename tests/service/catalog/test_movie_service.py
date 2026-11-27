@@ -1,5 +1,6 @@
 from src.model import Movie, MovieSeries
 from src.schema.catalog.movies import MovieCollectionMarkType
+from src.service.catalog.movie_query_service import MovieQueryService
 from src.service.catalog.movie_service import MovieService
 
 
@@ -17,7 +18,7 @@ def test_list_movies_by_series_only_returns_series_movies(test_db):
         is_collection=False,
     )
 
-    response = MovieService.list_movies_by_series(series_id=series.id)
+    response = MovieQueryService.list_movies_by_series(series_id=series.id)
 
     assert response.total == 1
     assert [item.movie_number for item in response.items] == ["SER-001"]

@@ -11,7 +11,7 @@ from src.schema.transfers.media_import import (
     ImportRequest,
 )
 from src.service.transfers.imports.provider_browse_service import ProviderBrowseService
-from src.service.transfers.shared.import_task_service import ImportTaskService
+from src.service.transfers.imports.task_service import ImportTaskService
 
 router = APIRouter(
     tags=["media-import"],

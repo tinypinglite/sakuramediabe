@@ -1,6 +1,6 @@
 from itertools import islice
 
-from src.common.range_streaming import _send_bytes_range_requests
+from src.api.routers._range_streaming import _send_bytes_range_requests
 
 
 def test_range_stream_stops_when_read_returns_empty(monkeypatch) -> None:

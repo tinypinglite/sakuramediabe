@@ -17,22 +17,20 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionKeywordGroup,
     DownloadSelectionRules,
 )
-from src.service.catalog.movie_subscription_search_state_service import (
+from src.service.catalog.movie_subscription_service import (
     MovieSubscriptionSearchStateService,
 )
 from src.service.system.activity.task_text import has_failed_summary
-from src.service.transfers.downloads.auto_subscribed.auto_download_service import (
+from src.service.transfers.downloads.auto_download_service import (
     MIN_SIZE_BYTES,
     SubscribedMovieAutoDownloadService,
 )
 from src.service.transfers.downloads.search_service import (
     DownloadCandidateSearchResult,
 )
-from src.service.transfers.downloads.selection.defaults import (
-    legacy_selection_rules,
-)
-from src.service.transfers.downloads.selection.policy_service import (
+from src.service.transfers.downloads.selection_policy_service import (
     DownloadSelectionPolicyService,
+    legacy_selection_rules,
 )
 
 
@@ -118,7 +116,7 @@ def _build_service(
 
 
 def test_auto_download_records_candidate_conversion_failure_as_process(monkeypatch):
-    from src.service.transfers.downloads.auto_subscribed import auto_download_service
+    from src.service.transfers.downloads import auto_download_service
 
     service, _request_service = _build_service(
         monkeypatch,

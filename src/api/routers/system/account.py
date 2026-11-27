@@ -12,8 +12,7 @@ from src.schema.system.api_key import (
     ApiKeyResource,
     ApiKeySecretResource,
 )
-from src.service.system.account_service import AccountService
-from src.service.system.api_key_service import ApiKeyService
+from src.service.system.auth_service import AccountService, ApiKeyService
 
 router = APIRouter(prefix="/account", tags=["account"], dependencies=[Depends(db_deps)])
 

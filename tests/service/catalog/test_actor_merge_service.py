@@ -4,7 +4,7 @@ import pytest
 
 from src.api.exception.errors import ApiError
 from src.model import Actor, Image, Movie, MovieActor
-from src.service.catalog import ActorMergeService, ActorService, MovieService
+from src.service.catalog import ActorMergeService, ActorService, MovieQueryService
 from src.service.system.status_service import StatusService
 
 
@@ -182,7 +182,7 @@ def test_tombstone_hidden_and_resolved_across_queries(test_db):
     years = ActorService.get_actor_years(source.id)
     assert [(item.year, item.movie_count) for item in years] == [(2024, 1)]
 
-    movies = MovieService.list_movies(actor_id=source.id)
+    movies = MovieQueryService.list_movies(actor_id=source.id)
     assert [item.id for item in movies.items] == [movie.id]
 
     ActorService.set_subscription(source.id, True)

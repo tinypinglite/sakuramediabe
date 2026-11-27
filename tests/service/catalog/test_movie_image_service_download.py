@@ -53,31 +53,6 @@ def test_download_image_rejects_invalid_bytes_without_writing(tmp_path, monkeypa
     assert not target.exists()
 
 
-def test_download_image_retries_app_cdn_with_cache_buster(tmp_path, monkeypatch):
-    valid = _png_bytes()
-    client = _Client([_Response(b"not-an-image"), _Response(valid)])
-    service = _service(client, monkeypatch, retries=2)
-    target = tmp_path / "image.jpg"
-
-    service._download_image("https://tp.spfcas.com/tenant/image.jpg", target)
-
-    assert target.read_bytes() == valid
-    assert client.urls[0] == "https://tp.spfcas.com/tenant/image.jpg"
-    assert client.urls[1].startswith(
-        "https://tp.spfcas.com/tenant/image.jpg?v="
-    )
-
-
-def test_download_image_does_not_cache_bust_other_hosts(tmp_path, monkeypatch):
-    client = _Client([_Response(b"not-an-image"), _Response(_png_bytes())])
-    service = _service(client, monkeypatch, retries=2)
-    target = tmp_path / "image.jpg"
-
-    service._download_image("https://example.com/image.jpg", target)
-
-    assert client.urls[1] == "https://example.com/image.jpg"
-
-
 def test_download_image_falls_back_to_github_raw_on_jsdelivr_403(
     tmp_path, monkeypatch
 ):

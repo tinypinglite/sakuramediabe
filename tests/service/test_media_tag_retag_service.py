@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from src.model import Media, MediaLibrary, MediaMediaTag, MediaTag, Movie
-from src.service.playback.media_tag_retag_service import MediaTagRetagService
+from src.service.playback.media_tag_service import MediaTagRetagService
 
 
 def test_media_tag_retag_is_idempotent_uses_snapshot_and_clears_disabled_tags(test_db):
