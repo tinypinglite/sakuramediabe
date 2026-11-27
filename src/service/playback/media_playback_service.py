@@ -160,7 +160,10 @@ def merge_playback_groups(movie: Movie) -> list[tuple[MediaLibrary, list[Media],
         # 合并播放表示同库的完整分段集合；任一段失效时不能悄悄跳过它。
         if len(medias) < 2 or any(not media.valid for media in medias):
             continue
-        bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
+        try:
+            bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
+        except ProviderUnavailableError:
+            continue
         playback_format = getattr(bundle, "merged_playback_format", None)
         if playback_format not in _SUPPORTED_MERGED_FORMATS:
             continue

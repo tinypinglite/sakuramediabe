@@ -975,3 +975,55 @@ def test_apply_plugin_ranking_sources_accepts_multiple_sources_per_plugin():
     apply_plugin_ranking_sources(())
     assert RANKING_SOURCES == {}
     assert RANKING_SOURCE_OWNERS == {}
+
+
+def test_bootstrap_plugins_clears_ranking_sources_when_job_conflict_rejects_plugin(
+    monkeypatch,
+):
+    from src.scheduler import registry
+
+    def fetch(period):
+        return ["ABP-123"]
+
+    conflicting_job = JobDefinition(
+        task_key="movie_stats_sync",
+        log_name="conflict-log",
+        cli_name="conflict-cli",
+        cli_help="conflict",
+        default_cron="0 4 * * *",
+        handler=lambda reporter, params: {},
+    ).model_copy(update={"plugin_id": "bad_rank_plugin"})
+    bad_plugin = PluginRegistration(
+        plugin_id="bad_rank_plugin",
+        display_name="Bad",
+        version="1.0.0",
+        jobs=(conflicting_job,),
+        extensions=(
+            PluginExtension(
+                key=RANKING_SOURCE_EXTENSION_KEY,
+                data=PluginRankingSource(
+                    source_key="bad_source",
+                    name="Bad",
+                    boards=(
+                        PluginRankingBoard(key="hot", name="hot", fetch_numbers=fetch),
+                    ),
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(registry, "load_enabled_plugins", lambda *a, **kw: (bad_plugin,))
+    monkeypatch.setattr(registry, "refresh_media_provider_registry", lambda *_a: None)
+    monkeypatch.setattr(registry.MetadataSourceService, "register", lambda *_a: None)
+    monkeypatch.setattr(registry.MovieReviewSourceService, "register", lambda *_a: None)
+    monkeypatch.setattr(registry.MovieStatsSourceService, "register", lambda *_a: None)
+    monkeypatch.setattr(registry.PluginTestService, "register", lambda *_a: None)
+    try:
+        active = registry.bootstrap_plugins(force=True)
+        assert active == ()
+        assert "bad_source" not in RANKING_SOURCES
+        assert "bad_source" not in RANKING_SOURCE_OWNERS
+        assert PLUGIN_LOAD_ERRORS["bad_rank_plugin"]["stage"] == "registry_conflict"
+    finally:
+        apply_plugin_ranking_sources(())
+        monkeypatch.undo()
+        registry.bootstrap_plugins(force=True)

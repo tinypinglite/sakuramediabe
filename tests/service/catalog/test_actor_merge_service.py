@@ -191,3 +191,27 @@ def test_tombstone_hidden_and_resolved_across_queries(test_db):
     status = status_service.get_status()
     assert status.actors.female_total == 1
     assert status.actors.female_subscribed == 1
+
+
+def test_merge_preserves_profile_image_override_owner_and_bumps_revision(test_db):
+    source_image = _create_image("actors/plugin-override.webp")
+    target = Actor.create(name="目标")
+    source = Actor.create(
+        name="来源",
+        profile_image_override=source_image,
+        field_owners={"profile_image_override": "plugin:avatar_plugin"},
+    )
+
+    actor_merge_service.merge_actors(target.id, [source.id])
+
+    merged = Actor.get_by_id(target.id)
+    assert merged.profile_image_override_id == source_image.id
+    assert (merged.field_owners or {}).get("profile_image_override") == "plugin:avatar_plugin"
+    assert merged.mutation_revision == 1
+
+
+def test_list_actors_rejects_out_of_range_age(test_db):
+    with pytest.raises(ApiError) as exc_info:
+        actor_service.list_actors(age_max=300)
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.code == "invalid_actor_filter"

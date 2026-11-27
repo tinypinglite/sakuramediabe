@@ -163,7 +163,7 @@ def _build_board_items_sort(sort: str | None) -> list:
             tie_breaker=RankingItem.rank,
             default=[RankingItem.rank.asc()],
             extra_sort_builders={
-                "rank": lambda direction: [
+                "rank": lambda _field, direction: [
                     RankingItem.rank.asc()
                     if direction == "asc"
                     else RankingItem.rank.desc()

@@ -366,3 +366,13 @@ def test_concurrent_expired_lease_recovery_has_single_winner_and_notification(te
     assert SystemNotification.select().where(
         SystemNotification.related_task_run == queued.id
     ).count() == 1
+
+
+def test_claim_next_with_empty_include_task_keys_claims_nothing(test_db):
+    task_queue_service.enqueue(
+        task_key="any_task",
+        task_name="Any Task",
+        trigger_type="manual",
+    )
+
+    assert task_queue_service.claim_next(include_task_keys=set()) is None

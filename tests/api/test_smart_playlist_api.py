@@ -683,6 +683,7 @@ def test_playlist_sort_supports_unified_fields_for_custom_and_smart(
         "bitrate:desc": ["SORT-002", "SORT-001", "SORT-003"],
         "my_score:desc": ["SORT-002", "SORT-001", "SORT-003"],
         "subscribed_at:desc": ["SORT-002", "SORT-001", "SORT-003"],
+        "added_at:desc": ["SORT-002", "SORT-001", "SORT-003"],
     }
     for path in (
         f"/playlists/{custom.id}/movies",
@@ -692,6 +693,54 @@ def test_playlist_sort_supports_unified_fields_for_custom_and_smart(
             response = client.get(path, headers=headers, params={"sort": sort})
             assert response.status_code == 200, response.text
             assert [item["movie_number"] for item in response.json()["items"]] == numbers
+
+
+def test_smart_playlist_resolutions_and_whitespace_sort(client, account_user):
+    headers = _login(client, account_user)
+    library = MediaLibrary.create(
+        name="smart-res-library",
+        provider_key="demo",
+        provider_config={},
+    )
+    movie_4k = _create_movie("SMART-RES-4K", heat=900)
+    movie_1080 = _create_movie("SMART-RES-1080", heat=800)
+    _create_movie("SMART-RES-LOW", heat=10)
+    Media.create(
+        movie=movie_4k,
+        library=library,
+        file_name="4k.mp4",
+        resolution="3840x2160",
+    )
+    Media.create(
+        movie=movie_1080,
+        library=library,
+        file_name="1080p.mp4",
+        resolution="1920x1080",
+    )
+    smart = _create_smart_playlist(
+        client,
+        headers,
+        {"heat_min": 500, "sort": "heat:desc"},
+        name="智能分辨率列表",
+    )
+
+    resolutions = client.get(f"/playlists/{smart['id']}/resolutions", headers=headers)
+    assert resolutions.status_code == 200
+    assert resolutions.json() == [
+        {"resolution": "4K", "count": 1},
+        {"resolution": "1080P", "count": 1},
+    ]
+
+    whitespace_sort = client.get(
+        f"/playlists/{smart['id']}/movies",
+        headers=headers,
+        params={"sort": "   "},
+    )
+    assert whitespace_sort.status_code == 200
+    assert [item["movie_number"] for item in whitespace_sort.json()["items"]] == [
+        "SMART-RES-4K",
+        "SMART-RES-1080",
+    ]
 
 
 def test_playlist_temporary_filter_rejects_invalid_values(client, account_user):

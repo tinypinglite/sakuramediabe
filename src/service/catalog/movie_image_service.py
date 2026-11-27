@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
@@ -473,25 +474,29 @@ class MovieImageService:
 
     def __init__(self, image_downloader: Callable[[str, Path], None] | None = None):
         self._http_client: httpx.Client | None = None
+        self._http_client_lock = threading.Lock()
         self.image_downloader = image_downloader or self._download_image
 
     @property
     def http_client(self) -> httpx.Client:
         """懒建 HTTP 客户端：纯本地图片流程不打开连接池，需要下载时再初始化。"""
-        if self._http_client is None:
-            self._http_client = httpx.Client(
-                timeout=self.IMAGE_DOWNLOAD_TIMEOUT_SECONDS
-            )
-        return self._http_client
+        with self._http_client_lock:
+            if self._http_client is None:
+                self._http_client = httpx.Client(
+                    timeout=self.IMAGE_DOWNLOAD_TIMEOUT_SECONDS
+                )
+            return self._http_client
 
     @http_client.setter
     def http_client(self, client: httpx.Client | None) -> None:
-        self._http_client = client
+        with self._http_client_lock:
+            self._http_client = client
 
     def close(self) -> None:
-        if self._http_client is not None:
-            self._http_client.close()
-            self._http_client = None
+        with self._http_client_lock:
+            if self._http_client is not None:
+                self._http_client.close()
+                self._http_client = None
 
     def __enter__(self):
         return self

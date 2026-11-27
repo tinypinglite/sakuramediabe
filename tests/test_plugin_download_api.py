@@ -430,3 +430,46 @@ def test_list_tasks_reports_active_state(test_db, tmp_path):
             is_active=False,
         ),
     )
+
+
+def test_list_tasks_and_submit_source_match_fc2_ppv_and_lowercase(
+    test_db, tmp_path, monkeypatch
+):
+    client = _client()
+    fc2_task = DownloadTask.create(
+        client=client,
+        remote_id="remote-fc2",
+        name="FC2-PPV-123456",
+        state="downloading",
+        progress=0,
+        import_status="pending",
+        movie="FC2-PPV-123456",
+    )
+    tokyo_task = DownloadTask.create(
+        client=client,
+        remote_id="remote-tokyo",
+        name="n0646",
+        state="queued",
+        progress=0,
+        import_status="pending",
+        movie="n0646",
+    )
+    submitted = []
+    monkeypatch.setattr(
+        request_service,
+        "create_manual_request",
+        lambda **kwargs: submitted.append(kwargs),
+    )
+
+    downloads = PluginContext("download_demo", {}, tmp_path).downloads
+    tasks = downloads.list_tasks(["FC2-123456", "N0646", "  ", ""])
+    assert [task.task_id for task in tasks] == [fc2_task.id, tokyo_task.id]
+
+    reused = downloads.submit_source(
+        movie_number="FC2-123456",
+        source_uri="magnet:?xt=urn:btih:ABCDEF",
+        source_kind="magnet",
+        download_client_id=client.id,
+    )
+    assert reused == PluginDownloadResult(task_id=fc2_task.id, created=False)
+    assert submitted == []

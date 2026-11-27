@@ -443,9 +443,11 @@ def bootstrap_plugins(*, force: bool = False) -> tuple[PluginRegistration, ...]:
             if PLUGIN_LOAD_ERRORS.get(plugin.plugin_id, {}).get("stage")
             != "registry_conflict"
         )
-        # 若排行/任务冲突淘汰了部分插件，重刷 provider registry 剔除被拒插件。
+        # 若排行/任务冲突淘汰了部分插件，重刷 provider 与排行榜注册表剔除被拒插件。
         if len(filtered) != len(loaded_plugins):
             refresh_media_provider_registry(filtered)
+        if len(filtered) != len(active):
+            apply_plugin_ranking_sources(filtered)
         MetadataSourceService.register(filtered)
         MovieReviewSourceService.register(filtered)
         MovieStatsSourceService.register(filtered)

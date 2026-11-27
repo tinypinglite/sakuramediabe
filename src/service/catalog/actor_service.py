@@ -318,6 +318,13 @@ def _filtered_actors(
             "age_min 不能大于 age_max",
             {"age_min": age_min, "age_max": age_max},
         )
+    if any(age is not None and (age < 0 or age > 200) for age in (age_min, age_max)):
+        raise ApiError(
+            422,
+            "invalid_actor_filter",
+            "age 超出可用范围",
+            {"age_min": age_min, "age_max": age_max},
+        )
     if (
         height_min is not None
         and height_max is not None

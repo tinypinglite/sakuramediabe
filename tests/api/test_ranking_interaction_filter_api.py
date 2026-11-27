@@ -99,3 +99,27 @@ def test_ranking_items_reject_invalid_heat_sort_and_range(
     )
     assert invalid_range.status_code == 422
     assert invalid_range.json()["error"]["code"] == "invalid_ranking_filter"
+
+
+def test_ranking_items_sort_by_rank_asc_and_desc(client, account_user, monkeypatch):
+    headers = _login(client, account_user.username)
+    _register_board(monkeypatch)
+    _create_movie("RANK-1", 1, heat=100)
+    _create_movie("RANK-2", 2, heat=200)
+    _create_movie("RANK-3", 3, heat=300)
+
+    asc = client.get(
+        "/ranking-sources/test/boards/all/items",
+        headers=headers,
+        params={"sort": "rank:asc"},
+    )
+    desc = client.get(
+        "/ranking-sources/test/boards/all/items",
+        headers=headers,
+        params={"sort": "rank:desc"},
+    )
+
+    assert asc.status_code == 200
+    assert desc.status_code == 200
+    assert _item_numbers(asc.json()) == ["RANK-1", "RANK-2", "RANK-3"]
+    assert _item_numbers(desc.json()) == ["RANK-3", "RANK-2", "RANK-1"]

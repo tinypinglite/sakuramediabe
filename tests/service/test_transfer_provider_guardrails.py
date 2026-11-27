@@ -292,6 +292,54 @@ def test_download_client_test_prepares_secret_and_returns_warning(monkeypatch):
     assert result.elapsed_ms >= 0
 
 
+def test_client_allows_testing_existing_client_with_read_only_config_when_empty(
+    monkeypatch,
+):
+    library = SimpleNamespace(id=1, provider_key="demo", provider_config={}, account_key=None)
+    existing = SimpleNamespace(
+        id=8,
+        library_id=1,
+        library=library,
+        provider_config={"token": "ro-token", "url": "https://saved.example"},
+    )
+    prepared_config = {}
+
+    def prepare_client(*, submitted_config, library, previous):
+        prepared_config.update(submitted_config)
+        return submitted_config
+
+    bundle = SimpleNamespace(
+        downloads=SimpleNamespace(
+            config_fields=(
+                ConfigField(key="url", label="URL", input="text", required=True),
+                ConfigField(
+                    key="token", label="Token", input="text", required=False, read_only=True
+                ),
+            ),
+            prepare_client=prepare_client,
+            test_client=lambda *, submitted_config, library: ProviderDiagnosticReport(
+                status="ok", checks=()
+            ),
+        )
+    )
+    monkeypatch.setattr(
+        "src.service.transfers.downloads.client_config_service.require_library",
+        lambda _library_id: library,
+    )
+    monkeypatch.setattr(
+        "src.service.transfers.downloads.client_config_service.require_client",
+        lambda _client_id: existing,
+    )
+    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: bundle)
+
+    result = client_config_service.test_client(
+        DownloadClientTestRequest(client_id=8, library_id=1, provider_config={})
+    )
+
+    assert result.status == "ok"
+    assert prepared_config == {"token": "ro-token", "url": "https://saved.example"}
+
+
 def test_empty_download_snapshot_does_not_remove_ghost_tasks(test_db):
     library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
     client = DownloadClient.create(name="client", library=library, provider_config={})

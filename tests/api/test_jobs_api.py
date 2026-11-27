@@ -216,3 +216,34 @@ def test_jobs_returns_task_display_name_in_request_language(client, account_user
     chinese_jobs = {job["task_key"]: job for job in chinese.json()}
     assert english_jobs["movie_stats_sync"]["cli_help"] == "Movie stats and heat sync"
     assert chinese_jobs["movie_stats_sync"]["cli_help"] == "影片互动数与热度同步"
+
+
+def test_trigger_job_retries_transient_queue_conflict_and_maps_persistent_conflict(
+    client, account_user, monkeypatch
+):
+    from src.service.system import TaskQueueConflictError, task_queue_service
+
+    auth_headers = _auth_headers(client, account_user.username)
+    endpoint = "/system/jobs/movie_stats_sync/runs"
+    calls = {"count": 0}
+    real_enqueue = task_queue_service.enqueue
+
+    def flaky_enqueue(**kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise TaskQueueConflictError("movie_stats_sync", None)
+        return real_enqueue(**kwargs)
+
+    monkeypatch.setattr(task_queue_service, "enqueue", flaky_enqueue)
+    retried = client.post(endpoint, headers=auth_headers)
+    assert retried.status_code == 202
+    assert calls["count"] == 2
+    _release_task_run(BackgroundTaskRun.get_by_id(retried.json()["task_run_id"]))
+
+    def always_conflict(**kwargs):
+        raise TaskQueueConflictError("movie_stats_sync", None)
+
+    monkeypatch.setattr(task_queue_service, "enqueue", always_conflict)
+    conflict = client.post(endpoint, headers=auth_headers)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "task_conflict"

@@ -950,18 +950,35 @@ class PluginDownloadService:
         movie_numbers: Collection[str],
     ) -> tuple[PluginDownloadTask, ...]:
         """按番号批量读下载任务；is_active 表示在跑，或者已完成但导入还没结束。"""
+        from peewee import fn
+
         from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
-        from src.common.movie_numbers import normalize_movie_number
+        from src.common.movie_numbers import (
+            movie_number_lookup_values,
+            normalize_movie_number,
+        )
         from src.model import DownloadTask
 
-        numbers = {normalize_movie_number(str(value)) for value in movie_numbers}
-        if not numbers:
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for value in movie_numbers:
+            text = str(value).strip()
+            if not text:
+                continue
+            for item in (
+                *movie_number_lookup_values(text),
+                normalize_movie_number(text),
+            ):
+                if item and item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+        if not candidates:
             return ()
 
         tasks = []
         for task in (
             DownloadTask.select()
-            .where(DownloadTask.movie.in_(tuple(numbers)))
+            .where(fn.UPPER(DownloadTask.movie).in_(tuple(candidates)))
             .order_by(DownloadTask.id)
         ):
             is_active = task.state in ("queued", "downloading") or (

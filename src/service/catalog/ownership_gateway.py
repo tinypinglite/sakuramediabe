@@ -447,7 +447,7 @@ def apply_actor_merge_target_update(
     if owner_updates:
         assignments.append("field_owners = field_owners || %s::jsonb")
         params.append(json.dumps(owner_updates, ensure_ascii=False))
-    if field_updates:
+    if field_updates or "profile_image_override" in owner_updates:
         assignments.append("mutation_revision = mutation_revision + 1")
     assignments.append("updated_at = now()")
     params.append(target_id)

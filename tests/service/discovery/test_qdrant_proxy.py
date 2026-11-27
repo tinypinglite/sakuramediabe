@@ -53,3 +53,12 @@ def test_movie_similarity_store_disables_environment_proxy(monkeypatch):
         "timeout": qdrant_base.CLIENT_TIMEOUT_SECONDS,
         "trust_env": False,
     }
+
+
+def test_load_qdrant_module_still_loads_models_when_client_patched(monkeypatch):
+    monkeypatch.setattr(qdrant_base, "QdrantClient", _CapturingQdrantClient)
+    monkeypatch.setattr(qdrant_base, "models", None)
+
+    qdrant_base.load_qdrant_module()
+
+    assert qdrant_base.models is not None

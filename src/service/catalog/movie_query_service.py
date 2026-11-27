@@ -696,7 +696,7 @@ def build_movie_list_sort(
             Media.movie == Movie.movie_number
         )
         return build_ordered_expressions(
-            latest_media, direction, tie_breaker=Movie.id
+            latest_media, direction, nullable=True, tie_breaker=Movie.id
         )
 
     builders: dict = {}

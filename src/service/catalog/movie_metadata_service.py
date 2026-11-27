@@ -204,7 +204,11 @@ def stream_search_and_upsert_movie(movie_number: str) -> Iterator[tuple[str, dic
     existing = find_movie_by_number(movie_number)
     if existing is not None:
         movie = (
-            movie_query_service.movie_list_query()
+            movie_query_service.movie_list_query(
+                movie_query_service.MovieListFilter(
+                    blacklisted=existing.is_blacklisted
+                )
+            )
             .where(Movie.id == existing.id)
             .get()
         )

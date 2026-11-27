@@ -166,12 +166,17 @@ def test_client(
         )
     bundle = _require_download_bundle(library)
     submitted = dict(payload.provider_config)
-    if existing is not None and not submitted:
+    using_existing_config = existing is not None and not submitted
+    if using_existing_config:
         submitted = dict(existing.provider_config or {})
     prepared = _prepare_client_config(
         bundle,
         library=library,
-        submitted=_validate_client_config(bundle, submitted),
+        submitted=_validate_client_config(
+            bundle,
+            submitted,
+            allow_read_only=using_existing_config,
+        ),
         previous=existing,
     )
     started_at = time.perf_counter()

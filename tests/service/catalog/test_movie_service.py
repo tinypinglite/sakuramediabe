@@ -38,3 +38,21 @@ def test_manual_collection_mark_writes_host_owner(test_db):
     movie = Movie.get_by_id(movie.id)
     assert movie.is_collection is False
     assert movie.field_owners == {"is_collection": "host:manual"}
+
+
+def test_stream_search_and_upsert_handles_existing_blacklisted_movie(test_db):
+    from src.service.catalog import movie_metadata_service
+
+    Movie.create(
+        movie_number="BLK-001",
+        title="Blacklisted",
+        is_blacklisted=True,
+    )
+
+    events = list(movie_metadata_service.stream_search_and_upsert_movie("blk-001"))
+
+    assert events[0][0] == "search_started"
+    assert events[-1][0] == "completed"
+    assert events[-1][1]["success"] is True
+    assert events[-1][1]["stats"]["already_exists_count"] == 1
+    assert events[-1][1]["movies"][0]["movie_number"] == "BLK-001"

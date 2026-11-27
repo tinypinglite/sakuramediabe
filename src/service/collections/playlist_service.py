@@ -442,7 +442,7 @@ def _list_smart_playlist_movies(
     total = movie_query_service.count_movies(**filters)
     start = max(page - 1, 0) * page_size
     effective_sort = sort
-    if sort:
+    if sort and sort.strip():
         order_by = _build_playlist_sort(sort)
     else:
         effective_sort = saved.sort
@@ -452,8 +452,9 @@ def _list_smart_playlist_movies(
             # 保存的排序可能因评分维度被删等原因失效，退回默认排序保持列表可用。
             order_by = None
             effective_sort = None
-        if order_by is None:
-            order_by = [Movie.movie_number.asc()]
+    if order_by is None:
+        order_by = [Movie.movie_number.asc()]
+        effective_sort = None
     can_play_expression = playable_exists_expression().alias("can_play")
     movie_query, _thin_cover_alias = with_movie_card_relations(
         movie_query_service.filtered_movies_query(**filters).select_extend(
@@ -604,11 +605,14 @@ def list_playlist_resolutions(playlist_id: int) -> list[PlaylistResolutionOption
     每部影片按其最高分辨率媒体归入唯一档位（8K/4K 互斥），与筛选语义一致。
     """
     playlist = _require_playlist(playlist_id)
-    base = (
-        Movie.select()
-        .join(PlaylistMovie, on=(PlaylistMovie.movie == Movie.id))
-        .where(PlaylistMovie.playlist == playlist)
-    )
+    if playlist.kind == PLAYLIST_KIND_SMART:
+        base = movie_query_service.filtered_movies_query(**_smart_movie_filters(playlist))
+    else:
+        base = (
+            Movie.select()
+            .join(PlaylistMovie, on=(PlaylistMovie.movie == Movie.id))
+            .where(PlaylistMovie.playlist == playlist)
+        )
     max_level = fn.MAX(resolution_level_expression())
     # SQL 层只按影片聚合最高档位序号，分桶落在 Python，避免聚合函数进 GROUP BY。
     query = (

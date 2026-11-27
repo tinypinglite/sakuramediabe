@@ -15,7 +15,11 @@ from src.model import init_database
 from src.plugins.bundled import DEFAULT_BUNDLE_DIR
 from src.plugins.manager import PluginManager
 from src.service.catalog import movie_image_service
-from src.service.system import TaskRunConflictError, plugin_admin_service
+from src.service.system import (
+    TaskQueueConflictError,
+    TaskRunConflictError,
+    plugin_admin_service,
+)
 from src.start.initdb import create_tables
 
 
@@ -287,7 +291,7 @@ def _run_cli_job(job_def, params=None):
             trigger_type="manual",
             params=params,
         )
-    except TaskRunConflictError as exc:
+    except (TaskRunConflictError, TaskQueueConflictError) as exc:
         raise click.ClickException(str(exc))
     if task_run is None:
         raise click.ClickException(f"{job_def.cli_name} 未能入队")

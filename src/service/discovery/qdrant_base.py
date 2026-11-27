@@ -23,7 +23,7 @@ UPSERT_RETRY_DELAYS_SECONDS = (3, 10, 20, 60, 60)
 def load_qdrant_module() -> None:
     """延迟导入 qdrant-client：仅实际访问向量库时才需要，避免 API 进程启动即常驻约 30MB。"""
     global QdrantClient, models, ResponseHandlingException
-    if QdrantClient is not None:
+    if QdrantClient is not None and models is not None:
         return
     try:
         from qdrant_client import QdrantClient as client_class

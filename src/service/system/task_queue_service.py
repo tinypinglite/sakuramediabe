@@ -151,7 +151,9 @@ def claim_next(
         BackgroundTaskRun.scheduled_at.is_null(False),
         BackgroundTaskRun.scheduled_at <= current,
     ]
-    if include_task_keys:
+    if include_task_keys is not None:
+        if not include_task_keys:
+            return None
         conditions.append(BackgroundTaskRun.task_key.in_(tuple(include_task_keys)))
     if exclude_task_keys:
         conditions.append(

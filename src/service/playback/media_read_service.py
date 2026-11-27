@@ -23,7 +23,10 @@ from src.model import (
     Movie,
     VideoItem,
 )
-from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    ProviderUnavailableError,
+)
 from src.schema.catalog.actors import ImageResource
 from src.schema.catalog.movies import (
     MovieMediaPointResource,
@@ -150,15 +153,20 @@ def list_media_detail_items(
         media.points = points_by_media_id.get(media.id, [])
         if include_tags:
             media.tags = tags_by_media_id.get(media.id, [])
-        bundle = MEDIA_PROVIDER_REGISTRY.require(media.library.provider_key)
-        media.play_url = (
-            build_signed_media_url(media.id, delivery=bundle.playback_deliveries[0])
-            if media.valid
-            else ""
-        )
+        try:
+            bundle = MEDIA_PROVIDER_REGISTRY.require(media.library.provider_key)
+        except ProviderUnavailableError:
+            media.play_url = ""
+            media.playback_deliveries = []
+        else:
+            media.play_url = (
+                build_signed_media_url(media.id, delivery=bundle.playback_deliveries[0])
+                if media.valid
+                else ""
+            )
+            media.playback_deliveries = list(bundle.playback_deliveries)
         media.library_name = media.library.name
         media.provider_key = media.library.provider_key
-        media.playback_deliveries = list(bundle.playback_deliveries)
         resources.append(MovieMediaResource.from_attributes_model(media))
     return resources
 

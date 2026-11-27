@@ -142,6 +142,9 @@ def _apply_merge(target: Actor, sources: list[Actor]) -> None:
             if source.profile_image_override_id is not None:
                 profile_image_override_id = source.profile_image_override_id
                 moved_image = (source.id, "profile_image_override_id")
+                override_owner = (source.field_owners or {}).get("profile_image_override")
+                if override_owner:
+                    owner_updates["profile_image_override"] = override_owner
                 break
         if moved_image is None:
             for source in sources:

@@ -500,3 +500,33 @@ def test_movie_detail_omits_play_url_for_invalid_media(client, account_user, mon
     media_by_id = {item["media_id"]: item for item in body["media_items"]}
     assert media_by_id[invalid_media.id]["play_url"] == ""
     assert media_by_id[valid_media.id]["play_url"] != ""
+
+
+def test_movie_detail_handles_unavailable_provider_gracefully(
+    client, account_user, monkeypatch
+):
+    from src.plugins.provider_protocol import ProviderUnavailableError
+
+    library = MediaLibrary.create(
+        name="missing-provider-library", provider_key="missing", provider_config={}
+    )
+    movie = Movie.create(movie_number="DETAIL-MISSING-001", title="missing")
+    media = Media.create(movie=movie, library=library, file_name="m1.mp4")
+    Media.create(movie=movie, library=library, file_name="m2.mp4")
+
+    def missing(_provider_key):
+        raise ProviderUnavailableError("missing")
+
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", missing)
+
+    response = client.get(
+        f"/movies/{movie.movie_number}",
+        headers=_auth_headers(client, account_user),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["merge_playback_candidates"] == []
+    media_by_id = {item["media_id"]: item for item in body["media_items"]}
+    assert media_by_id[media.id]["play_url"] == ""
+    assert media_by_id[media.id]["playback_deliveries"] == []

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from threading import RLock
@@ -708,7 +709,9 @@ class MediaImportService:
             thread_name_prefix=thread_name_prefix,
         ) as executor:
             yield {
-                number: executor.submit(self._import_movie_metadata, number)
+                number: executor.submit(
+                    copy_context().run, self._import_movie_metadata, number
+                )
                 for number in movie_numbers
             }
 

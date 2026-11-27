@@ -113,24 +113,30 @@ def submit_manual_job(
     """手动触发入队（202 语义），由 worker 进程领取执行，冲突抛 TaskRunConflictError。"""
     require_job_enabled(job_def.task_key)
     ensure_database_ready()
-    try:
-        with language_scope_if_needed():
-            return task_queue_service.enqueue(
-                task_key=job_def.task_key,
-                task_name=resolve_job_task_name(job_def),
-                trigger_type="manual",
-                params=params,
-                conflict="raise",
-            )
-    except TaskQueueConflictError as exc:
-        blocking_task_run = (
-            BackgroundTaskRun.get_or_none(BackgroundTaskRun.id == exc.blocking_task_run_id)
-            if exc.blocking_task_run_id is not None
-            else None
-        )
-        if blocking_task_run is None:
-            raise
-        raise TaskRunConflictError(blocking_task_run) from exc
+    task_name = resolve_job_task_name(job_def)
+    with language_scope_if_needed():
+        for attempt in range(2):
+            try:
+                return task_queue_service.enqueue(
+                    task_key=job_def.task_key,
+                    task_name=task_name,
+                    trigger_type="manual",
+                    params=params,
+                    conflict="raise",
+                )
+            except TaskQueueConflictError as exc:
+                blocking_task_run = (
+                    BackgroundTaskRun.get_or_none(
+                        BackgroundTaskRun.id == exc.blocking_task_run_id
+                    )
+                    if exc.blocking_task_run_id is not None
+                    else None
+                )
+                if blocking_task_run is not None:
+                    raise TaskRunConflictError(blocking_task_run) from exc
+                # 阻塞方在撞唯一索引到反查之间恰好结束释放锁时，仅重试一次入队。
+                if attempt == 1:
+                    raise
 
 
 def run_job(
@@ -206,6 +212,8 @@ def trigger_job(
                 "blocking_state": blocking.state,
             },
         ) from exc
+    except TaskQueueConflictError as exc:
+        raise ApiError(409, "task_conflict", str(exc)) from exc
     return ManualJobTriggerResponse(
         task_run_id=task_run.id,
         task_key=task_key,
