@@ -159,7 +159,7 @@ def test_disabled_queued_job_completes_without_handler(monkeypatch):
 
 
 def test_disabled_reset_does_not_touch_services(monkeypatch):
-    from src.service.discovery.image_search_reset_service import ImageSearchResetService
+    from src.service.discovery.image_search_index_service import ImageSearchResetService
     monkeypatch.setattr(settings.image_search, "enabled", False)
     store, embedder = Mock(), Mock()
     with pytest.raises(ApiError):

@@ -29,6 +29,31 @@ class SubscriptionSearchError(RuntimeError):
 class MovieSubscriptionSearchStateService:
     """只保存订阅搜索真正需要的状态，不再借用通用任务台账。"""
 
+    STATE_FIELDS = (
+        Movie.subscription_search_state,
+        Movie.subscription_search_attempt_count,
+        Movie.subscription_search_retry_round,
+        Movie.subscription_search_last_attempted_at,
+        Movie.subscription_search_last_succeeded_at,
+        Movie.subscription_search_next_retry_at,
+        Movie.subscription_search_error_code,
+        Movie.subscription_search_last_error,
+        Movie.subscription_search_last_error_at,
+    )
+
+    @staticmethod
+    def reset_movie_instance(movie: Movie) -> None:
+        """重置内存中的 Movie 实例搜索状态，由调用方配合窄字段 save 落库。"""
+        movie.subscription_search_state = STATE_PENDING
+        movie.subscription_search_attempt_count = 0
+        movie.subscription_search_retry_round = (movie.subscription_search_retry_round or 0) + 1
+        movie.subscription_search_last_attempted_at = None
+        movie.subscription_search_last_succeeded_at = None
+        movie.subscription_search_next_retry_at = None
+        movie.subscription_search_error_code = None
+        movie.subscription_search_last_error = None
+        movie.subscription_search_last_error_at = None
+
     @staticmethod
     def stale_attempt_limit() -> int:
         return settings.downloads.subscription_search_stale_attempt_limit

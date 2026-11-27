@@ -33,10 +33,7 @@ from src.service.catalog.movie_image_service import (
     PreparedImageFile,
     ThinCoverResolution,
 )
-from src.service.catalog.movie_image_write_service import (
-    apply_thin_cover_resolution,
-    refresh_movie_thin_cover,
-)
+from src.service.catalog.movie_image_write_service import apply_thin_cover_resolution
 from src.service.catalog.tag_name_map import resolve_tag_name
 
 __all__ = [
@@ -157,6 +154,3 @@ class CatalogImportService:
             source.get("plugin_id"),
         )
         return movie, True
-
-    def backfill_movie_thin_cover(self, movie: Movie) -> bool:
-        return refresh_movie_thin_cover(movie.id, self.image_service)

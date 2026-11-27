@@ -13,6 +13,8 @@ import shutil
 import time
 import uuid
 import xmlrpc.client
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -91,49 +93,30 @@ def _upload_temp_path(manager: PluginManager) -> Path:
     return upload_dir / f"{uuid.uuid4().hex}.zip"
 
 
-def _plugin_summary(data: dict[str, Any]) -> PluginSummaryResource:
+@contextmanager
+def _uploaded_plugin_zip(
+    request: Request, file: UploadFile, manager: PluginManager
+) -> Iterator[Path]:
+    _check_upload_size(request)
+    temp_path = _upload_temp_path(manager)
+    try:
+        with temp_path.open("wb") as handle:
+            shutil.copyfileobj(file.file, handle)
+        yield temp_path
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _with_test_metadata(data: dict[str, Any], resource_cls: type):
     capabilities, movie_number = PluginTestService.describe(data["plugin_id"])
-    return PluginSummaryResource(
+    return resource_cls(
         **data,
         test_capabilities=list(capabilities),
         test_movie_number=movie_number,
     )
 
 
-def _plugin_detail(data: dict[str, Any]) -> PluginDetailResource:
-    capabilities, movie_number = PluginTestService.describe(data["plugin_id"])
-    return PluginDetailResource(
-        **data,
-        test_capabilities=list(capabilities),
-        test_movie_number=movie_number,
-    )
-
-
-@router.get("", response_model=list[PluginSummaryResource])
-def list_plugins():
-    return [_plugin_summary(item) for item in PluginManager().list_plugins()]
-
-
-@router.post("/apply", status_code=202)
-def apply_changes():
-    """同步插件依赖并重启 api/aps，使配置与插件变更生效。
-
-    首次安装带 dependencies 的插件时，依赖的 pip 安装会在本次请求内完成，
-    因此请求可能较慢；依赖同步失败则不触发重启。
-    """
-    persisted = load_persisted_settings()
-    failures = sync_plugin_dependencies(
-        persisted.plugins,
-        root_dir=Path(persisted.plugins.root_dir),
-    )
-    if failures:
-        raise ApiError(
-            422,
-            "plugin_dependency_sync_failed",
-            "插件依赖同步失败，未触发重启",
-            {"failures": failures},
-        )
-
+def _trigger_supervisor_restart() -> None:
     proxy = xmlrpc.client.ServerProxy(
         os.environ.get(
             "SAKURAMEDIA_SUPERVISOR_RPC_URL", "http://127.0.0.1:9001/RPC2"
@@ -158,7 +141,50 @@ def apply_changes():
             f"无法连接服务管理器: {exc}",
         ) from exc
 
+
+@router.get("", response_model=list[PluginSummaryResource])
+def list_plugins():
+    return [
+        _with_test_metadata(item, PluginSummaryResource)
+        for item in PluginManager().list_plugins()
+    ]
+
+
+@router.post("/apply", status_code=202)
+def apply_changes():
+    """同步插件依赖并重启 api/aps，使配置与插件变更生效。
+
+    首次安装带 dependencies 的插件时，依赖的 pip 安装会在本次请求内完成，
+    因此请求可能较慢；依赖同步失败则不触发重启。
+    """
+    persisted = load_persisted_settings()
+    failures = sync_plugin_dependencies(
+        persisted.plugins,
+        root_dir=Path(persisted.plugins.root_dir),
+    )
+    if failures:
+        raise ApiError(
+            422,
+            "plugin_dependency_sync_failed",
+            "插件依赖同步失败，未触发重启",
+            {"failures": failures},
+        )
+    _trigger_supervisor_restart()
     return {"status": "restarting", "processes": ["api", "aps"], "boot_id": BOOT_ID}
+
+
+def _binding_source_resources(
+    items: list[dict[str, Any]],
+) -> list[PluginBindingSourceResource]:
+    return [
+        PluginBindingSourceResource(
+            plugin_id=item["plugin_id"],
+            display_name=resolve_text(
+                item["display_name"], item["display_name_i18n"]
+            ),
+        )
+        for item in items
+    ]
 
 
 def _binding_resource() -> PluginBindingResource:
@@ -194,24 +220,8 @@ def _binding_resource() -> PluginBindingResource:
             for field in data["stats_fields"]
         ],
         heat_version=data["heat_version"],
-        available_stats_sources=[
-            PluginBindingSourceResource(
-                plugin_id=item["plugin_id"],
-                display_name=resolve_text(
-                    item["display_name"], item["display_name_i18n"]
-                ),
-            )
-            for item in data["available_stats_sources"]
-        ],
-        available_review_sources=[
-            PluginBindingSourceResource(
-                plugin_id=item["plugin_id"],
-                display_name=resolve_text(
-                    item["display_name"], item["display_name_i18n"]
-                ),
-            )
-            for item in data["available_review_sources"]
-        ],
+        available_stats_sources=_binding_source_resources(data["available_stats_sources"]),
+        available_review_sources=_binding_source_resources(data["available_review_sources"]),
     )
 
 
@@ -241,7 +251,7 @@ def get_plugin(plugin_id: str):
     detail = PluginManager().get_plugin(plugin_id)
     if detail is None:
         raise ApiError(404, "plugin_not_found", f"未知插件 plugin_id={plugin_id}")
-    return _plugin_detail(detail)
+    return _with_test_metadata(detail, PluginDetailResource)
 
 
 @router.post("/{plugin_id}/test", response_model=PluginTestResultResource)
@@ -313,19 +323,14 @@ def install_plugin(
     sha256: str | None = Form(default=None),
     enable: bool = Form(default=True),
 ):
-    _check_upload_size(request)
     manager = PluginManager()
-    temp_path = _upload_temp_path(manager)
-    try:
-        with temp_path.open("wb") as handle:
-            shutil.copyfileobj(file.file, handle)
-        result = manager.install_zip(temp_path, sha256=sha256, enable=enable)
-    except ApiError:
-        raise
-    except Exception as exc:
-        raise ApiError(422, "plugin_install_failed", f"插件安装失败: {exc}") from exc
-    finally:
-        temp_path.unlink(missing_ok=True)
+    with _uploaded_plugin_zip(request, file, manager) as temp_path:
+        try:
+            result = manager.install_zip(temp_path, sha256=sha256, enable=enable)
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError(422, "plugin_install_failed", f"插件安装失败: {exc}") from exc
     return PluginInstallResponse(
         plugin_id=result["plugin_id"],
         version=result["version"],
@@ -345,17 +350,13 @@ def upgrade_plugin(
     manager = PluginManager()
     if manager.get_plugin(plugin_id) is None:
         raise ApiError(404, "plugin_not_found", f"未知插件 plugin_id={plugin_id}")
-    temp_path = _upload_temp_path(manager)
-    try:
-        with temp_path.open("wb") as handle:
-            shutil.copyfileobj(file.file, handle)
-        result = manager.upgrade_zip(plugin_id, temp_path, sha256=sha256)
-    except ApiError:
-        raise
-    except Exception as exc:
-        raise ApiError(422, "plugin_upgrade_failed", f"插件升级失败: {exc}") from exc
-    finally:
-        temp_path.unlink(missing_ok=True)
+    with _uploaded_plugin_zip(request, file, manager) as temp_path:
+        try:
+            result = manager.upgrade_zip(plugin_id, temp_path, sha256=sha256)
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError(422, "plugin_upgrade_failed", f"插件升级失败: {exc}") from exc
     return PluginInstallResponse(
         plugin_id=result["plugin_id"],
         version=result["version"],
@@ -370,8 +371,7 @@ def set_plugin_enabled(plugin_id: str, enabled: bool):
         manager.set_enabled(plugin_id, enabled)
     except ValueError as exc:
         raise ApiError(404, "plugin_not_found", str(exc)) from exc
-    detail = manager.get_plugin(plugin_id)
-    return _plugin_summary(detail)
+    return _with_test_metadata(manager.get_plugin(plugin_id), PluginSummaryResource)
 
 
 @router.delete("/{plugin_id}", response_model=PluginInstallResponse)
@@ -382,9 +382,7 @@ def remove_plugin(plugin_id: str):
         raise ApiError(404, "plugin_not_found", f"未知插件 plugin_id={plugin_id}")
     try:
         PluginRemovalService.remove(plugin_id)
-    except PluginInUseError as exc:
-        raise ApiError(409, "plugin_in_use", str(exc), exc.details) from exc
-    except PluginBindingInUseError as exc:
+    except (PluginInUseError, PluginBindingInUseError) as exc:
         raise ApiError(409, "plugin_in_use", str(exc), exc.details) from exc
     except ValueError as exc:
         raise ApiError(404, "plugin_not_found", str(exc)) from exc

@@ -4,7 +4,11 @@ from collections.abc import Iterable
 from peewee import fn
 
 from src.api.exception.errors import ApiError
-from src.common.service_helpers import find_movie_by_number, require_record
+from src.common.service_helpers import (
+    ensure_unique_name,
+    find_movie_by_number,
+    require_record,
+)
 from src.model import Movie, MovieRating, RatingDimension, get_database
 from src.schema.catalog.ratings import (
     MovieRatingResource,
@@ -339,15 +343,10 @@ class RatingService:
 
     @staticmethod
     def _ensure_name_available(name: str, exclude_id: int | None = None) -> None:
-        query = RatingDimension.select(RatingDimension.id).where(
-            RatingDimension.name == name
+        ensure_unique_name(
+            RatingDimension,
+            name,
+            exclude_id=exclude_id,
+            error_code="rating_dimension_exists",
+            error_message="评分维度名称已存在",
         )
-        if exclude_id is not None:
-            query = query.where(RatingDimension.id != exclude_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "rating_dimension_exists",
-                "评分维度名称已存在",
-                {"name": name},
-            )

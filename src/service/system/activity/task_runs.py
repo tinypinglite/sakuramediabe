@@ -13,12 +13,12 @@ from src.model import BackgroundTaskRun, SystemNotification
 from src.model.base import get_database
 from src.schema.common.pagination import PageResponse
 from src.schema.system.activity import TaskRunAttentionResource, TaskRunResource
-from src.service.system.activity.filters import (
+from src.service.system.activity.notifications import NotificationService
+from src.service.system.activity.task_text import (
+    has_failed_summary,
     normalize_allowed_filter,
     normalize_string_filter,
 )
-from src.service.system.activity.notifications import NotificationService
-from src.service.system.activity.task_summary import has_failed_summary
 from src.service.system.activity.task_text import (
     resolve_task_name as resolve_task_name_text,
 )

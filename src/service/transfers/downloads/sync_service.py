@@ -13,6 +13,7 @@ from src.model import DownloadClient, DownloadTask
 from src.plugins.provider_protocol import ProviderOperationError
 from src.schema.transfers.downloads import DownloadClientSyncResponse
 from src.service.transfers.downloads.common import (
+    provider_error,
     require_client,
     validate_remote_download_task,
 )
@@ -53,7 +54,7 @@ class DownloadSyncService:
                 exc.code,
                 exc.safe_message,
             )
-            raise self._provider_error(exc) from exc
+            raise provider_error(exc) from exc
         except Exception as exc:
             logger.exception("Download task sync failed client_id={} detail={}", client_id, exc)
             raise ApiError(
@@ -277,21 +278,3 @@ class DownloadSyncService:
     @staticmethod
     def _recover_orphaned_imports() -> int:
         return ImportTaskService.recover_interrupted_downloads()
-
-    @staticmethod
-    def _provider_error(exc: ProviderOperationError) -> ApiError:
-        status = {
-            "invalid_config": 422,
-            "authentication_failed": 401,
-            "source_not_found": 404,
-            "task_not_managed": 409,
-            "source_blacklisted": 422,
-            "unsupported": 422,
-            "unavailable": 503,
-        }.get(exc.code, 502)
-        return ApiError(
-            status,
-            f"provider_{exc.code}",
-            exc.safe_message,
-            {"provider_key": exc.provider_key, "operation": exc.operation},
-        )

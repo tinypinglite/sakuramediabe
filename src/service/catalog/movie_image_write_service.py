@@ -293,3 +293,35 @@ class MovieImageWriteService:
             _movie_asset_dir(movie.movie_number)
         )
         return True
+
+
+class MovieThinCoverBackfillService:
+    """批量为已有影片补算竖封面图。"""
+
+    def __init__(self, image_service: MovieImageService | None = None):
+        self.image_service = image_service or MovieImageService()
+
+    def backfill_missing_thin_cover_images(self) -> dict[str, int]:
+        stats = {
+            "scanned_movies": 0,
+            "updated_movies": 0,
+            "skipped_movies": 0,
+            "failed_movies": 0,
+        }
+        query = Movie.select().where(Movie.thin_cover_image.is_null(True)).order_by(Movie.id)
+        for movie in query:
+            stats["scanned_movies"] += 1
+            try:
+                updated = refresh_movie_thin_cover(movie.id, self.image_service)
+            except Exception as exc:
+                stats["failed_movies"] += 1
+                logger.exception(
+                    "Movie thin cover backfill failed movie_id={} movie_number={} detail={}",
+                    movie.id,
+                    movie.movie_number,
+                    exc,
+                )
+                continue
+
+            stats["updated_movies" if updated else "skipped_movies"] += 1
+        return stats

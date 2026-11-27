@@ -10,7 +10,11 @@ from src.api.exception.exception import api_error_handler
 from src.api.routers.deps import db_deps
 from src.api.routers.playback import media as media_router
 from src.common import build_signed_media_url
-from src.plugins.provider_protocol import ProviderOperationError
+from src.model import Media
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    ProviderOperationError,
+)
 
 
 @pytest.fixture
@@ -28,12 +32,10 @@ def gateway(monkeypatch):
         file_size_bytes=290884572,
         duration_seconds=589,
     )
-    monkeypatch.setattr(media_router.Media, "get_or_none", lambda *_args: media)
+    monkeypatch.setattr(Media, "get_or_none", lambda *_args: media)
     bundle = SimpleNamespace(playback_deliveries=("redirect", "proxy"))
     state.bundle = bundle
-    monkeypatch.setattr(
-        media_router.MEDIA_PROVIDER_REGISTRY, "require", lambda _key: bundle
-    )
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", lambda _key: bundle)
 
     class Storage:
         async def handle_playback(self, *, media, context):
@@ -45,7 +47,7 @@ def gateway(monkeypatch):
             return Response(b"bytes", media_type="video/mp4", status_code=206)
 
     monkeypatch.setattr(
-        media_router.MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage()
+        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage()
     )
     app = FastAPI()
     app.include_router(media_router.router)

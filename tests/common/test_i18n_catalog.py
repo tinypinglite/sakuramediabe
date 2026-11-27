@@ -5,7 +5,7 @@ from string import Formatter
 
 from src.i18n.catalog import CATALOG_DIR, _select_value, translate
 from src.i18n.locale import SUPPORTED_LANGUAGES
-from src.service.system.activity.task_catalog import TASK_NAME_REGISTRY
+from src.service.system.activity.task_text import TASK_NAME_REGISTRY
 
 
 def _load_catalog(filename: str) -> dict:

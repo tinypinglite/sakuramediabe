@@ -6,8 +6,8 @@ from src.model import BackgroundTaskRun, SystemNotification
 from src.scheduler.contracts import JobDefinition
 from src.schema.transfers.media_import import ImportRequest
 from src.service.system.activity.notifications import NotificationService
-from src.service.system.activity.task_catalog import TASK_NAME_REGISTRY
 from src.service.system.activity.task_text import (
+    TASK_NAME_REGISTRY,
     resolve_job_cli_help,
     resolve_job_task_name,
     resolve_task_name,

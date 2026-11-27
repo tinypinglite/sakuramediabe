@@ -36,6 +36,7 @@ from src.service.transfers.downloads.common import (
     is_download_complete,
     library_handle_for,
     normalize_state_filters,
+    provider_error,
     require_task,
     resolve_task_sort,
 )
@@ -155,7 +156,7 @@ class DownloadTaskService:
             )
         except ProviderOperationError as exc:
             if exc.code != "source_not_found":
-                raise cls._provider_error(exc) from exc
+                raise provider_error(exc) from exc
         removed = {
             "task_id": task.id,
             "client_id": task.client_id,
@@ -283,7 +284,7 @@ class DownloadTaskService:
                 storage.scan_import_source(source_ref=task.completed_source_ref)
             )
         except ProviderOperationError as exc:
-            raise cls._provider_error(exc) from exc
+            raise provider_error(exc) from exc
         except Exception as exc:
             raise ApiError(
                 502,
@@ -304,20 +305,3 @@ class DownloadTaskService:
             )
             for file in files
         ]
-
-    @staticmethod
-    def _provider_error(exc: ProviderOperationError) -> ApiError:
-        status = {
-            "invalid_config": 422,
-            "authentication_failed": 401,
-            "source_not_found": 404,
-            "task_not_managed": 409,
-            "unsupported": 422,
-            "unavailable": 503,
-        }.get(exc.code, 502)
-        return ApiError(
-            status,
-            f"provider_{exc.code}",
-            exc.safe_message,
-            {"provider_key": exc.provider_key, "operation": exc.operation},
-        )

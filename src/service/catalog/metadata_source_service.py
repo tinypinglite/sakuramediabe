@@ -14,6 +14,7 @@ from src.config.config import settings
 from src.i18n import translate
 from src.i18n.text import resolve_text
 from src.metadata.provider import MetadataNotFoundError
+from src.plugins.extensions import collect_extension_sources, filter_enabled_sources
 from src.plugins.extensions.metadata import (
     METADATA_SOURCE_EXTENSION_KEY,
     PluginMovieMetadata,
@@ -77,32 +78,14 @@ class MetadataSourceService:
 
     @classmethod
     def register(cls, registrations):
-        cls.sources = tuple(
-            (
-                registration.plugin_id,
-                registration.display_name,
-                registration.display_name_i18n,
-                validate_metadata_extension(
-                    plugin_id=registration.plugin_id, extension=extension
-                ),
-            )
-            for registration in registrations
-            for extension in registration.extensions
-            if extension.key == METADATA_SOURCE_EXTENSION_KEY
+        cls.sources = collect_extension_sources(
+            registrations, METADATA_SOURCE_EXTENSION_KEY, validate_metadata_extension
         )
 
     @classmethod
     def enabled_plugin_sources(cls):
         """按宿主配置顺序返回当前启用且已注册的元数据插件。"""
-        sources = {
-            plugin_id: (name, name_i18n, source)
-            for plugin_id, name, name_i18n, source in cls.sources
-        }
-        return tuple(
-            (plugin_id, *sources[plugin_id])
-            for plugin_id in settings.plugins.enabled
-            if plugin_id in sources
-        )
+        return filter_enabled_sources(cls.sources, settings.plugins.enabled)
 
     @classmethod
     def enabled_actor_movie_sources(cls):

@@ -10,6 +10,7 @@ from peewee import JOIN, fn
 from src.api.exception.errors import ApiError
 from src.common.service_helpers import (
     build_ordered_expressions,
+    ensure_unique_name,
     require_by_id,
     resolve_sort_expression,
 )
@@ -178,16 +179,13 @@ class MediaTagService:
 
     @classmethod
     def _ensure_name_available(cls, name: str, *, exclude_tag_id: int | None = None) -> None:
-        condition = MediaTag.name == name
-        if exclude_tag_id is not None:
-            condition &= MediaTag.id != exclude_tag_id
-        if MediaTag.get_or_none(condition) is not None:
-            raise ApiError(
-                409,
-                "media_tag_name_conflict",
-                "媒体标签名称已存在",
-                {"name": name},
-            )
+        ensure_unique_name(
+            MediaTag,
+            name,
+            exclude_id=exclude_tag_id,
+            error_code="media_tag_name_conflict",
+            error_message="媒体标签名称已存在",
+        )
 
     @classmethod
     def create_tag(cls, payload: MediaTagUpsertRequest) -> MediaTagResource:

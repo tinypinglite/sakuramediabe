@@ -1,15 +1,20 @@
-from peewee import IntegrityError, fn
-
 from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import require_by_id, validate_page
+from src.common.service_helpers import (
+    add_ordered_member,
+    count_by_owner,
+    ensure_unique_name,
+    remove_ordered_members,
+    replace_ordered_members,
+    require_by_id,
+    validate_page,
+)
 from src.model import (
     Image,
     MediaPoint,
     MomentCollection,
     MomentCollectionItem,
 )
-from src.model.base import get_database
 from src.schema.catalog.actors import ImageResource
 from src.schema.collections.moments import (
     MomentCollectionCreateRequest,
@@ -57,16 +62,13 @@ class MomentCollectionService:
 
     @classmethod
     def _ensure_name_available(cls, name: str, exclude_id: int | None = None) -> None:
-        query = MomentCollection.select().where(MomentCollection.name == name)
-        if exclude_id is not None:
-            query = query.where(MomentCollection.id != exclude_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "moment_collection_name_conflict",
-                "Moment collection name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            MomentCollection,
+            name,
+            exclude_id=exclude_id,
+            error_code="moment_collection_name_conflict",
+            error_message="Moment collection name already exists",
+        )
 
     @staticmethod
     def _items_query(collection_ids: list[int]):
@@ -83,19 +85,11 @@ class MomentCollectionService:
             .where(MomentCollectionItem.collection.in_(collection_ids))
         )
 
-    @classmethod
-    def _collection_counts(cls, collection_ids: list[int]) -> dict[int, int]:
-        if not collection_ids:
-            return {}
-        rows = (
-            MomentCollectionItem.select(
-                MomentCollectionItem.collection,
-                fn.COUNT(MomentCollectionItem.id).alias("point_count"),
-            )
-            .where(MomentCollectionItem.collection.in_(collection_ids))
-            .group_by(MomentCollectionItem.collection)
+    @staticmethod
+    def _collection_counts(collection_ids: list[int]) -> dict[int, int]:
+        return count_by_owner(
+            MomentCollectionItem, MomentCollectionItem.collection, collection_ids
         )
-        return {row.collection_id: int(row.point_count) for row in rows}
 
     @classmethod
     def _collection_covers(cls, collection_ids: list[int]) -> dict[int, ImageResource]:
@@ -253,79 +247,35 @@ class MomentCollectionService:
 
     @classmethod
     def add_point(cls, collection_id: int, point_id: int) -> None:
-        collection = cls._require_collection(collection_id)
-        point = cls._require_point(point_id)
-        if (
-            MomentCollectionItem.get_or_none(
-                MomentCollectionItem.collection == collection,
-                MomentCollectionItem.point == point,
-            )
-            is not None
-        ):
-            return
-        touched_at = utc_now_for_db()
-        try:
-            with get_database().atomic():
-                next_position = (
-                    MomentCollectionItem.select(
-                        fn.COALESCE(fn.MAX(MomentCollectionItem.position), -1)
-                    )
-                    .where(MomentCollectionItem.collection == collection)
-                    .scalar()
-                ) + 1
-                MomentCollectionItem.create(
-                    collection=collection,
-                    point=point,
-                    position=next_position,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-                collection.updated_at = touched_at
-                collection.save(only=[MomentCollection.updated_at])
-        except IntegrityError:
-            return
+        add_ordered_member(
+            MomentCollectionItem,
+            cls._require_collection(collection_id),
+            cls._require_point(point_id),
+            owner_field=MomentCollectionItem.collection,
+            member_field=MomentCollectionItem.point,
+        )
 
     @classmethod
     def remove_point(cls, collection_id: int, point_id: int) -> None:
-        collection = cls._require_collection(collection_id)
-        deleted = (
-            MomentCollectionItem.delete()
-            .where(
-                MomentCollectionItem.collection == collection,
-                MomentCollectionItem.point == point_id,
-            )
-            .execute()
+        remove_ordered_members(
+            MomentCollectionItem,
+            cls._require_collection(collection_id),
+            [point_id],
+            owner_field=MomentCollectionItem.collection,
+            member_field=MomentCollectionItem.point,
         )
-        if deleted:
-            collection.updated_at = utc_now_for_db()
-            collection.save(only=[MomentCollection.updated_at])
 
     @classmethod
     def set_points(cls, collection_id: int, point_ids: list[int]) -> None:
-        collection = cls._require_collection(collection_id)
-        ordered_ids: list[int] = []
-        seen: set[int] = set()
-        for point_id in point_ids:
-            if point_id not in seen:
-                seen.add(point_id)
-                ordered_ids.append(point_id)
-        for point_id in ordered_ids:
-            cls._require_point(point_id)
-        touched_at = utc_now_for_db()
-        with get_database().atomic():
-            MomentCollectionItem.delete().where(
-                MomentCollectionItem.collection == collection
-            ).execute()
-            for position, point_id in enumerate(ordered_ids):
-                MomentCollectionItem.create(
-                    collection=collection,
-                    point=point_id,
-                    position=position,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-            collection.updated_at = touched_at
-            collection.save(only=[MomentCollection.updated_at])
+        replace_ordered_members(
+            MomentCollectionItem,
+            cls._require_collection(collection_id),
+            point_ids,
+            owner_field=MomentCollectionItem.collection,
+            member_field=MomentCollectionItem.point,
+            member_model=MediaPoint,
+            require_member=cls._require_point,
+        )
 
     @classmethod
     def list_point_collections(cls, point_id: int) -> list[MomentCollectionSummary]:

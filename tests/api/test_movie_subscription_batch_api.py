@@ -148,3 +148,31 @@ def test_batch_subscribe_marks_matched_movies_and_reports_unknown_numbers(
     fresh = Movie.get(Movie.id == existing.id)
     assert fresh.is_subscribed is True
     assert fresh.subscribed_at is not None
+
+
+def test_batch_subscribe_excludes_blacklisted_movies_from_updated_count(
+    client, account_user
+):
+    token = _login(client, account_user.username)
+    normal = _create_movie("ABC-030", is_subscribed=False)
+    blacklisted = Movie.create(
+        movie_number="ABC-031",
+        title="blacklisted",
+        is_subscribed=False,
+        is_blacklisted=True,
+    )
+
+    response = client.post(
+        SUBSCRIPTIONS_PATH,
+        headers={"Authorization": f"Bearer {token}"},
+        json={"movie_numbers": ["ABC-030", "ABC-031"]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["requested_count"] == 2
+    assert body["updated_count"] == 1
+    assert body["skipped_count"] == 1
+    assert body["skipped"] == [{"movie_number": "ABC-031", "reason": "blacklisted"}]
+    assert Movie.get(Movie.id == normal.id).is_subscribed is True
+    assert Movie.get(Movie.id == blacklisted.id).is_subscribed is False

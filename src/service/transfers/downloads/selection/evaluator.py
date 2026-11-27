@@ -20,8 +20,6 @@ from src.schema.transfers.downloads import (
     DownloadSelectionRejectionResource,
 )
 
-MAX_SELECTION_ATTEMPTS = 5
-
 _ASCII_TERM_PATTERN = re.compile(r"^[a-z0-9 ]+$")
 
 

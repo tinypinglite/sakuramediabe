@@ -39,6 +39,7 @@ from src.schema.catalog.subtitles import MovieSubtitleListResource
 from src.schema.common.pagination import PageResponse
 from src.service.catalog import (
     MovieActorService,
+    MovieListFilter,
     MovieMetadataImportService,
     MovieMetadataRefreshService,
     MovieService,
@@ -80,7 +81,7 @@ def list_movies(
     page: int = 1,
     page_size: int = 20,
 ):
-    return MovieService.list_movies(
+    filters = MovieListFilter(
         actor_id=actor_id,
         actor_age_min=actor_age_min,
         actor_age_max=actor_age_max,
@@ -95,7 +96,6 @@ def list_movies(
         watch_status=watch_status,
         collection_type=collection_type,
         number_source=number_source,
-        sort=sort,
         director_name=parse_optional_exact_text(
             director_name, "director_name", error_code="invalid_movie_filter"
         ),
@@ -107,6 +107,10 @@ def list_movies(
         resolution=resolution,
         blacklisted=blacklisted,
         rated=rated,
+    )
+    return MovieService.list_movies(
+        filters,
+        sort=sort,
         query=query,
         page=page,
         page_size=page_size,

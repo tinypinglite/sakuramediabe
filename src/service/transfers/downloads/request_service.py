@@ -28,6 +28,7 @@ from src.schema.transfers.downloads import (
 from src.service.transfers.downloads.common import (
     download_provider,
     list_indexer_clients,
+    provider_error,
     require_client,
     require_indexer,
     resolve_preferred_client,
@@ -42,6 +43,27 @@ from src.service.transfers.downloads.resource_hash import resolve_resource_hash
 
 
 class DownloadRequestService:
+    @staticmethod
+    def _ensure_not_blacklisted(info_hash: str | None) -> None:
+        if (
+            info_hash is not None
+            and DownloadResourceBlacklist.select()
+            .where(DownloadResourceBlacklist.info_hash == info_hash)
+            .exists()
+        ):
+            raise ApiError(422, "download_source_blacklisted", "该资源已被拉黑")
+
+    @staticmethod
+    def _clear_media_replacement_pending(movie_number: str | None) -> None:
+        if not movie_number:
+            return
+        # 只有真正新建远端任务才算补库请求被受理；复用已有任务既不会重新下载，
+        # 也不会重跑导入，标记留着让调度换下一个候选。
+        Movie.update(media_replacement_pending=False).where(
+            Movie.movie_number == movie_number,
+            Movie.media_replacement_pending == True,
+        ).execute()
+
     def create_request(self, payload: DownloadRequestCreateRequest) -> DownloadRequestCreateResponse:
         client = self._resolve_client(payload)
         movie_number = validate_non_empty(
@@ -67,10 +89,7 @@ class DownloadRequestService:
         display_name = self._provider_display_name(
             movie_number, resource_suffix(resource_key)
         )
-        if DownloadResourceBlacklist.select().where(
-            DownloadResourceBlacklist.info_hash == info_hash
-        ).exists():
-            raise ApiError(422, "download_source_blacklisted", "该资源已被拉黑")
+        self._ensure_not_blacklisted(info_hash)
         record, remote_task = self._submit_source(
             client,
             movie_number=movie_number,
@@ -84,43 +103,27 @@ class DownloadRequestService:
             resource_key=resource_key,
             display_name=display_name,
         )
+        task_fields = {
+            "movie": movie_number,
+            "name": remote_task.name or display_name,
+            "state": remote_task.state,
+            "progress": remote_task.progress,
+            "completed_source_ref": remote_task.completed_source_ref,
+        }
         with get_database().atomic():
             task, created = DownloadTask.get_or_create(
                 client=client,
                 remote_id=remote_task.remote_id,
-                defaults={
-                    "movie": movie_number,
-                    "name": remote_task.name or display_name,
-                    "state": remote_task.state,
-                    "progress": remote_task.progress,
-                    "completed_source_ref": remote_task.completed_source_ref,
-                    "import_status": "pending",
-                },
+                defaults={**task_fields, "import_status": IMPORT_STATUS_PENDING},
             )
             if not created:
-                task.movie = movie_number
-                task.name = remote_task.name or display_name
-                task.state = remote_task.state
-                task.progress = remote_task.progress
-                task.completed_source_ref = remote_task.completed_source_ref
-                task.save(
-                    only=[
-                        DownloadTask.movie,
-                        DownloadTask.name,
-                        DownloadTask.state,
-                        DownloadTask.progress,
-                        DownloadTask.completed_source_ref,
-                    ]
-                )
+                for field, value in task_fields.items():
+                    setattr(task, field, value)
+                task.save(only=[getattr(DownloadTask, field) for field in task_fields])
             record.task_id = task.id
             record.save(only=[DownloadSubmissionRecord.task_id])
             if created:
-                # 只有真正新建远端任务才算补库请求被受理；复用已有任务既不会重新下载，
-                # 也不会重跑导入，标记留着让调度换下一个候选。
-                Movie.update(media_replacement_pending=False).where(
-                    Movie.movie_number == movie_number,
-                    Movie.media_replacement_pending == True,
-                ).execute()
+                self._clear_media_replacement_pending(movie_number)
         return DownloadRequestCreateResponse(
             task=DownloadTaskResource.from_model(task),
             created=created,
@@ -185,13 +188,7 @@ class DownloadRequestService:
             )
         )
 
-        if (
-            info_hash is not None
-            and DownloadResourceBlacklist.select()
-            .where(DownloadResourceBlacklist.info_hash == info_hash)
-            .exists()
-        ):
-            raise ApiError(422, "download_source_blacklisted", "该资源已被拉黑")
+        self._ensure_not_blacklisted(info_hash)
 
         existing_task_id = (
             DownloadSubmissionRecord.select(DownloadSubmissionRecord.task_id)
@@ -251,44 +248,50 @@ class DownloadRequestService:
             "progress": remote_task.progress,
             "completed_source_ref": remote_task.completed_source_ref,
         }
+        conflict_task_id: int | None = None
         with get_database().atomic():
             task = DownloadTask.get_or_none(
                 (DownloadTask.client == client)
                 & (DownloadTask.remote_id == remote_task.remote_id)
             )
             if task is not None and task.import_status != IMPORT_STATUS_PENDING:
-                record.state = "failed"
-                record.error_code = "download_task_already_imported"
-                record.save()
-                raise ApiError(
-                    409,
-                    "download_task_already_imported",
-                    "该资源已有下载任务且已进入导入流程",
-                    {"task_id": task.id},
-                )
-            if task is None:
-                task = DownloadTask.create(
-                    client=client,
-                    remote_id=remote_task.remote_id,
-                    import_status=IMPORT_STATUS_PENDING,
-                    display_name=requested_name or None,
-                    **task_fields,
-                )
-                created = True
+                conflict_task_id = task.id
             else:
-                # 重提同一资源且未填写名字时保留上一次的用户命名。
-                task_fields["display_name"] = requested_name or task.display_name
-                for field, value in task_fields.items():
-                    setattr(task, field, value)
-                task.save(only=[getattr(DownloadTask, field) for field in task_fields])
-                created = False
-            record.task_id = task.id
-            record.save(only=[DownloadSubmissionRecord.task_id])
-            if created and media_kind == "jav" and movie_number:
-                Movie.update(media_replacement_pending=False).where(
-                    Movie.movie_number == movie_number,
-                    Movie.media_replacement_pending == True,
-                ).execute()
+                if task is None:
+                    task = DownloadTask.create(
+                        client=client,
+                        remote_id=remote_task.remote_id,
+                        import_status=IMPORT_STATUS_PENDING,
+                        display_name=requested_name or None,
+                        **task_fields,
+                    )
+                    created = True
+                else:
+                    # 重提同一资源且未填写名字时保留上一次的用户命名。
+                    task_fields["display_name"] = requested_name or task.display_name
+                    for field, value in task_fields.items():
+                        setattr(task, field, value)
+                    task.save(only=[getattr(DownloadTask, field) for field in task_fields])
+                    created = False
+                record.task_id = task.id
+                record.save(only=[DownloadSubmissionRecord.task_id])
+                if created and media_kind == "jav":
+                    self._clear_media_replacement_pending(movie_number)
+        if conflict_task_id is not None:
+            record.state = "failed"
+            record.error_code = "download_task_already_imported"
+            record.save(
+                only=[
+                    DownloadSubmissionRecord.state,
+                    DownloadSubmissionRecord.error_code,
+                ]
+            )
+            raise ApiError(
+                409,
+                "download_task_already_imported",
+                "该资源已有下载任务且已进入导入流程",
+                {"task_id": conflict_task_id},
+            )
         return DownloadRequestCreateResponse(
             task=DownloadTaskResource.from_model(task),
             created=created,
@@ -342,7 +345,7 @@ class DownloadRequestService:
             )
             record.save()
             if isinstance(exc, ProviderOperationError):
-                raise self._provider_error(exc) from exc
+                raise provider_error(exc) from exc
             raise
         record.state = "submitted"
         record.remote_id = remote_task.remote_id
@@ -384,24 +387,6 @@ class DownloadRequestService:
         if name.lower().endswith(f"-{suffix}"):
             return name
         return f"{name}-{suffix}"
-
-    @staticmethod
-    def _provider_error(exc: ProviderOperationError) -> ApiError:
-        status = {
-            "invalid_config": 422,
-            "authentication_failed": 401,
-            "source_not_found": 404,
-            "task_not_managed": 409,
-            "source_blacklisted": 422,
-            "unsupported": 422,
-            "unavailable": 503,
-        }.get(exc.code, 502)
-        return ApiError(
-            status,
-            f"provider_{exc.code}",
-            exc.safe_message,
-            {"provider_key": exc.provider_key, "operation": exc.operation},
-        )
 
     @staticmethod
     def _resolve_client(payload: DownloadRequestCreateRequest):

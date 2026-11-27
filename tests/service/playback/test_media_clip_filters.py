@@ -82,3 +82,34 @@ def test_exclude_collection_filters_clips(test_db, monkeypatch, tmp_path):
 
     assert {item.clip_id for item in page.items} == {second.id, third.id}
     assert page.total == 2
+
+
+def test_list_media_clips_does_not_delete_completed_clips_missing_on_disk(
+    test_db, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(settings.media, "media_clip_root_path", str(tmp_path))
+    clip = MediaClip.create(
+        movie_number="CLIPDISK-001",
+        start_offset_seconds=0,
+        end_offset_seconds=10,
+        title="missing-on-disk",
+        file_path="CLIPDISK-001/1.mp4",
+        file_size_bytes=1234,
+        duration_seconds=10,
+    )
+    placeholder = MediaClip.create(
+        movie_number="CLIPDISK-002",
+        start_offset_seconds=0,
+        end_offset_seconds=10,
+        title="placeholder",
+        file_path="",
+        file_size_bytes=0,
+        duration_seconds=0,
+    )
+
+    page = MediaClipService.list_media_clips()
+
+    assert [item.clip_id for item in page.items] == [clip.id]
+    assert page.total == 1
+    assert MediaClip.get_or_none(MediaClip.id == clip.id) is not None
+    assert MediaClip.get_or_none(MediaClip.id == placeholder.id) is not None

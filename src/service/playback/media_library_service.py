@@ -6,7 +6,7 @@ from typing import Any
 from loguru import logger
 
 from src.api.exception.errors import ApiError
-from src.common.service_helpers import require_by_id
+from src.common.service_helpers import ensure_unique_name, require_by_id
 from src.model import DownloadClient, Media, MediaLibrary
 from src.plugins.i18n import localize_config_field, localize_provider_bundle
 from src.plugins.provider_protocol import (
@@ -28,7 +28,11 @@ from src.service.playback.operation_locks import (
 )
 from src.service.playback.provider_helpers import (
     library_handle_for,
+    mask_secret_provider_config,
+    merge_preserved_provider_config,
+    provider_error,
     require_media_provider,
+    validate_provider_config,
 )
 
 # 状态页每次打开都会查询容量，远程 provider 有网络成本，进程内短暂缓存。
@@ -70,28 +74,20 @@ class MediaLibraryService:
         except ProviderUnavailableError:
             resource.provider_config = {}
             return resource
-        secret_keys = {
-            field.key for field in bundle.library_config_fields if field.input == "secret"
-        }
-        resource.provider_config = {
-            key: value
-            for key, value in (library.provider_config or {}).items()
-            if key not in secret_keys
-        }
+        resource.provider_config = mask_secret_provider_config(
+            library.provider_config, bundle.library_config_fields
+        )
         return resource
 
     @staticmethod
     def _ensure_name_available(name: str, exclude_library_id: int | None = None) -> None:
-        query = MediaLibrary.select().where(MediaLibrary.name == name)
-        if exclude_library_id is not None:
-            query = query.where(MediaLibrary.id != exclude_library_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "media_library_name_conflict",
-                "Media library name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            MediaLibrary,
+            name,
+            exclude_id=exclude_library_id,
+            error_code="media_library_name_conflict",
+            error_message="Media library name already exists",
+        )
 
     @staticmethod
     def _submitted_config(payload_config: object) -> dict[str, Any]:
@@ -111,37 +107,16 @@ class MediaLibraryService:
         previous_library: MediaLibrary | None,
     ) -> tuple[dict[str, Any], Any]:
         fields = tuple(bundle.library_config_fields)
-        field_map = {field.key: field for field in fields}
-        unknown = sorted(set(submitted_config) - set(field_map))
-        if unknown:
-            raise ApiError(
-                422,
-                "invalid_media_library_provider_config",
-                "provider_config contains unknown fields",
-                {"fields": unknown},
-            )
-        read_only = sorted(
-            key for key in submitted_config if field_map[key].read_only
+        validated = validate_provider_config(
+            submitted_config,
+            fields,
+            error_code="invalid_media_library_provider_config",
         )
-        if read_only:
-            raise ApiError(
-                422,
-                "invalid_media_library_provider_config",
-                "provider_config contains read-only fields",
-                {"fields": read_only},
-            )
-        previous_config = (
-            dict(previous_library.provider_config or {}) if previous_library is not None else {}
+        merged = merge_preserved_provider_config(
+            validated,
+            previous_library.provider_config if previous_library is not None else None,
+            fields,
         )
-        merged = dict(submitted_config)
-        if previous_library is not None:
-            for field in fields:
-                if (
-                    field.key not in merged
-                    and (field.input == "secret" or field.read_only)
-                    and field.key in previous_config
-                ):
-                    merged[field.key] = previous_config[field.key]
         previous_handle = (
             library_handle_for(previous_library) if previous_library is not None else None
         )
@@ -151,18 +126,7 @@ class MediaLibraryService:
                 previous=previous_handle,
             )
         except ProviderOperationError as exc:
-            status_code = {
-                "source_not_found": 404,
-                "authentication_failed": 401,
-                "unavailable": 503,
-                "invalid_config": 422,
-                "unsupported": 422,
-            }[exc.code]
-            raise ApiError(
-                status_code,
-                f"provider_{exc.code}",
-                exc.safe_message,
-            ) from exc
+            raise provider_error(exc, include_details=False) from exc
         if not isinstance(prepared.provider_config, dict):
             raise ApiError(
                 502,

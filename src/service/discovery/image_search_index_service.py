@@ -3,6 +3,7 @@ from collections.abc import Sequence
 
 from loguru import logger
 
+from src.api.exception.errors import ApiError
 from src.common.image_store import read_image_bytes
 from src.common.service_helpers import emit_progress
 from src.config.config import settings
@@ -22,7 +23,7 @@ from src.service.discovery.embedding_client import (
 from src.service.discovery.image_search_index_space_service import (
     ImageSearchIndexSpaceService,
 )
-from src.service.discovery.image_search_input import normalize_image_search_query
+from src.service.discovery.image_search_service import normalize_image_search_query
 from src.service.discovery.qdrant_plot_image_store import (
     PlotImageVectorRecord,
     QdrantPlotImageStore,
@@ -287,65 +288,88 @@ class ImageSearchIndexService:
             .limit(limit)
         )
 
-    def _index_thumbnail_batch(
+    def _index_image_batch(
         self,
-        thumbnails: Sequence[MediaThumbnail],
+        items: Sequence,
         inference_batch_size: int,
+        *,
+        label: str,
+        store,
+        model,
+        record_builder,
+        record_id_getter,
+        success_status: int,
+        failed_status: int,
     ) -> tuple[int, int]:
-        records: list[ThumbnailVectorRecord] = []
+        records = []
         failed_ids: list[int] = []
-        for start in range(0, len(thumbnails), inference_batch_size):
-            batch = thumbnails[start : start + inference_batch_size]
-            valid_thumbnails: list[MediaThumbnail] = []
+        for start in range(0, len(items), inference_batch_size):
+            batch = items[start : start + inference_batch_size]
+            valid_items = []
             payloads: list[bytes] = []
-            for thumbnail in batch:
+            for item in batch:
                 try:
                     payloads.append(
                         self._normalize_image_payload(
-                            read_image_bytes(thumbnail.image.origin)
+                            read_image_bytes(item.image.origin)
                         )
                     )
                 except Exception as exc:
                     # 单张图读取/解码失败只跳过该图，不能中断整批索引。
                     logger.warning(
-                        "Image search thumbnail is unavailable thumbnail_id={} media_id={} origin={} detail={}",
-                        thumbnail.id,
-                        thumbnail.media_id,
-                        thumbnail.image.origin,
+                        "{} is unavailable id={} origin={} detail={}",
+                        label,
+                        item.id,
+                        item.image.origin,
                         exc,
                     )
-                    failed_ids.append(thumbnail.id)
+                    failed_ids.append(item.id)
                     continue
-                valid_thumbnails.append(thumbnail)
+                valid_items.append(item)
 
-            for thumbnail, vector in zip(
-                valid_thumbnails, self._embed_image_payloads(payloads)
+            for item, vector in zip(
+                valid_items, self._embed_image_payloads(payloads)
             ):
                 if vector is None:
                     logger.warning(
-                        "Embedding service rejected image search thumbnail thumbnail_id={} media_id={}",
-                        thumbnail.id,
-                        thumbnail.media_id,
+                        "Embedding service rejected {} id={}",
+                        label,
+                        item.id,
                     )
-                    failed_ids.append(thumbnail.id)
+                    failed_ids.append(item.id)
                     continue
-                records.append(
-                    ThumbnailVectorRecord(
-                        thumbnail_id=thumbnail.id,
-                        media_id=thumbnail.media_id,
-                        movie_id=thumbnail.media.movie.id,
-                        offset_seconds=thumbnail.offset,
-                        vector=[float(item) for item in vector],
-                    )
-                )
+                records.append(record_builder(item, [float(v) for v in vector]))
 
         if records:
-            self.store.upsert_records(records)
-        successful_ids = [record.thumbnail_id for record in records]
+            store.upsert_records(records)
+        successful_ids = [record_id_getter(record) for record in records]
         return self._commit_statuses(
-            MediaThumbnail,
+            model,
             successful_ids,
             failed_ids,
+            success_status=success_status,
+            failed_status=failed_status,
+        )
+
+    def _index_thumbnail_batch(
+        self,
+        thumbnails: Sequence[MediaThumbnail],
+        inference_batch_size: int,
+    ) -> tuple[int, int]:
+        return self._index_image_batch(
+            thumbnails,
+            inference_batch_size,
+            label="Image search thumbnail",
+            store=self.store,
+            model=MediaThumbnail,
+            record_builder=lambda item, vector: ThumbnailVectorRecord(
+                thumbnail_id=item.id,
+                media_id=item.media_id,
+                movie_id=item.media.movie.id,
+                offset_seconds=item.offset,
+                vector=vector,
+            ),
+            record_id_getter=lambda record: record.thumbnail_id,
             success_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
             failed_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
         )
@@ -355,58 +379,18 @@ class ImageSearchIndexService:
         plot_images: Sequence[MoviePlotImage],
         inference_batch_size: int,
     ) -> tuple[int, int]:
-        records: list[PlotImageVectorRecord] = []
-        failed_ids: list[int] = []
-        for start in range(0, len(plot_images), inference_batch_size):
-            batch = plot_images[start : start + inference_batch_size]
-            valid_plot_images: list[MoviePlotImage] = []
-            payloads: list[bytes] = []
-            for plot_image in batch:
-                try:
-                    payloads.append(
-                        self._normalize_image_payload(
-                            read_image_bytes(plot_image.image.origin)
-                        )
-                    )
-                except Exception as exc:
-                    # 单张剧情图读取/解码失败只跳过该图，不能中断整批索引。
-                    logger.warning(
-                        "Plot image is unavailable plot_image_id={} movie_id={} origin={} detail={}",
-                        plot_image.id,
-                        plot_image.movie_id,
-                        plot_image.image.origin,
-                        exc,
-                    )
-                    failed_ids.append(plot_image.id)
-                    continue
-                valid_plot_images.append(plot_image)
-
-            for plot_image, vector in zip(
-                valid_plot_images, self._embed_image_payloads(payloads)
-            ):
-                if vector is None:
-                    logger.warning(
-                        "Embedding service rejected plot image plot_image_id={} movie_id={}",
-                        plot_image.id,
-                        plot_image.movie_id,
-                    )
-                    failed_ids.append(plot_image.id)
-                    continue
-                records.append(
-                    PlotImageVectorRecord(
-                        plot_image_id=plot_image.id,
-                        movie_id=plot_image.movie_id,
-                        vector=[float(item) for item in vector],
-                    )
-                )
-
-        if records:
-            self.plot_store.upsert_records(records)
-        successful_ids = [record.plot_image_id for record in records]
-        return self._commit_statuses(
-            MoviePlotImage,
-            successful_ids,
-            failed_ids,
+        return self._index_image_batch(
+            plot_images,
+            inference_batch_size,
+            label="Plot image",
+            store=self.plot_store,
+            model=MoviePlotImage,
+            record_builder=lambda item, vector: PlotImageVectorRecord(
+                plot_image_id=item.id,
+                movie_id=item.movie_id,
+                vector=vector,
+            ),
+            record_id_getter=lambda record: record.plot_image_id,
             success_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
             failed_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
         )
@@ -485,3 +469,30 @@ class ImageSearchIndexService:
 
     def delete_media_vectors(self, media_id: int) -> None:
         self.store.delete_by_media_id(media_id)
+
+
+class ImageSearchResetService:
+    @classmethod
+    def reset(cls) -> dict[str, int]:
+        from src.service.system.optional_services import require_image_search
+        from src.service.system.task_queue_service import (
+            TaskQueueConflictError,
+            TaskQueueService,
+        )
+
+        require_image_search()
+        try:
+            task_run = TaskQueueService.enqueue(
+                task_key="image_search_index",
+                trigger_type="manual",
+                params={"reset": True},
+                conflict="raise",
+            )
+        except TaskQueueConflictError as exc:
+            raise ApiError(
+                409,
+                "image_search_reset_conflict",
+                "Image search indexing is already running or queued",
+                {"task_key": exc.task_key, "blocking_task_run_id": exc.blocking_task_run_id},
+            ) from exc
+        return {"task_run_id": int(task_run.id)}

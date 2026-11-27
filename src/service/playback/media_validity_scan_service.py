@@ -53,19 +53,57 @@ class MediaValidityScanService:
         has_thumbnail = MediaThumbnail.select(MediaThumbnail.id).where(
             MediaThumbnail.media == media.id
         ).exists()
-        return {
-            Media.thumbnail_generation_state: (
-                Media.THUMBNAIL_STATE_SUCCEEDED
-                if has_thumbnail
-                else Media.THUMBNAIL_STATE_PENDING
-            ),
-            Media.thumbnail_attempt_count: 0,
-            Media.thumbnail_deferred_count: 0,
-            Media.thumbnail_next_retry_at: None,
-            Media.thumbnail_last_error_code: None,
-            Media.thumbnail_last_error: None,
-            Media.thumbnail_terminal_at: None,
-        }
+        state = (
+            Media.THUMBNAIL_STATE_SUCCEEDED
+            if has_thumbnail
+            else Media.THUMBNAIL_STATE_PENDING
+        )
+        return Media.thumbnail_reset_values(state)
+
+    @classmethod
+    def _reconcile_media(
+        cls,
+        media: Media,
+        library_id: int,
+        managed_inventory,
+        stats: dict[str, Any],
+    ) -> None:
+        if managed_inventory is None:
+            stats["skipped_media"] += 1
+            return
+
+        stats["scanned_media"] += 1
+        managed_media_ref_key, managed_ref_keys = managed_inventory
+        try:
+            exists = managed_media_ref_key(media_ref=media.storage_ref) in managed_ref_keys
+        except (ValueError, ProviderOperationError) as exc:
+            stats["failed_media"] += 1
+            logger.warning(
+                "Media validity scan skipped invalid storage ref media_id={} library_id={} detail={}",
+                media.id,
+                library_id,
+                exc,
+            )
+            return
+
+        valid_before = bool(media.valid)
+        if valid_before == exists:
+            stats["unchanged_media"] += 1
+            return
+
+        updates: dict[str, Any] = {"valid": exists, "updated_at": utc_now_for_db()}
+        if exists:
+            updates.update(cls._revival_thumbnail_values(media))
+        updated = (
+            Media.update(**updates)
+            .where(Media.id == media.id, Media.valid == valid_before)
+            .execute()
+        )
+        if updated != 1:
+            stats["skipped_media"] += 1
+            return
+        stats["updated_media"] += 1
+        stats["revived_media" if exists else "invalidated_media"] += 1
 
     @classmethod
     def scan_media_validity(cls, *, reporter) -> dict[str, Any]:
@@ -142,46 +180,8 @@ class MediaValidityScanService:
 
                     for media in media_items:
                         completed += 1
-                        if managed_inventory is None:
-                            stats["skipped_media"] += 1
-                            emit_progress(completed)
-                            continue
-
-                        stats["scanned_media"] += 1
-                        try:
-                            managed_media_ref_key, managed_ref_keys = managed_inventory
-                            exists = managed_media_ref_key(media_ref=media.storage_ref) in managed_ref_keys
-                        except (ValueError, ProviderOperationError) as exc:
-                            stats["failed_media"] += 1
-                            logger.warning(
-                                "Media validity scan skipped invalid storage ref media_id={} library_id={} detail={}",
-                                media.id,
-                                library.id,
-                                exc,
-                            )
-                        else:
-                            valid_before = bool(media.valid)
-                            if valid_before == exists:
-                                stats["unchanged_media"] += 1
-                            else:
-                                updates = {Media.valid: exists, Media.updated_at: utc_now_for_db()}
-                                if exists:
-                                    updates.update(cls._revival_thumbnail_values(media))
-                                updated = (
-                                    Media.update(updates)
-                                    .where(Media.id == media.id, Media.valid == valid_before)
-                                    .execute()
-                                )
-                                if updated != 1:
-                                    stats["skipped_media"] += 1
-                                else:
-                                    stats["updated_media"] += 1
-                                    if exists:
-                                        stats["revived_media"] += 1
-                                    else:
-                                        stats["invalidated_media"] += 1
+                        cls._reconcile_media(media, library.id, managed_inventory, stats)
                         emit_progress(completed)
-
             except MediaOperationBusy:
                 skipped = cls._library_media_query(library, max_media_id).count()
                 stats["skipped_media"] += skipped

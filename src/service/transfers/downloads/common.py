@@ -17,20 +17,15 @@ from src.model import (
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     DownloadClientHandle,
-    LibraryHandle,
     ProviderOperationError,
     ProviderUnavailableError,
     RemoteDownloadTask,
 )
-
-
-def library_handle_for(library: MediaLibrary) -> LibraryHandle:
-    return LibraryHandle(
-        library_id=library.id,
-        provider_key=library.provider_key,
-        provider_config=deepcopy(library.provider_config or {}),
-        account_key=library.account_key,
-    )
+from src.service.playback.provider_helpers import (
+    library_handle_for,
+    provider_error,
+    require_media_provider,
+)
 
 DOWNLOAD_STATES = {"queued", "downloading", "completed", "failed"}
 DOWNLOAD_COMPLETE_STATES = {"completed"}
@@ -75,15 +70,7 @@ def require_task(task_id: int) -> DownloadTask:
 
 
 def library_provider(library: MediaLibrary):
-    try:
-        return MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
-    except ProviderUnavailableError as exc:
-        raise ApiError(
-            503,
-            "provider_not_installed",
-            "媒体提供方未安装",
-            {"provider_key": library.provider_key},
-        ) from exc
+    return require_media_provider(library.provider_key)
 
 
 def download_client_handle(client: DownloadClient) -> DownloadClientHandle:
@@ -108,24 +95,6 @@ def download_provider(client: DownloadClient):
         ) from exc
     except ProviderOperationError as exc:
         raise provider_error(exc) from exc
-
-
-def provider_error(exc: ProviderOperationError, *, operation: str | None = None) -> ApiError:
-    status_code = {
-        "invalid_config": 422,
-        "authentication_failed": 401,
-        "source_not_found": 404,
-        "task_not_managed": 409,
-        "source_blacklisted": 422,
-        "unsupported": 422,
-        "unavailable": 503,
-    }.get(exc.code, 502)
-    return ApiError(
-        status_code,
-        f"provider_{exc.code}",
-        exc.safe_message,
-        {"provider_key": exc.provider_key, "operation": operation or exc.operation},
-    )
 
 
 def validate_non_empty(value: str, code: str, message: str) -> str:

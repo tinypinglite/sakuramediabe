@@ -75,6 +75,20 @@ class Media(TimestampedMixin, BaseModel):
     # 强制重置换掉坏图后置真：跳过同 hash 收养，等一次真实生成成功后再恢复。
     thumbnail_adoption_blocked = peewee.BooleanField(default=False)
 
+    @classmethod
+    def thumbnail_reset_values(cls, state: str, **extra) -> dict:
+        """构造重置缩略图生成状态与错误计数的公共更新字典。"""
+        return {
+            "thumbnail_generation_state": state,
+            "thumbnail_attempt_count": 0,
+            "thumbnail_deferred_count": 0,
+            "thumbnail_next_retry_at": None,
+            "thumbnail_last_error_code": None,
+            "thumbnail_last_error": None,
+            "thumbnail_terminal_at": None,
+            **extra,
+        }
+
     def save(self, *args, **kwargs):
         # 恰好其一不变量：一条 Media 必须归属 movie(JAV) 或 video_item(非 JAV) 之一，
         # 不能两者都空或都非空。读外键原始列值判断，不触发关联加载。

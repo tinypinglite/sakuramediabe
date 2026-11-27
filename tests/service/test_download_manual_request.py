@@ -378,3 +378,34 @@ def test_import_ignores_collection_deleted_before_execution(test_db, monkeypatch
 
     assert result.imported_count == 0
     assert result.failed_count == 0
+
+
+def test_manual_request_persists_failed_record_when_remote_task_already_imported(
+    manual_context,
+):
+    task = DownloadTask.create(
+        client=manual_context.client,
+        remote_id=HASH,
+        name="already-imported",
+        state="completed",
+        progress=1.0,
+        completed_source_ref={"path": "done"},
+        import_status="completed",
+        media_kind="jav",
+        movie="ABC-123",
+    )
+
+    with pytest.raises(ApiError) as error:
+        DownloadRequestService().create_manual_request(
+            client_id=manual_context.client.id,
+            media_kind="jav",
+            source_uri=f"magnet:?xt=urn:btih:{HASH}",
+            movie_number="ABC-123",
+        )
+
+    assert error.value.status_code == 409
+    assert error.value.code == "download_task_already_imported"
+    assert error.value.details == {"task_id": task.id}
+    record = DownloadSubmissionRecord.select().order_by(DownloadSubmissionRecord.id.desc()).get()
+    assert record.state == "failed"
+    assert record.error_code == "download_task_already_imported"

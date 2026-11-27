@@ -23,7 +23,10 @@ def create_new_media_reminder(
     if not unique_items:
         return None
 
-    related_resource_id = unique_items[0].get("movie_id")
+    first_item = unique_items[0]
+    related_resource_id = first_item.get("movie_id")
+    if related_resource_id is None:
+        related_resource_id = first_item.get("id")
     draft = NotificationDraft(
         category="reminder",
         title=translate("notifications.new_media.title"),

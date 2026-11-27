@@ -1,13 +1,19 @@
 """视频合集（VideoCollection）service：合集增删改查、成员管理与顺序维护。"""
 
-from datetime import datetime
-
 from peewee import JOIN, IntegrityError, fn
 
 from src.api.exception.errors import ApiError
 from src.common import build_signed_media_url
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import count_by_owner, require_by_id, validate_page
+from src.common.service_helpers import (
+    add_ordered_member,
+    count_by_owner,
+    ensure_unique_name,
+    remove_ordered_members,
+    replace_ordered_members,
+    require_by_id,
+    validate_page,
+)
 from src.model import (
     Image,
     MediaLibrary,
@@ -15,7 +21,6 @@ from src.model import (
     VideoCollectionItem,
     VideoItem,
 )
-from src.model.base import get_database
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderUnavailableError,
@@ -48,44 +53,21 @@ class VideoCollectionService:
 
     @classmethod
     def _ensure_name_available(cls, name: str, exclude_id: int | None = None) -> None:
-        query = VideoCollection.select().where(VideoCollection.name == name)
-        if exclude_id is not None:
-            query = query.where(VideoCollection.id != exclude_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "video_collection_name_conflict",
-                "Video collection name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            VideoCollection,
+            name,
+            exclude_id=exclude_id,
+            error_code="video_collection_name_conflict",
+            error_message="Video collection name already exists",
+        )
 
     @staticmethod
     def _item_counts(collection_ids: list[int]) -> dict[int, int]:
         return count_by_owner(VideoCollectionItem, VideoCollectionItem.collection, collection_ids)
 
     @staticmethod
-    def _collection_cover(collection_id: int) -> ImageResource | None:
-        """合集封面取按 position 排在最前的视频封面。"""
-        first_item = (
-            VideoCollectionItem.select(VideoCollectionItem, VideoItem, Image)
-            .join(VideoItem)
-            .join(Image, JOIN.LEFT_OUTER, on=(VideoItem.cover_image == Image.id))
-            .where(VideoCollectionItem.collection == collection_id)
-            .order_by(VideoCollectionItem.position.asc(), VideoCollectionItem.id.asc())
-            .first()
-        )
-        if first_item is None or first_item.video_item.cover_image_id is None:
-            return None
-        return ImageResource.from_attributes_model(first_item.video_item.cover_image)
-
-    @staticmethod
     def _collection_covers(collection_ids: list[int]) -> dict[int, ImageResource]:
-        """批量取各合集封面：每个合集按 position/id 最前的成员，单条 DISTINCT ON 查询。
-
-        列表页逐合集查封面是 N+1（合集上千时一次请求打上千条 SQL）；这里合并成
-        一条查询，取「排在最前的成员」的封面，与单合集路径 `_collection_cover`
-        语义一致（最前成员无封面时该合集无封面）。
-        """
+        """批量取各合集封面：每个合集按 position/id 最前的成员，单条 DISTINCT ON 查询。"""
         if not collection_ids:
             return {}
         first_items = (
@@ -109,11 +91,6 @@ class VideoCollectionService:
             )
         return covers
 
-    @staticmethod
-    def _touch_collection(collection: VideoCollection, touched_at: datetime) -> None:
-        collection.updated_at = touched_at
-        collection.save(only=[VideoCollection.updated_at])
-
     @classmethod
     def list_collections(cls) -> list[VideoCollectionResource]:
         collections = list(
@@ -136,12 +113,11 @@ class VideoCollectionService:
     @classmethod
     def get_collection(cls, collection_id: int) -> VideoCollectionResource:
         collection = cls._require_collection(collection_id)
-        counts = cls._item_counts([collection.id])
-        item_count = counts.get(collection.id, 0)
+        item_count = cls._item_counts([collection.id]).get(collection.id, 0)
         return VideoCollectionResource.from_collection(
             collection,
             item_count=item_count,
-            cover_image=cls._collection_cover(collection.id) if item_count else None,
+            cover_image=cls._collection_covers([collection.id]).get(collection.id) if item_count else None,
         )
 
     @classmethod
@@ -322,84 +298,35 @@ class VideoCollectionService:
         return items
 
     @classmethod
-    def _next_position(cls, collection: VideoCollection) -> int:
-        current_max = (
-            VideoCollectionItem.select(fn.MAX(VideoCollectionItem.position))
-            .where(VideoCollectionItem.collection == collection)
-            .scalar()
-        )
-        return (current_max if current_max is not None else -1) + 1
-
-    @classmethod
     def add_video(cls, collection_id: int, video_item_id: int) -> None:
-        collection = cls._require_collection(collection_id)
-        video = cls._require_video(video_item_id)
-        existing = VideoCollectionItem.get_or_none(
-            VideoCollectionItem.collection == collection,
-            VideoCollectionItem.video_item == video,
+        add_ordered_member(
+            VideoCollectionItem,
+            cls._require_collection(collection_id),
+            cls._require_video(video_item_id),
+            owner_field=VideoCollectionItem.collection,
+            member_field=VideoCollectionItem.video_item,
         )
-        if existing is not None:
-            return
-        touched_at = utc_now_for_db()
-        # 位置计算与插入纳入同一事务，避免并发追加时 _next_position 读到陈旧 MAX。
-        try:
-            with get_database().atomic():
-                VideoCollectionItem.create(
-                    collection=collection,
-                    video_item=video,
-                    position=cls._next_position(collection),
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-                cls._touch_collection(collection, touched_at)
-        except IntegrityError:
-            # 与上方去重判断并发：该视频已被加入（唯一约束 (collection, video_item) 命中），幂等返回。
-            return
 
     @classmethod
     def remove_videos(cls, collection_id: int, video_ids: list[int]) -> None:
         """按视频 id 批量移除合集成员；不是成员的静默跳过。"""
-        collection = cls._require_collection(collection_id)
-        normalized = list(dict.fromkeys(video_ids))
-        if not normalized:
-            return
-        with get_database().atomic():
-            deleted = (
-                VideoCollectionItem.delete()
-                .where(
-                    VideoCollectionItem.collection == collection,
-                    VideoCollectionItem.video_item.in_(normalized),
-                )
-                .execute()
-            )
-            if deleted:
-                cls._touch_collection(collection, utc_now_for_db())
+        remove_ordered_members(
+            VideoCollectionItem,
+            cls._require_collection(collection_id),
+            video_ids,
+            owner_field=VideoCollectionItem.collection,
+            member_field=VideoCollectionItem.video_item,
+        )
 
     @classmethod
     def set_videos(cls, collection_id: int, video_item_ids: list[int]) -> None:
         """幂等地把合集成员设置为给定有序列表，既覆盖重排也覆盖批量设置成员。"""
-        collection = cls._require_collection(collection_id)
-        # 去重保序：同一视频在合集内只出现一次，以首次出现的位置为准。
-        ordered_ids: list[int] = []
-        seen: set[int] = set()
-        for video_item_id in video_item_ids:
-            if video_item_id not in seen:
-                seen.add(video_item_id)
-                ordered_ids.append(video_item_id)
-        for video_item_id in ordered_ids:
-            cls._require_video(video_item_id)
-
-        touched_at = utc_now_for_db()
-        with get_database().atomic():
-            VideoCollectionItem.delete().where(
-                VideoCollectionItem.collection == collection
-            ).execute()
-            for position, video_item_id in enumerate(ordered_ids):
-                VideoCollectionItem.create(
-                    collection=collection,
-                    video_item=video_item_id,
-                    position=position,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-            cls._touch_collection(collection, touched_at)
+        replace_ordered_members(
+            VideoCollectionItem,
+            cls._require_collection(collection_id),
+            video_item_ids,
+            owner_field=VideoCollectionItem.collection,
+            member_field=VideoCollectionItem.video_item,
+            member_model=VideoItem,
+            require_member=cls._require_video,
+        )

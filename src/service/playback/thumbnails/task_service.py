@@ -30,8 +30,28 @@ from src.service.playback.operation_locks import (
 from src.service.playback.provider_helpers import media_handle_for
 from src.service.playback.thumbnails.adoption import ThumbnailAdoptionService
 from src.service.playback.thumbnails.artifacts import ThumbnailArtifactService
-from src.service.playback.thumbnails.contracts import ThumbnailDeferred
 from src.service.playback.thumbnails.progress import ThumbnailTaskProgress
+
+
+class ThumbnailDeferred(RuntimeError):
+    """媒体源暂未就绪；必须带有限次退避策略，不能无限 pending。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "thumbnail_source_deferred",
+        max_deferred_attempts: int,
+        deferred_backoff_base_seconds: int,
+    ) -> None:
+        if max_deferred_attempts <= 0:
+            raise ValueError("max_deferred_attempts_must_be_positive")
+        if deferred_backoff_base_seconds <= 0:
+            raise ValueError("deferred_backoff_base_seconds_must_be_positive")
+        super().__init__(message)
+        self.error_code = error_code
+        self.max_deferred_attempts = max_deferred_attempts
+        self.deferred_backoff_base_seconds = deferred_backoff_base_seconds
 
 
 @dataclass(frozen=True)
@@ -167,14 +187,10 @@ class MediaThumbnailTaskService:
     def reset_terminal_media(cls, media_ids: list[int]) -> int:
         ensure_database_ready()
         return Media.update(
-            thumbnail_generation_state=Media.THUMBNAIL_STATE_PENDING,
-            thumbnail_attempt_count=0,
-            thumbnail_deferred_count=0,
-            thumbnail_next_retry_at=None,
-            thumbnail_last_error_code=None,
-            thumbnail_last_error=None,
-            thumbnail_terminal_at=None,
-            updated_at=utc_now_for_db(),
+            **Media.thumbnail_reset_values(
+                Media.THUMBNAIL_STATE_PENDING,
+                updated_at=utc_now_for_db(),
+            )
         ).where(
             Media.id.in_(media_ids),
             Media.valid == True,

@@ -78,7 +78,7 @@ from src.service.playback.operation_locks import (
     MOVIE_MEDIA_LOCK,
     media_operation_lock,
 )
-from src.service.playback.provider_helpers import media_handle_for
+from src.service.playback.provider_helpers import media_handle_for, provider_error
 from src.service.playback.search_filters import keyword_conditions
 from src.service.playback.thumbnails.adoption import ThumbnailAdoptionService
 from src.service.system.optional_services import image_search_enabled
@@ -175,53 +175,64 @@ class MediaService:
         )
 
     @staticmethod
+    def _media_owner_display(
+        media: Media,
+    ) -> tuple[
+        Literal["jav", "video"],
+        str | None,
+        int | None,
+        str | None,
+        ImageResource | None,
+        ImageResource | None,
+        int | None,
+    ]:
+        """按归属提取媒体展示字段：JAV 走影片封面与热度，非 JAV 回退 VideoItem。"""
+        if media.movie_number:
+            movie = media.movie
+            return (
+                "jav",
+                movie.movie_number,
+                None,
+                movie.title,
+                ImageResource.from_attributes_model(movie.cover_image)
+                if movie.cover_image_id is not None
+                else None,
+                ImageResource.from_attributes_model(movie.thin_cover_image)
+                if movie.thin_cover_image_id is not None
+                else None,
+                movie.heat,
+            )
+        video_item = media.video_item if media.video_item_id else None
+        return (
+            "video",
+            None,
+            media.video_item_id,
+            video_item.title if video_item is not None else None,
+            ImageResource.from_attributes_model(video_item.cover_image)
+            if video_item is not None and video_item.cover_image_id is not None
+            else None,
+            None,
+            None,
+        )
+
+    @classmethod
     def _to_media_list_item_resource(
+        cls,
         media: Media,
         tags=None,
         collections=None,
     ) -> MediaListItemResource:
-        # 按归属拆分：JAV 媒体展示番号、影片封面与热度，非 JAV 媒体回退到 VideoItem 标题。
-        if media.movie_number:
-            movie = media.movie
-            return MediaListItemResource(
-                id=media.id,
-                kind="jav",
-                movie_number=movie.movie_number,
-                title=movie.title,
-                cover_image=ImageResource.from_attributes_model(movie.cover_image)
-                if movie.cover_image_id is not None
-                else None,
-                thin_cover_image=ImageResource.from_attributes_model(movie.thin_cover_image)
-                if movie.thin_cover_image_id is not None
-                else None,
-                library_id=media.library_id,
-                library_name=media.library.name if media.library_id is not None else None,
-                file_name=media.file_name,
-                file_size_bytes=media.file_size_bytes,
-                duration_seconds=media.duration_seconds,
-                resolution=media.resolution,
-                video_info=media.video_info,
-                valid=media.valid,
-                thumbnail_generation_state=media.thumbnail_generation_state,
-                thumbnail_last_error_code=media.thumbnail_last_error_code,
-                heat=movie.heat,
-                collections=collections or [],
-                tags=tags or [],
-                is_media_tags_manually_managed=(
-                    media.is_media_tags_manually_managed
-                ),
-                created_at=media.created_at,
-                updated_at=media.updated_at,
-            )
-        video_item = media.video_item if media.video_item_id else None
+        kind, movie_number, video_item_id, title, cover_image, thin_cover_image, heat = (
+            cls._media_owner_display(media)
+        )
         return MediaListItemResource(
             id=media.id,
-            kind="video",
-            video_item_id=media.video_item_id,
-            title=video_item.title if video_item is not None else None,
-            cover_image=ImageResource.from_attributes_model(video_item.cover_image)
-            if video_item is not None and video_item.cover_image_id is not None
-            else None,
+            kind=kind,
+            movie_number=movie_number,
+            video_item_id=video_item_id,
+            title=title,
+            cover_image=cover_image,
+            thin_cover_image=thin_cover_image,
             library_id=media.library_id,
             library_name=media.library.name if media.library_id is not None else None,
             file_name=media.file_name,
@@ -232,7 +243,7 @@ class MediaService:
             valid=media.valid,
             thumbnail_generation_state=media.thumbnail_generation_state,
             thumbnail_last_error_code=media.thumbnail_last_error_code,
-            heat=None,
+            heat=heat,
             collections=collections or [],
             tags=tags or [],
             is_media_tags_manually_managed=media.is_media_tags_manually_managed,
@@ -707,7 +718,6 @@ class MediaService:
         return cls._to_media_point_resource(point), True
 
     @classmethod
-    @classmethod
     def delete_point_by_id(cls, point_id: int) -> None:
         with get_database().atomic():
             point = require_by_id(MediaPoint, point_id, "media_point")
@@ -779,6 +789,25 @@ class MediaService:
                     migration_excluded_media_ids=migration_excluded_media_ids,
                 )
 
+    @staticmethod
+    def _collect_unused_image_paths(image_ids: Sequence[int]) -> set[str]:
+        if not image_ids:
+            return set()
+        obsolete_paths: set[str] = set()
+        for image in Image.select().where(Image.id.in_(image_ids)):
+            obsolete_paths |= ImageCleanupService.delete_image_record_if_unused(image)
+        return obsolete_paths
+
+    @staticmethod
+    def _delete_media_vectors_best_effort(media: Media) -> None:
+        # 仅 JAV 媒体缩略图会进向量库；非 JAV 缩略图落 SKIPPED 从不入库，跳过空删省一次远端往返。
+        if not media.movie_number or not image_search_enabled():
+            return
+        try:
+            get_qdrant_thumbnail_store().delete_by_media_id(media.id)
+        except Exception as exc:
+            logger.warning("Delete media vectors failed media_id={} detail={}", media.id, exc)
+
     @classmethod
     def _delete_media_record(
         cls,
@@ -801,27 +830,15 @@ class MediaService:
                     "媒体提供方未安装",
                 ) from exc
             except ProviderOperationError as exc:
-                if exc.code == "source_not_found":
-                    # Provider 已确认来源不存在，宿主记录已无对应远端对象，继续清理本地元数据。
-                    pass
-                else:
-                    status_code = {
-                        "authentication_failed": 401,
-                        "unavailable": 503,
-                        "invalid_config": 422,
-                        "unsupported": 422,
-                    }[exc.code]
-                    raise ApiError(
-                        status_code,
-                        f"provider_{exc.code}",
-                        exc.safe_message,
-                    ) from exc
-        thumbnails = list(
-            MediaThumbnail.select(MediaThumbnail, Image)
-            .join(Image)
+                if exc.code != "source_not_found":
+                    # Provider 已确认来源不存在时，继续清理本地元数据；其余错误统一映射。
+                    raise provider_error(exc, include_details=False) from exc
+        thumbnail_image_ids = [
+            image_id
+            for (image_id,) in MediaThumbnail.select(MediaThumbnail.image_id)
             .where(MediaThumbnail.media == media)
-        )
-        thumbnail_image_ids = [thumbnail.image_id for thumbnail in thumbnails]
+            .tuples()
+        ]
         obsolete_image_paths: set[str] = set()
         migration_result: MediaStateMigrationResult | None = None
 
@@ -858,9 +875,7 @@ class MediaService:
                     [movie_id], media_replacement=True
                 )
 
-            for image_id in thumbnail_image_ids:
-                image = Image.get_or_none(Image.id == image_id)
-                obsolete_image_paths |= ImageCleanupService.delete_image_record_if_unused(image)
+            obsolete_image_paths |= cls._collect_unused_image_paths(thumbnail_image_ids)
 
         ImageCleanupService.delete_obsolete_image_files(obsolete_image_paths)
 
@@ -876,12 +891,7 @@ class MediaService:
                 migration_result.points_skipped_out_of_range,
             )
 
-        # 仅 JAV 媒体缩略图会进向量库；非 JAV 缩略图落 SKIPPED 从不入库，跳过空删省一次远端往返。
-        if media.movie_number and image_search_enabled():
-            try:
-                get_qdrant_thumbnail_store().delete_by_media_id(media.id)
-            except Exception as exc:
-                logger.warning("Delete media vectors failed media_id={} detail={}", media.id, exc)
+        cls._delete_media_vectors_best_effort(media)
 
     @classmethod
     def force_reset_media_thumbnails(cls, media_ids: list[int]) -> int:
@@ -909,34 +919,19 @@ class MediaService:
                         MediaThumbnail.media == media.id
                     ).execute()
                     Media.update(
-                        thumbnail_generation_state=Media.THUMBNAIL_STATE_PENDING,
-                        thumbnail_attempt_count=0,
-                        thumbnail_deferred_count=0,
-                        thumbnail_next_retry_at=None,
-                        thumbnail_last_error_code=None,
-                        thumbnail_last_error=None,
-                        thumbnail_terminal_at=None,
-                        # 显式重置要求真实重生成，本次不被同 hash 收养劫持。
-                        thumbnail_adoption_blocked=True,
-                        updated_at=utc_now_for_db(),
+                        **Media.thumbnail_reset_values(
+                            Media.THUMBNAIL_STATE_PENDING,
+                            # 显式重置要求真实重生成，本次不被同 hash 收养劫持。
+                            thumbnail_adoption_blocked=True,
+                            updated_at=utc_now_for_db(),
+                        )
                     ).where(Media.id == media.id).execute()
-
-                    obsolete_image_paths: set[str] = set()
-                    for image_id in thumbnail_image_ids:
-                        image = Image.get_or_none(Image.id == image_id)
-                        obsolete_image_paths |= ImageCleanupService.delete_image_record_if_unused(image)
+                    obsolete_image_paths = cls._collect_unused_image_paths(
+                        thumbnail_image_ids
+                    )
 
                 ImageCleanupService.delete_obsolete_image_files(obsolete_image_paths)
-
-                if media.movie_number and image_search_enabled():
-                    try:
-                        get_qdrant_thumbnail_store().delete_by_media_id(media.id)
-                    except Exception as exc:
-                        logger.warning(
-                            "Delete media vectors failed media_id={} detail={}",
-                            media.id,
-                            exc,
-                        )
+                cls._delete_media_vectors_best_effort(media)
                 reset_count += 1
         return reset_count
 
@@ -945,35 +940,18 @@ class MediaService:
         cls._require_media(media_id)
         return MediaThumbnailService.list_media_thumbnails(media_id)
 
-    @staticmethod
-    def _to_invalid_media_resource(media: Media) -> InvalidMediaResource:
-        # 按归属拆分：JAV 媒体展示番号与影片封面，非 JAV 媒体回退到 VideoItem 标题。
-        if media.movie_number:
-            movie = media.movie
-            return InvalidMediaResource(
-                id=media.id,
-                movie_number=movie.movie_number,
-                movie_title=movie.title,
-                cover_image=ImageResource.from_attributes_model(movie.cover_image)
-                if movie.cover_image_id is not None
-                else None,
-                thin_cover_image=ImageResource.from_attributes_model(movie.thin_cover_image)
-                if movie.thin_cover_image_id is not None
-                else None,
-                file_name=media.file_name,
-                library_id=media.library_id,
-                library_name=media.library.name if media.library_id is not None else None,
-                file_size_bytes=media.file_size_bytes,
-                updated_at=media.updated_at,
-            )
-        video_item = media.video_item if media.video_item_id else None
+    @classmethod
+    def _to_invalid_media_resource(cls, media: Media) -> InvalidMediaResource:
+        _kind, movie_number, video_item_id, title, cover_image, thin_cover_image, _heat = (
+            cls._media_owner_display(media)
+        )
         return InvalidMediaResource(
             id=media.id,
-            video_item_id=media.video_item_id,
-            movie_title=video_item.title if video_item is not None else None,
-            cover_image=ImageResource.from_attributes_model(video_item.cover_image)
-            if video_item is not None and video_item.cover_image_id is not None
-            else None,
+            movie_number=movie_number,
+            video_item_id=video_item_id,
+            movie_title=title,
+            cover_image=cover_image,
+            thin_cover_image=thin_cover_image,
             file_name=media.file_name,
             library_id=media.library_id,
             library_name=media.library.name if media.library_id is not None else None,
@@ -990,31 +968,7 @@ class MediaService:
         search: str | None = None,
     ) -> PageResponse[InvalidMediaResource]:
         validate_page(page, page_size, error_code="invalid_media_filter")
-        # 非 JAV 媒体没有 movie，Movie 改为 LEFT OUTER，并补 VideoItem 兜底标题。
-        base_query = Media.select(Media, Movie, VideoItem).join(
-            Movie,
-            peewee.JOIN.LEFT_OUTER,
-            on=(Media.movie == Movie.movie_number),
-        )
-        # 失效媒体卡片需要展示影片横版与竖版封面，沿用影片卡片的关联加载逻辑。
-        base_query, _thin_cover_alias = with_movie_card_relations(base_query)
-        # 非 JAV 失效媒体封面来自 VideoItem.cover_image，用别名再 LEFT JOIN 一张 Image 预加载，
-        # 避免 _to_invalid_media_resource 逐行懒加载 video_item.cover_image（N+1）。
-        video_cover_alias = Image.alias()
-        base_query = (
-            base_query.select_extend(MediaLibrary, video_cover_alias)
-            .switch(Media)
-            .join(VideoItem, peewee.JOIN.LEFT_OUTER)
-            .join(
-                video_cover_alias,
-                peewee.JOIN.LEFT_OUTER,
-                on=(VideoItem.cover_image == video_cover_alias.id),
-                attr="cover_image",
-            )
-            .switch(Media)
-            .join(MediaLibrary, peewee.JOIN.LEFT_OUTER)
-            .where(Media.valid == False)
-        )
+        base_query = cls._media_list_query().where(Media.valid == False)
         normalized = (search or "").strip()
         if normalized:
             base_query = base_query.where(

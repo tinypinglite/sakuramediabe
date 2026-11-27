@@ -98,13 +98,10 @@ class MediaMetadataProbeService:
                 return str(long_name)
         for candidate in (
             getattr(stream, "codec_long_name", None),
-            getattr(codec_context, "codec", None),
+            getattr(codec_context, "long_name", None),
         ):
-            if candidate is None:
-                continue
-            long_name = getattr(candidate, "long_name", None)
-            if long_name:
-                return str(long_name)
+            if candidate:
+                return str(candidate)
         return None
 
     @classmethod

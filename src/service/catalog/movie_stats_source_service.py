@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.config.config import settings
 from src.i18n import SUPPORTED_LANGUAGES, translate
+from src.plugins.extensions import collect_extension_sources, filter_enabled_sources
 from src.plugins.extensions.stats import (
     STATS_SOURCE_EXTENSION_KEY,
     PluginMovieStatsField,
@@ -32,71 +33,44 @@ class MovieStatsSourceService:
 
     @classmethod
     def register(cls, registrations):
-        cls.sources = tuple(
-            (
-                registration.plugin_id,
-                registration.display_name,
-                registration.display_name_i18n,
-                validate_stats_extension(
-                    plugin_id=registration.plugin_id, extension=extension
-                ),
-            )
-            for registration in registrations
-            for extension in registration.extensions
-            if extension.key == STATS_SOURCE_EXTENSION_KEY
+        cls.sources = collect_extension_sources(
+            registrations, STATS_SOURCE_EXTENSION_KEY, validate_stats_extension
         )
 
     @classmethod
     def enabled_sources(cls):
-        sources = {
-            plugin_id: (name, name_i18n, source)
-            for plugin_id, name, name_i18n, source in cls.sources
-        }
-        return tuple(
-            (plugin_id, *sources[plugin_id])
-            for plugin_id in settings.plugins.enabled
-            if plugin_id in sources
-        )
+        return filter_enabled_sources(cls.sources, settings.plugins.enabled)
 
     @classmethod
-    def bound_source(cls) -> tuple[str, PluginMovieStatsSource]:
+    def _bound_entry(cls):
         plugin_id = settings.plugins.stats_source
         if not plugin_id:
             raise MovieStatsSourceUnavailable("未绑定互动数来源")
         entry = next(
-            (
-                source
-                for current_id, _name, _name_i18n, source in cls.enabled_sources()
-                if current_id == plugin_id
-            ),
+            (item for item in cls.enabled_sources() if item[0] == plugin_id),
             None,
         )
         if entry is None:
             raise MovieStatsSourceUnavailable(
                 f"绑定的互动数来源不可用: {plugin_id}"
             )
-        return plugin_id, entry
+        return entry
+
+    @classmethod
+    def bound_source(cls) -> tuple[str, PluginMovieStatsSource]:
+        plugin_id, _name, _name_i18n, source = cls._bound_entry()
+        return plugin_id, source
 
     @classmethod
     def describe_bound_source(cls) -> dict | None:
         try:
-            plugin_id, source = cls.bound_source()
+            plugin_id, name, name_i18n, source = cls._bound_entry()
         except MovieStatsSourceUnavailable:
-            return None
-        entry = next(
-            (
-                (name, name_i18n)
-                for current_id, name, name_i18n, _source in cls.enabled_sources()
-                if current_id == plugin_id
-            ),
-            None,
-        )
-        if entry is None:
             return None
         return {
             "plugin_id": plugin_id,
-            "display_name": entry[0],
-            "display_name_i18n": entry[1],
+            "display_name": name,
+            "display_name_i18n": name_i18n,
             "heat_version": source.heat_version,
             "fields": source.fields,
         }

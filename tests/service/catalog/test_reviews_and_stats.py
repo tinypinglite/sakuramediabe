@@ -10,7 +10,7 @@ from src.service.catalog.movie_review_source_service import (
     MovieReviewSourceService,
     MovieReviewsUnavailable,
 )
-from src.service.catalog.movie_stats_service import MovieStatsService
+from src.service.catalog.movie_stats_sync_service import MovieStatsService
 
 
 def _install_review_sources(monkeypatch, sources):

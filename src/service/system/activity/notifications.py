@@ -14,11 +14,11 @@ from src.schema.system.activity import (
     NotificationResource,
     NotificationUpdateResponse,
 )
-from src.service.system.activity.filters import (
+from src.service.system.activity.task_text import (
+    has_failed_summary,
     normalize_allowed_filter,
+    resolve_task_name,
 )
-from src.service.system.activity.task_summary import has_failed_summary
-from src.service.system.activity.task_text import resolve_task_name
 from src.service.system.language_service import language_scope_if_needed
 
 ALLOWED_NOTIFICATION_CATEGORIES = {"reminder", "info", "warning", "error"}

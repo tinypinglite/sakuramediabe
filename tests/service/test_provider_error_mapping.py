@@ -1,27 +1,13 @@
 import pytest
 
 from src.plugins.provider_protocol import ProviderOperationError
-from src.service.transfers.downloads.client_config_service import (
-    _provider_error as client_error,
+from src.service.playback.provider_helpers import provider_error
+from src.service.transfers.downloads.common import (
+    provider_error as downloads_provider_error,
 )
-from src.service.transfers.downloads.common import provider_error
-from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.downloads.sync_service import DownloadSyncService
-from src.service.transfers.downloads.task_service import DownloadTaskService
-from src.service.transfers.imports.import_service import MediaImportService
 
 
-@pytest.mark.parametrize(
-    "mapper",
-    [
-        provider_error,
-        client_error,
-        DownloadRequestService._provider_error,
-        DownloadTaskService._provider_error,
-        DownloadSyncService._provider_error,
-        MediaImportService._provider_error,
-    ],
-)
+@pytest.mark.parametrize("mapper", [provider_error, downloads_provider_error])
 @pytest.mark.parametrize(
     ("code", "status_code"),
     [
@@ -30,6 +16,8 @@ from src.service.transfers.imports.import_service import MediaImportService
         ("invalid_config", 422),
         ("unsupported", 422),
         ("source_not_found", 404),
+        ("task_not_managed", 409),
+        ("source_blacklisted", 422),
     ],
 )
 def test_provider_error_mappers_use_bundle_contract_statuses(mapper, code, status_code):
@@ -41,26 +29,21 @@ def test_provider_error_mappers_use_bundle_contract_statuses(mapper, code, statu
         retryable=True,
     )
 
-    assert mapper(error).status_code == status_code
+    api_error = mapper(error)
+    assert api_error.status_code == status_code
+    assert api_error.code == f"provider_{code}"
+    assert api_error.details == {"provider_key": "demo", "operation": "test"}
 
 
-@pytest.mark.parametrize(
-    "mapper",
-    [
-        provider_error,
-        client_error,
-        DownloadRequestService._provider_error,
-        DownloadTaskService._provider_error,
-        DownloadSyncService._provider_error,
-    ],
-)
-def test_download_provider_error_mappers_report_unmanaged_tasks_as_conflicts(mapper):
+def test_provider_error_can_omit_details():
     error = ProviderOperationError(
         provider_key="demo",
         operation="test",
-        code="task_not_managed",
-        safe_message="task is not managed",
+        code="source_blacklisted",
+        safe_message="blocked",
         retryable=False,
     )
 
-    assert mapper(error).status_code == 409
+    api_error = provider_error(error, include_details=False)
+    assert api_error.status_code == 422
+    assert api_error.details is None

@@ -27,3 +27,13 @@ def test_new_media_reminder_follows_current_language(test_db):
     assert english.content == "1 new movie added"
     assert chinese.title == "有新的影片可以播放了"
     assert chinese.content == "新增了 1 个影片"
+
+
+def test_new_media_reminder_reads_id_key_from_import_result(test_db):
+    notification = create_new_media_reminder(
+        movie_items=[{"id": 42, "movie_number": "ABC-002", "title": "demo"}]
+    )
+
+    assert notification is not None
+    assert notification.related_resource_type == "movie"
+    assert notification.related_resource_id == 42

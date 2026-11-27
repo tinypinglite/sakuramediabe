@@ -6,13 +6,17 @@
 """
 
 
-from peewee import IntegrityError, fn
-
 from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.common.service_helpers import require_by_id, validate_page
+from src.common.service_helpers import (
+    add_ordered_member,
+    ensure_unique_name,
+    remove_ordered_members,
+    replace_ordered_members,
+    require_by_id,
+    validate_page,
+)
 from src.model import ClipCollection, ClipCollectionItem, MediaClip
-from src.model.base import get_database
 from src.schema.catalog.actors import ImageResource
 from src.schema.collections.clips import (
     ClipCollectionClipItemResource,
@@ -40,16 +44,13 @@ class ClipCollectionService:
 
     @classmethod
     def _ensure_name_available(cls, name: str, exclude_id: int | None = None) -> None:
-        query = ClipCollection.select().where(ClipCollection.name == name)
-        if exclude_id is not None:
-            query = query.where(ClipCollection.id != exclude_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "clip_collection_name_conflict",
-                "Clip collection name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            ClipCollection,
+            name,
+            exclude_id=exclude_id,
+            error_code="clip_collection_name_conflict",
+            error_message="Clip collection name already exists",
+        )
 
     @staticmethod
     def _require_collection(collection_id: int) -> ClipCollection:
@@ -223,76 +224,33 @@ class ClipCollectionService:
 
     @classmethod
     def add_clip(cls, collection_id: int, clip_id: int) -> None:
-        collection = cls._require_collection(collection_id)
-        clip = cls._require_clip(clip_id)
-        existing = ClipCollectionItem.get_or_none(
-            ClipCollectionItem.collection == collection,
-            ClipCollectionItem.clip == clip,
+        add_ordered_member(
+            ClipCollectionItem,
+            cls._require_collection(collection_id),
+            cls._require_clip(clip_id),
+            owner_field=ClipCollectionItem.collection,
+            member_field=ClipCollectionItem.clip,
         )
-        if existing is not None:
-            return
-        touched_at = utc_now_for_db()
-        try:
-            with get_database().atomic():
-                next_position = (
-                    ClipCollectionItem.select(fn.COALESCE(fn.MAX(ClipCollectionItem.position), -1))
-                    .where(ClipCollectionItem.collection == collection)
-                    .scalar()
-                ) + 1
-                ClipCollectionItem.create(
-                    collection=collection,
-                    clip=clip,
-                    position=next_position,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-                collection.updated_at = touched_at
-                collection.save(only=[ClipCollection.updated_at])
-        except IntegrityError:
-            # 与上方去重判断并发：该片段已被加入（唯一约束 (collection, clip) 命中），幂等返回。
-            return
 
     @classmethod
     def remove_clip(cls, collection_id: int, clip_id: int) -> None:
-        collection = cls._require_collection(collection_id)
-        deleted = (
-            ClipCollectionItem.delete()
-            .where(
-                ClipCollectionItem.collection == collection,
-                ClipCollectionItem.clip == clip_id,
-            )
-            .execute()
+        remove_ordered_members(
+            ClipCollectionItem,
+            cls._require_collection(collection_id),
+            [clip_id],
+            owner_field=ClipCollectionItem.collection,
+            member_field=ClipCollectionItem.clip,
         )
-        if deleted:
-            collection.updated_at = utc_now_for_db()
-            collection.save(only=[ClipCollection.updated_at])
 
     @classmethod
     def set_clips(cls, collection_id: int, clip_ids: list[int]) -> None:
         """幂等地把合集成员设置为给定有序列表，既覆盖重排也覆盖批量设置成员。"""
-        collection = cls._require_collection(collection_id)
-        # 去重保序：同一片段在合集内只出现一次，以首次出现的位置为准。
-        ordered_ids: list[int] = []
-        seen: set[int] = set()
-        for clip_id in clip_ids:
-            if clip_id not in seen:
-                seen.add(clip_id)
-                ordered_ids.append(clip_id)
-        for clip_id in ordered_ids:
-            cls._require_clip(clip_id)
-
-        touched_at = utc_now_for_db()
-        with get_database().atomic():
-            ClipCollectionItem.delete().where(
-                ClipCollectionItem.collection == collection
-            ).execute()
-            for position, clip_id in enumerate(ordered_ids):
-                ClipCollectionItem.create(
-                    collection=collection,
-                    clip=clip_id,
-                    position=position,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
-            collection.updated_at = touched_at
-            collection.save(only=[ClipCollection.updated_at])
+        replace_ordered_members(
+            ClipCollectionItem,
+            cls._require_collection(collection_id),
+            clip_ids,
+            owner_field=ClipCollectionItem.collection,
+            member_field=ClipCollectionItem.clip,
+            member_model=MediaClip,
+            require_member=cls._require_clip,
+        )

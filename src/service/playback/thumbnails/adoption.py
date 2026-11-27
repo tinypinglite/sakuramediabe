@@ -106,14 +106,10 @@ class ThumbnailAdoptionService:
                     image_search_index_status=index_status,
                 )
             Media.update(
-                thumbnail_generation_state=Media.THUMBNAIL_STATE_SUCCEEDED,
-                thumbnail_attempt_count=0,
-                thumbnail_deferred_count=0,
-                thumbnail_next_retry_at=None,
-                thumbnail_last_error_code=None,
-                thumbnail_last_error=None,
-                thumbnail_terminal_at=None,
-                updated_at=utc_now_for_db(),
+                **Media.thumbnail_reset_values(
+                    Media.THUMBNAIL_STATE_SUCCEEDED,
+                    updated_at=utc_now_for_db(),
+                )
             ).where(Media.id == media.id).execute()
         media.thumbnail_generation_state = Media.THUMBNAIL_STATE_SUCCEEDED
         logger.info(

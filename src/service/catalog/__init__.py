@@ -3,15 +3,14 @@ from .actor_resolution_service import ActorResolutionService
 from .actor_service import ActorService
 from .catalog_import_service import CatalogImportService, ImageDownloadError
 from .movie_actor_service import MovieActorService
+from .movie_image_write_service import MovieThinCoverBackfillService
 from .movie_metadata_import_service import MovieMetadataImportService
 from .movie_metadata_refresh_service import MovieMetadataRefreshService
-from .movie_service import MovieService
-from .movie_stats_service import MovieStatsService
+from .movie_service import MovieListFilter, MovieService
 from .movie_stats_source_service import MovieStatsSourceService
-from .movie_stats_sync_service import MovieStatsSyncService
+from .movie_stats_sync_service import MovieStatsService, MovieStatsSyncService
 from .movie_subscription_service import MovieSubscriptionService
 from .movie_subtitle_service import MovieSubtitleService
-from .movie_thin_cover_backfill_service import MovieThinCoverBackfillService
 from .movie_watch_service import MovieWatchService
 from .rating_service import RatingService
 from .subscribed_actor_movie_sync_service import (
@@ -29,6 +28,7 @@ __all__ = [
     "CatalogImportService",
     "ImageDownloadError",
     "MovieActorService",
+    "MovieListFilter",
     "MovieMetadataImportService",
     "MovieMetadataRefreshService",
     "MovieService",

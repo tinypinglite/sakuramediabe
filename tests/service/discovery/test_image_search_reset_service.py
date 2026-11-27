@@ -13,7 +13,7 @@ from src.model import (
     Movie,
     MoviePlotImage,
 )
-from src.service.discovery.image_search_reset_service import ImageSearchResetService
+from src.service.discovery.image_search_index_service import ImageSearchResetService
 from src.service.system.task_queue_service import TaskQueueService
 
 

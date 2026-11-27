@@ -2,7 +2,7 @@
 
 from collections.abc import Collection
 
-from peewee import IntegrityError
+from peewee import IntegrityError, chunked
 
 from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
@@ -155,13 +155,18 @@ class PluginCollectionService:
         touched_at = utc_now_for_db()
         with get_database().atomic():
             PlaylistMovie.delete().where(PlaylistMovie.playlist == playlist).execute()
-            for movie in movies:
-                PlaylistMovie.create(
-                    playlist=playlist,
-                    movie=movie,
-                    created_at=touched_at,
-                    updated_at=touched_at,
-                )
+            if movies:
+                rows = [
+                    {
+                        "playlist": playlist.id,
+                        "movie": movie.id,
+                        "created_at": touched_at,
+                        "updated_at": touched_at,
+                    }
+                    for movie in movies
+                ]
+                for batch in chunked(rows, 500):
+                    PlaylistMovie.insert_many(batch).execute()
             playlist.updated_at = touched_at
             playlist.save(only=[Playlist.updated_at])
         return playlist

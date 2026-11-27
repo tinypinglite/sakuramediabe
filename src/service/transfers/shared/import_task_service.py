@@ -28,8 +28,8 @@ from src.schema.transfers.media_import import (
     ImportRequest,
 )
 from src.service.system import ActivityService
+from src.service.transfers.shared.common import library_import_scope_key
 from src.service.transfers.shared.import_notifications import create_new_media_reminder
-from src.service.transfers.shared.write_scope import library_import_scope_key
 
 
 class ImportTaskService:

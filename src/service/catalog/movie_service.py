@@ -8,6 +8,7 @@
 import operator
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import reduce
 
@@ -16,7 +17,6 @@ from peewee import JOIN, SQL, Case, fn
 from src.api.exception.errors import ApiError
 from src.common import (
     build_signed_media_url,
-    build_signed_merged_media_url,
     parse_movie_number_from_text,
 )
 from src.common.han_variants import han_script_variants
@@ -51,11 +51,7 @@ from src.model import (
 )
 from src.model.catalog.movies import MOVIE_ACTOR_LIST_FIELD
 from src.plugins.extensions.reviews import PluginMovieReview
-from src.plugins.provider_protocol import (
-    MEDIA_PROVIDER_REGISTRY,
-    ProviderOperationError,
-    ProviderUnavailableError,
-)
+from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.schema.catalog.actors import ImageResource
 from src.schema.catalog.movies import (
     MovieActorResource,
@@ -74,7 +70,6 @@ from src.schema.catalog.movies import (
     MovieMediaProgressResource,
     MovieMediaResource,
     MovieMergedPlaybackResource,
-    MovieMergePlaybackCandidateResource,
     MovieNumberParseResponse,
     MovieNumberSource,
     MovieReviewSort,
@@ -96,6 +91,9 @@ from src.service.catalog.movie_review_source_service import (
     MovieReviewsUnavailable,
 )
 from src.service.catalog.movie_stats_source_service import MovieStatsSourceService
+from src.service.catalog.movie_subscription_search_state_service import (
+    MovieSubscriptionSearchStateService,
+)
 from src.service.catalog.movie_watch_service import (
     is_watch_finished,
     watch_status_expression,
@@ -103,7 +101,49 @@ from src.service.catalog.movie_watch_service import (
 from src.service.catalog.rating_service import RatingService
 from src.service.collections import PlaylistService
 from src.service.discovery.ranking_service import RankingCatalogService
-from src.service.playback.provider_helpers import library_handle_for, media_handle_for
+from src.service.playback.media_playback_service import MediaPlaybackService
+
+
+@dataclass(frozen=True)
+class MovieListFilter:
+    """影片列表与计数的统一筛选参数对象。"""
+
+    actor_id: int | None = None
+    actor_ids: list[int] | None = None
+    actor_match: TagMatchMode = TagMatchMode.OR
+    actor_age_min: int | None = None
+    actor_age_max: int | None = None
+    tag_ids: list[int] | None = None
+    tag_match: TagMatchMode = TagMatchMode.OR
+    media_tag_ids: list[int] | None = None
+    media_tag_match: TagMatchMode = TagMatchMode.OR
+    years: list[int] | None = None
+    status: MovieListStatus = MovieListStatus.ALL
+    statuses: list[MovieListStatus] | None = None
+    status_match: TagMatchMode = TagMatchMode.OR
+    watch_status: MovieWatchStatus = MovieWatchStatus.ALL
+    watch_statuses: list[MovieWatchStatus] | None = None
+    watch_match: TagMatchMode = TagMatchMode.OR
+    collection_type: MovieCollectionType = MovieCollectionType.ALL
+    series_id: int | None = None
+    director_name: str | None = None
+    maker_name: str | None = None
+    number_source: MovieNumberSource = MovieNumberSource.ALL
+    heat_min: int | None = None
+    heat_max: int | None = None
+    resolution: str | None = None
+    resolutions: list[str] | None = None
+    blacklisted: bool = False
+    rated: bool = False
+    search_terms: Sequence[str] = ()
+
+    @classmethod
+    def resolve(
+        cls, filters: "MovieListFilter | None", kwargs: dict
+    ) -> "MovieListFilter":
+        if filters is None:
+            return cls(**kwargs)
+        return replace(filters, **kwargs) if kwargs else filters
 
 
 class MovieService:
@@ -138,53 +178,29 @@ class MovieService:
             return cls._playable_exists_expression()
         return None
 
+    @staticmethod
+    def _combine_conditions(conditions: list, match_mode: TagMatchMode):
+        combiner = operator.and_ if match_mode == TagMatchMode.AND else operator.or_
+        return reduce(combiner, conditions)
+
     @classmethod
-    def _filtered_movies(
-        cls,
-        actor_id: int | None = None,
-        actor_ids: list[int] | None = None,
-        actor_match: TagMatchMode = TagMatchMode.OR,
-        actor_age_min: int | None = None,
-        actor_age_max: int | None = None,
-        tag_ids: list[int] | None = None,
-        tag_match: TagMatchMode = TagMatchMode.OR,
-        media_tag_ids: list[int] | None = None,
-        media_tag_match: TagMatchMode = TagMatchMode.OR,
-        years: list[int] | None = None,
-        status: MovieListStatus = MovieListStatus.ALL,
-        statuses: list[MovieListStatus] | None = None,
-        status_match: TagMatchMode = TagMatchMode.OR,
-        watch_status: MovieWatchStatus = MovieWatchStatus.ALL,
-        watch_statuses: list[MovieWatchStatus] | None = None,
-        watch_match: TagMatchMode = TagMatchMode.OR,
-        collection_type: MovieCollectionType = MovieCollectionType.ALL,
-        series_id: int | None = None,
-        director_name: str | None = None,
-        maker_name: str | None = None,
-        number_source: MovieNumberSource = MovieNumberSource.ALL,
-        heat_min: int | None = None,
-        heat_max: int | None = None,
-        resolution: str | None = None,
-        resolutions: list[str] | None = None,
-        blacklisted: bool = False,
-        rated: bool = False,
-        search_terms: Sequence[str] = (),
-    ):
+    def _filtered_movies(cls, filters: MovieListFilter | None = None, **kwargs):
         """构建影片列表的基础筛选链路，供列表和计数查询复用。"""
+        f = MovieListFilter.resolve(filters, kwargs)
         if (
-            actor_age_min is not None
-            and actor_age_max is not None
-            and actor_age_min > actor_age_max
+            f.actor_age_min is not None
+            and f.actor_age_max is not None
+            and f.actor_age_min > f.actor_age_max
         ):
             raise ApiError(
                 422,
                 "invalid_movie_filter",
                 "actor_age_min 不能大于 actor_age_max",
-                {"actor_age_min": actor_age_min, "actor_age_max": actor_age_max},
+                {"actor_age_min": f.actor_age_min, "actor_age_max": f.actor_age_max},
             )
         if any(
             age is not None and (age < 0 or age > 200)
-            for age in (actor_age_min, actor_age_max)
+            for age in (f.actor_age_min, f.actor_age_max)
         ):
             # make_interval 的年份参数是 int4，超大值会回绕或让日期越界；
             # 200 岁已远超可用数据范围，直接按非法输入拒绝。
@@ -192,40 +208,38 @@ class MovieService:
                 422,
                 "invalid_movie_filter",
                 "actor_age 超出可用范围",
-                {"actor_age_min": actor_age_min, "actor_age_max": actor_age_max},
+                {"actor_age_min": f.actor_age_min, "actor_age_max": f.actor_age_max},
             )
-        if years and any(year < 1 or year > 9998 for year in years):
+        if f.years and any(year < 1 or year > 9998 for year in f.years):
             # 年份区间上界需要构造 year + 1，datetime 年份上限为 9999。
             raise ApiError(
                 422,
                 "invalid_movie_filter",
                 "year 超出可用范围",
-                {"year": years},
+                {"year": f.years},
             )
-        query = Movie.select().where(Movie.is_blacklisted == blacklisted)
-        if rated:
-            query = query.where(Movie.id.in_(RatingService.rated_movie_ids()))
-        if actor_id is None:
-            filtered_query = query
-        else:
+        filtered_query = Movie.select().where(Movie.is_blacklisted == f.blacklisted)
+        if f.rated:
+            filtered_query = filtered_query.where(Movie.id.in_(RatingService.rated_movie_ids()))
+        if f.actor_id is not None:
             canonical_actor_ids = Actor.select(
                 fn.COALESCE(Actor.merged_into, Actor.id)
-            ).where(Actor.id == actor_id)
+            ).where(Actor.id == f.actor_id)
             movie_ids = MovieActor.select(MovieActor.movie).where(
                 MovieActor.actor.in_(canonical_actor_ids)
             )
-            filtered_query = query.where(Movie.id.in_(movie_ids))
+            filtered_query = filtered_query.where(Movie.id.in_(movie_ids))
 
-        if actor_ids is not None:
+        if f.actor_ids is not None:
             # 多选女优：先把被合并的女优映射到规范 id，再按 OR/AND 组装子查询。
             canonical_actor_ids = {
                 actor.merged_into_id or actor.id
-                for actor in Actor.select().where(Actor.id.in_(actor_ids))
+                for actor in Actor.select().where(Actor.id.in_(f.actor_ids))
             }
             actor_movie_ids = MovieActor.select(MovieActor.movie).where(
                 MovieActor.actor.in_(canonical_actor_ids)
             )
-            if actor_match == TagMatchMode.AND:
+            if f.actor_match == TagMatchMode.AND:
                 # AND：影片须同时关联全部所选女优，分组后命中去重女优数等于请求数。
                 actor_movie_ids = actor_movie_ids.group_by(
                     MovieActor.movie
@@ -235,20 +249,20 @@ class MovieService:
                 )
             filtered_query = filtered_query.where(Movie.id.in_(actor_movie_ids))
 
-        if actor_age_min is not None or actor_age_max is not None:
+        if f.actor_age_min is not None or f.actor_age_max is not None:
             # 出演年龄口径：最老女优在影片发行日（近似拍摄时间）的周岁。
             # 最老年龄 ≥ min ⟺ MIN(生日) ≤ 发行日 - min 年；最老年龄 ≤ max
             # ⟺ 全部参与计算的女优 ≤ max ⟺ MIN(生日) > 发行日 - (max+1) 年。
             # make_interval 的闰日钳制与 Actor.age 的 Python 计算口径一致；
             # 缺生日或发行日的影片无法计算，筛选生效时排除。
             age_having_conditions = []
-            if actor_age_min is not None:
-                min_cutoff = SQL("make_interval(years => %s)", [actor_age_min])
+            if f.actor_age_min is not None:
+                min_cutoff = SQL("make_interval(years => %s)", [f.actor_age_min])
                 age_having_conditions.append(
                     fn.MIN(Actor.birthday) <= (Movie.release_date - min_cutoff)
                 )
-            if actor_age_max is not None:
-                max_cutoff = SQL("make_interval(years => %s)", [actor_age_max + 1])
+            if f.actor_age_max is not None:
+                max_cutoff = SQL("make_interval(years => %s)", [f.actor_age_max + 1])
                 age_having_conditions.append(
                     fn.MIN(Actor.birthday) > (Movie.release_date - max_cutoff)
                 )
@@ -268,45 +282,36 @@ class MovieService:
                 Movie.id.in_(oldest_actress_movie_ids)
             )
 
-        if tag_ids is not None:
+        if f.tag_ids is not None:
             # 标签筛选走子查询，避免主查询 join 后出现重复影片和 total 偏差。
-            if tag_match == TagMatchMode.AND:
-                # AND：影片须同时关联全部 tag，按影片分组后命中的去重标签数等于请求标签数。
-                tagged_movie_ids = (
-                    MovieTag.select(MovieTag.movie)
-                    .where(MovieTag.tag.in_(tag_ids))
-                    .group_by(MovieTag.movie)
-                    .having(fn.COUNT(fn.DISTINCT(MovieTag.tag)) == len(tag_ids))
+            tagged_movie_ids = MovieTag.select(MovieTag.movie).where(
+                MovieTag.tag.in_(f.tag_ids)
+            )
+            if f.tag_match == TagMatchMode.AND:
+                tagged_movie_ids = tagged_movie_ids.group_by(MovieTag.movie).having(
+                    fn.COUNT(fn.DISTINCT(MovieTag.tag)) == len(f.tag_ids)
                 )
-            else:
-                # OR：命中任意一个 tag 即可。
-                tagged_movie_ids = MovieTag.select(MovieTag.movie).where(MovieTag.tag.in_(tag_ids))
             filtered_query = filtered_query.where(Movie.id.in_(tagged_movie_ids))
 
-        if media_tag_ids is not None:
+        if f.media_tag_ids is not None:
             # 媒体标签只认有效媒体；子查询按影片聚合，避免 join 放大列表行和 total。
-            effective_media_tag_query = (
+            matched_movie_ids = (
                 MediaMediaTag.select(Media.movie)
                 .join(Media, on=(MediaMediaTag.media == Media.id))
                 .where(
-                    MediaMediaTag.tag.in_(media_tag_ids),
+                    MediaMediaTag.tag.in_(f.media_tag_ids),
                     Media.valid == True,
                     Media.movie.is_null(False),
                 )
+                .group_by(Media.movie)
             )
-            if media_tag_match == TagMatchMode.AND:
-                matched_movie_ids = (
-                    effective_media_tag_query.group_by(Media.movie)
-                    .having(
-                        fn.COUNT(fn.DISTINCT(MediaMediaTag.tag))
-                        == len(media_tag_ids)
-                    )
+            if f.media_tag_match == TagMatchMode.AND:
+                matched_movie_ids = matched_movie_ids.having(
+                    fn.COUNT(fn.DISTINCT(MediaMediaTag.tag)) == len(f.media_tag_ids)
                 )
-            else:
-                matched_movie_ids = effective_media_tag_query.group_by(Media.movie)
             filtered_query = filtered_query.where(Movie.movie_number.in_(matched_movie_ids))
 
-        if years:
+        if f.years:
             # 多选年份为 OR：命中任一所选年份区间即可。保留范围比较，
             # 不改成 DATE_PART(year)，避免失去 release_date 索引。
             filtered_query = filtered_query.where(
@@ -315,75 +320,61 @@ class MovieService:
                     (
                         (Movie.release_date >= datetime(year, 1, 1))
                         & (Movie.release_date < datetime(year + 1, 1, 1))
-                        for year in years
+                        for year in f.years
                     ),
                 )
             )
 
         status_values = (
-            statuses
-            if statuses is not None
-            else ([status] if status != MovieListStatus.ALL else [])
+            f.statuses
+            if f.statuses is not None
+            else ([f.status] if f.status != MovieListStatus.ALL else [])
         )
         status_conditions = [
             condition
-            for condition in (
-                cls._movie_status_condition(value) for value in status_values
-            )
+            for condition in (cls._movie_status_condition(value) for value in status_values)
             if condition is not None
         ]
         if status_conditions:
-            status_combine = (
-                operator.and_
-                if status_match == TagMatchMode.AND
-                else operator.or_
-            )
             filtered_query = filtered_query.where(
-                reduce(status_combine, status_conditions)
+                cls._combine_conditions(status_conditions, f.status_match)
             )
 
         watch_status_values = (
-            watch_statuses
-            if watch_statuses is not None
-            else ([watch_status] if watch_status != MovieWatchStatus.ALL else [])
+            f.watch_statuses
+            if f.watch_statuses is not None
+            else ([f.watch_status] if f.watch_status != MovieWatchStatus.ALL else [])
         )
         watch_conditions = [
             condition
-            for condition in (
-                watch_status_expression(value) for value in watch_status_values
-            )
+            for condition in (watch_status_expression(value) for value in watch_status_values)
             if condition is not None
         ]
         if watch_conditions:
-            watch_combine = (
-                operator.and_
-                if watch_match == TagMatchMode.AND
-                else operator.or_
-            )
             filtered_query = filtered_query.where(
-                reduce(watch_combine, watch_conditions)
+                cls._combine_conditions(watch_conditions, f.watch_match)
             )
 
-        if collection_type == MovieCollectionType.SINGLE:
+        if f.collection_type == MovieCollectionType.SINGLE:
             filtered_query = filtered_query.where(Movie.is_collection == False)
-        if series_id is not None:
+        if f.series_id is not None:
             # 系列影片查询统一使用本地 movie_series.id，避免系列名变更导致匹配不稳定。
-            filtered_query = filtered_query.where(Movie.series == series_id)
-        if director_name is not None:
-            filtered_query = filtered_query.where(Movie.director_name == director_name)
-        if maker_name is not None:
-            filtered_query = filtered_query.where(Movie.maker_name == maker_name)
-        if number_source == MovieNumberSource.FC2:
+            filtered_query = filtered_query.where(Movie.series == f.series_id)
+        if f.director_name is not None:
+            filtered_query = filtered_query.where(Movie.director_name == f.director_name)
+        if f.maker_name is not None:
+            filtered_query = filtered_query.where(Movie.maker_name == f.maker_name)
+        if f.number_source == MovieNumberSource.FC2:
             # 番号统一规范化为大写存储，FC2 影片以 "FC2" 前缀开头。
             filtered_query = filtered_query.where(Movie.movie_number.startswith("FC2"))
-        elif number_source == MovieNumberSource.REGULAR:
+        elif f.number_source == MovieNumberSource.REGULAR:
             filtered_query = filtered_query.where(~(Movie.movie_number.startswith("FC2")))
         filtered_query = apply_numeric_range_filters(
             filtered_query,
-            (("heat", Movie.heat, heat_min, heat_max),),
+            (("heat", Movie.heat, f.heat_min, f.heat_max),),
             error_code="invalid_movie_filter",
         )
-        if resolutions:
+        if f.resolutions:
             # 多选分辨率按「任一档位」匹配；一部影片只归入最高分辨率档。
             filtered_query = filtered_query.where(
                 reduce(
@@ -392,16 +383,16 @@ class MovieService:
                         resolution_exists_expression(
                             value, error_code="invalid_movie_filter"
                         )
-                        for value in resolutions
+                        for value in f.resolutions
                     ),
                 )
             )
-        elif resolution is not None:
+        elif f.resolution is not None:
             filtered_query = filtered_query.where(
-                resolution_exists_expression(resolution, error_code="invalid_movie_filter")
+                resolution_exists_expression(f.resolution, error_code="invalid_movie_filter")
             )
-        if search_terms:
-            filtered_query = filtered_query.where(cls._search_conditions(search_terms))
+        if f.search_terms:
+            filtered_query = filtered_query.where(cls._search_conditions(f.search_terms))
         return filtered_query
 
     @staticmethod
@@ -595,69 +586,16 @@ class MovieService:
     @classmethod
     def movie_list_query(
         cls,
-        actor_id: int | None = None,
-        actor_ids: list[int] | None = None,
-        actor_match: TagMatchMode = TagMatchMode.OR,
-        actor_age_min: int | None = None,
-        actor_age_max: int | None = None,
-        tag_ids: list[int] | None = None,
-        tag_match: TagMatchMode = TagMatchMode.OR,
-        media_tag_ids: list[int] | None = None,
-        media_tag_match: TagMatchMode = TagMatchMode.OR,
-        years: list[int] | None = None,
-        status: MovieListStatus = MovieListStatus.ALL,
-        statuses: list[MovieListStatus] | None = None,
-        status_match: TagMatchMode = TagMatchMode.OR,
-        watch_status: MovieWatchStatus = MovieWatchStatus.ALL,
-        watch_statuses: list[MovieWatchStatus] | None = None,
-        watch_match: TagMatchMode = TagMatchMode.OR,
-        collection_type: MovieCollectionType = MovieCollectionType.ALL,
+        filters: MovieListFilter | None = None,
+        *,
         sort: str | None = None,
-        series_id: int | None = None,
-        director_name: str | None = None,
-        maker_name: str | None = None,
-        number_source: MovieNumberSource = MovieNumberSource.ALL,
-        heat_min: int | None = None,
-        heat_max: int | None = None,
-        resolution: str | None = None,
-        resolutions: list[str] | None = None,
-        blacklisted: bool = False,
-        rated: bool = False,
-        search_terms: Sequence[str] = (),
+        **filter_kwargs,
     ):
         """列表查询统一在这里补齐封面图和 ``can_play`` 计算列。"""
+        f = MovieListFilter.resolve(filters, filter_kwargs)
         can_play_expression = cls._playable_exists_expression().alias("can_play")
         query, _thin_cover_alias = with_movie_card_relations(
-            cls._filtered_movies(
-                actor_id=actor_id,
-                actor_ids=actor_ids,
-                actor_match=actor_match,
-                actor_age_min=actor_age_min,
-                actor_age_max=actor_age_max,
-                tag_ids=tag_ids,
-                tag_match=tag_match,
-                media_tag_ids=media_tag_ids,
-                media_tag_match=media_tag_match,
-                years=years,
-                status=status,
-                statuses=statuses,
-                status_match=status_match,
-                watch_status=watch_status,
-                watch_statuses=watch_statuses,
-                watch_match=watch_match,
-                collection_type=collection_type,
-                series_id=series_id,
-                director_name=director_name,
-                maker_name=maker_name,
-                number_source=number_source,
-                heat_min=heat_min,
-                heat_max=heat_max,
-                resolution=resolution,
-                resolutions=resolutions,
-                blacklisted=blacklisted,
-                rated=rated,
-                search_terms=search_terms,
-            ).select(Movie, can_play_expression)
+            cls._filtered_movies(f).select(Movie, can_play_expression)
         )
         if cls._needs_rating_join(sort):
             query = query.switch(Movie).join(
@@ -665,18 +603,18 @@ class MovieService:
                 JOIN.LEFT_OUTER,
                 on=(MovieRating.movie == Movie.id),
             )
-        if search_terms and (sort is None or not sort.strip()):
-            order_by = cls._build_movie_search_sort(search_terms)
+        if f.search_terms and (sort is None or not sort.strip()):
+            order_by = cls._build_movie_search_sort(f.search_terms)
         else:
             # 多选状态里含「可播放」时，added_at 排序仍按最近入库媒体时间。
-            sort_status = status
-            if statuses:
+            sort_status = f.status
+            if f.statuses:
                 sort_status = (
                     MovieListStatus.PLAYABLE
-                    if MovieListStatus.PLAYABLE in statuses
+                    if MovieListStatus.PLAYABLE in f.statuses
                     else (
-                        statuses[0]
-                        if len(statuses) == 1
+                        f.statuses[0]
+                        if len(f.statuses) == 1
                         else MovieListStatus.ALL
                     )
                 )
@@ -909,52 +847,6 @@ class MovieService:
             resources.append(MovieMediaResource.from_attributes_model(media))
         return resources
 
-    @staticmethod
-    def _merge_playback_groups(
-        movie: Movie,
-    ) -> list[tuple[MediaLibrary, list[Media], str]]:
-        media_items = list(
-            Media.select(Media, MediaLibrary)
-            .join(MediaLibrary)
-            .where(Media.movie == movie)
-            .order_by(Media.id)
-        )
-        groups: dict[int, tuple[MediaLibrary, list[Media]]] = {}
-        for media in media_items:
-            library = media.library
-            entry = groups.get(library.id)
-            if entry is None:
-                groups[library.id] = (library, [media])
-            else:
-                entry[1].append(media)
-
-        playable_groups: list[tuple[MediaLibrary, list[Media], str]] = []
-        for library_id in sorted(groups):
-            library, medias = groups[library_id]
-            # 合并播放表示同库的完整分段集合；任一段失效时不能悄悄跳过它。
-            if len(medias) < 2 or any(not media.valid for media in medias):
-                continue
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
-            playback_format = getattr(bundle, "merged_playback_format", None)
-            if playback_format not in {"mp4", "hls"}:
-                continue
-            playable_groups.append((library, medias, playback_format))
-        return playable_groups
-
-    @classmethod
-    def _merge_playback_candidates(
-        cls, movie: Movie
-    ) -> list[MovieMergePlaybackCandidateResource]:
-        return [
-            MovieMergePlaybackCandidateResource(
-                library_id=library.id,
-                library_name=library.name,
-                provider_key=library.provider_key,
-                segment_count=len(medias),
-            )
-            for library, medias, _playback_format in cls._merge_playback_groups(movie)
-        ]
-
     @classmethod
     def get_merged_playback(
         cls,
@@ -963,111 +855,11 @@ class MovieService:
         *,
         media_ids: list[int] | None = None,
     ) -> MovieMergedPlaybackResource:
-        movie = cls._require_movie(movie_number)
-        if media_ids is not None:
-            return cls._get_selected_merged_playback(
-                movie=movie,
-                library_id=library_id,
-                media_ids=media_ids,
-            )
-        for library, medias, playback_format in cls._merge_playback_groups(movie):
-            if library.id != library_id:
-                continue
-            playback_format = cls._preflight_merged_playback(
-                library=library,
-                medias=medias,
-                playback_format=playback_format,
-            )
-            resource_path = "stream.mp4" if playback_format == "mp4" else "index.m3u8"
-            return MovieMergedPlaybackResource(
-                play_url=build_signed_merged_media_url(
-                    (media.id for media in medias), resource_path
-                ),
-            )
-        raise ApiError(422, "merged_playback_unavailable", "该媒体库不支持合并播放")
-
-    @classmethod
-    def _get_selected_merged_playback(
-        cls,
-        *,
-        movie: Movie,
-        library_id: int,
-        media_ids: list[int],
-    ) -> MovieMergedPlaybackResource:
-        if len(media_ids) < 2:
-            raise ApiError(
-                422,
-                "merged_playback_need_at_least_two",
-                "合并播放至少需要 2 个分段",
-            )
-        if len(set(media_ids)) != len(media_ids):
-            raise ApiError(422, "invalid_merged_playback", "合并播放分段不可重复")
-
-        media_by_id = {
-            media.id: media
-            for media in Media.select(Media, MediaLibrary)
-            .join(MediaLibrary)
-            .where(Media.movie == movie, Media.id.in_(media_ids))
-        }
-        if len(media_by_id) != len(media_ids):
-            raise ApiError(404, "media_not_found", "部分媒体不存在")
-        medias = [media_by_id[media_id] for media_id in media_ids]
-        if any(not media.valid for media in medias):
-            raise ApiError(422, "merged_playback_unavailable", "合并分段存在无效媒体")
-        if any(media.library_id != library_id for media in medias):
-            raise ApiError(
-                422,
-                "merged_playback_cross_library",
-                "合并分段必须来自同一媒体库",
-            )
-
-        library = medias[0].library
-        try:
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
-        except ProviderUnavailableError as exc:
-            raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-        playback_format = getattr(bundle, "merged_playback_format", None)
-        if playback_format not in {"mp4", "hls"}:
-            raise ApiError(422, "merged_playback_unavailable", "媒体提供方不支持合并播放")
-        playback_format = cls._preflight_merged_playback(
-            library=library,
-            medias=medias,
-            playback_format=playback_format,
+        return MediaPlaybackService.get_merged_playback(
+            cls._require_movie(movie_number),
+            library_id,
+            media_ids=media_ids,
         )
-        resource_path = "stream.mp4" if playback_format == "mp4" else "index.m3u8"
-        return MovieMergedPlaybackResource(
-            play_url=build_signed_merged_media_url(
-                (media.id for media in medias),
-                resource_path,
-            ),
-        )
-
-    @staticmethod
-    def _preflight_merged_playback(
-        *,
-        library: MediaLibrary,
-        medias: Sequence[Media],
-        playback_format: str,
-    ) -> str:
-        try:
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
-            preflight_merged_playback = getattr(storage, "preflight_merged_playback", None)
-            if callable(preflight_merged_playback):
-                preflight_merged_playback(
-                    medias=tuple(media_handle_for(media) for media in medias)
-                )
-        except ProviderUnavailableError as exc:
-            raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-        except ProviderOperationError as exc:
-            status_code = {
-                "source_not_found": 404,
-                "authentication_failed": 401,
-                "unavailable": 503,
-                "invalid_config": 422,
-                "unsupported": 422,
-            }[exc.code]
-            raise ApiError(status_code, f"provider_{exc.code}", exc.safe_message) from exc
-        return playback_format
 
     @staticmethod
     def get_movie_detail(movie_number: str) -> MovieDetailResource:
@@ -1098,7 +890,7 @@ class MovieService:
         movie.plot_images = MovieService._plot_images(movie)
         movie.media_items = MovieService._media_items(movie)
         movie.media_count = len(movie.media_items)
-        movie.merge_playback_candidates = MovieService._merge_playback_candidates(movie)
+        movie.merge_playback_candidates = MediaPlaybackService.merge_playback_candidates(movie)
         movie.playlists = PlaylistService.list_movie_playlists(movie)
         movie.favorite_playlist_id = PlaylistService.get_system_playlist_id(
             PLAYLIST_KIND_FAVORITES
@@ -1108,95 +900,75 @@ class MovieService:
         return MovieDetailResource.from_attributes_model(movie)
 
     @staticmethod
-    def count_movies(**filters) -> int:
-        """按影片列表的筛选条件统计总数，供智能列表等无分页场景复用。
-
-        直接转发给 ``_filtered_movies``，避免再维护一份参数镜像。
-        """
-        return MovieService._filtered_movies(**filters).count()
+    def count_movies(filters: MovieListFilter | None = None, **filter_kwargs) -> int:
+        """按影片列表的筛选条件统计总数，供智能列表等无分页场景复用。"""
+        return MovieService._filtered_movies(filters, **filter_kwargs).count()
 
     @staticmethod
-    def filtered_movies_query(**filters):
+    def filtered_movies_query(filters: MovieListFilter | None = None, **filter_kwargs):
         """返回带影片列表筛选条件的查询，供集合服务自行拼接成员与排序。"""
-        return MovieService._filtered_movies(**filters)
+        return MovieService._filtered_movies(filters, **filter_kwargs)
 
-    @staticmethod
-    def list_movies(
-        actor_id: int | None = None,
-        actor_age_min: int | None = None,
-        actor_age_max: int | None = None,
-        tag_ids: list[int] | None = None,
-        tag_match: TagMatchMode = TagMatchMode.OR,
-        media_tag_ids: list[int] | None = None,
-        media_tag_match: TagMatchMode = TagMatchMode.OR,
-        years: list[int] | None = None,
-        status: MovieListStatus = MovieListStatus.ALL,
-        watch_status: MovieWatchStatus = MovieWatchStatus.ALL,
-        collection_type: MovieCollectionType = MovieCollectionType.ALL,
-        number_source: MovieNumberSource = MovieNumberSource.ALL,
+    @classmethod
+    def _list_movies_page(
+        cls,
+        filters: MovieListFilter,
+        *,
         sort: str | None = None,
-        director_name: str | None = None,
-        maker_name: str | None = None,
-        heat_min: int | None = None,
-        heat_max: int | None = None,
-        resolution: str | None = None,
-        blacklisted: bool = False,
-        rated: bool = False,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[Movie], int]:
+        start = max(page - 1, 0) * page_size
+        total = cls.count_movies(filters)
+        movies = list(
+            cls.movie_list_query(filters, sort=sort).offset(start).limit(page_size)
+        )
+        attach_movie_list_media(movies)
+        return movies, total
+
+    @classmethod
+    def list_movie_items(
+        cls,
+        filters: MovieListFilter | None = None,
+        *,
+        sort: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+        **filter_kwargs,
+    ) -> PageResponse[MovieListItemResource]:
+        """返回基础影片卡片分页（不查个人评分），供标签/系列列表复用。"""
+        resolved = MovieListFilter.resolve(filters, filter_kwargs)
+        movies, total = cls._list_movies_page(
+            resolved, sort=sort, page=page, page_size=page_size
+        )
+        return PageResponse[MovieListItemResource](
+            items=MovieListItemResource.from_items(movies),
+            page=page,
+            page_size=page_size,
+            total=total,
+        )
+
+    @classmethod
+    def list_movies(
+        cls,
+        filters: MovieListFilter | None = None,
+        *,
+        sort: str | None = None,
         query: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        **filter_kwargs,
     ) -> PageResponse[MovieListItemWithRatingResource]:
-        start = max(page - 1, 0) * page_size
-        search_terms = split_search_terms(query, error_code="invalid_movie_filter")
-        total = MovieService.count_movies(
-            actor_id=actor_id,
-            actor_age_min=actor_age_min,
-            actor_age_max=actor_age_max,
-            tag_ids=tag_ids,
-            tag_match=tag_match,
-            media_tag_ids=media_tag_ids,
-            media_tag_match=media_tag_match,
-            years=years,
-            status=status,
-            watch_status=watch_status,
-            collection_type=collection_type,
-            director_name=director_name,
-            maker_name=maker_name,
-            number_source=number_source,
-            heat_min=heat_min,
-            heat_max=heat_max,
-            resolution=resolution,
-            blacklisted=blacklisted,
-            rated=rated,
-            search_terms=search_terms,
+        resolved = MovieListFilter.resolve(filters, filter_kwargs)
+        if query is not None:
+            resolved = replace(
+                resolved,
+                search_terms=split_search_terms(query, error_code="invalid_movie_filter"),
+            )
+        movies, total = cls._list_movies_page(
+            resolved, sort=sort, page=page, page_size=page_size
         )
-        movies = list(
-            MovieService.movie_list_query(
-                actor_id=actor_id,
-                actor_age_min=actor_age_min,
-                actor_age_max=actor_age_max,
-                tag_ids=tag_ids,
-                tag_match=tag_match,
-                media_tag_ids=media_tag_ids,
-                media_tag_match=media_tag_match,
-                years=years,
-                status=status,
-                watch_status=watch_status,
-                collection_type=collection_type,
-                sort=sort,
-                director_name=director_name,
-                maker_name=maker_name,
-                number_source=number_source,
-                heat_min=heat_min,
-                heat_max=heat_max,
-                resolution=resolution,
-                blacklisted=blacklisted,
-                rated=rated,
-                search_terms=search_terms,
-            ).offset(start).limit(page_size)
-        )
-        attach_movie_list_media(movies)
-        RatingService.attach_movie_scores(movies, include_values=rated)
+        RatingService.attach_movie_scores(movies, include_values=resolved.rated)
         return PageResponse[MovieListItemWithRatingResource](
             items=MovieListItemWithRatingResource.from_items(movies),
             page=page,
@@ -1236,26 +1008,19 @@ class MovieService:
             ).get("heat_version"),
         )
 
-    @staticmethod
+    @classmethod
     def list_movies_by_series(
+        cls,
         series_id: int,
         sort: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> PageResponse[MovieListItemResource]:
-        start = max(page - 1, 0) * page_size
-        total = MovieService._filtered_movies(series_id=series_id).count()
-        movies = list(
-            MovieService.movie_list_query(series_id=series_id, sort=sort)
-            .offset(start)
-            .limit(page_size)
-        )
-        attach_movie_list_media(movies)
-        return PageResponse[MovieListItemResource](
-            items=MovieListItemResource.from_items(movies),
+        return cls.list_movie_items(
+            MovieListFilter(series_id=series_id),
+            sort=sort,
             page=page,
             page_size=page_size,
-            total=total,
         )
 
     @staticmethod
@@ -1340,17 +1105,7 @@ class MovieService:
         collection_type: MovieCollectionMarkType,
     ) -> MovieCollectionMarkResponse:
         requested_count = len(movie_numbers)
-        # 批量入参按大小写不敏感的精确形态去重匹配；不做 '_'/'-' 互换——互换在两种分隔符
-        # 影片同时存在时会把操作扩散到另一部片上，批量场景宁可 miss 也不能错标。
-        movie_number_keys: list[str] = []
-        seen_numbers: set[str] = set()
-        for movie_number in movie_numbers:
-            key = (movie_number or "").strip().upper()
-            if not key or key in seen_numbers:
-                continue
-            seen_numbers.add(key)
-            movie_number_keys.append(key)
-
+        movie_number_keys, _ = cls._dedup_movie_number_keys(movie_numbers)
         if not movie_number_keys:
             return MovieCollectionMarkResponse(
                 requested_count=requested_count,
@@ -1428,41 +1183,15 @@ class MovieService:
         else:
             movie.subscribed_at = None
         if reset_search_state:
-            cls._reset_subscription_search_state(movie)
+            MovieSubscriptionSearchStateService.reset_movie_instance(movie)
         # 窄更新：受保护字段白名单开放后裸 save() 会被护栏拒绝，订阅状态与标题无关。
         movie.save(
             only=[
                 Movie.is_subscribed,
                 Movie.subscribed_at,
-                *cls._subscription_search_state_fields(),
+                *MovieSubscriptionSearchStateService.STATE_FIELDS,
             ]
         )
-
-    @staticmethod
-    def _subscription_search_state_fields() -> tuple:
-        return (
-            Movie.subscription_search_state,
-            Movie.subscription_search_attempt_count,
-            Movie.subscription_search_retry_round,
-            Movie.subscription_search_last_attempted_at,
-            Movie.subscription_search_last_succeeded_at,
-            Movie.subscription_search_next_retry_at,
-            Movie.subscription_search_error_code,
-            Movie.subscription_search_last_error,
-            Movie.subscription_search_last_error_at,
-        )
-
-    @staticmethod
-    def _reset_subscription_search_state(movie: Movie) -> None:
-        movie.subscription_search_state = "pending"
-        movie.subscription_search_attempt_count = 0
-        movie.subscription_search_retry_round = (movie.subscription_search_retry_round or 0) + 1
-        movie.subscription_search_last_attempted_at = None
-        movie.subscription_search_last_succeeded_at = None
-        movie.subscription_search_next_retry_at = None
-        movie.subscription_search_error_code = None
-        movie.subscription_search_last_error = None
-        movie.subscription_search_last_error_at = None
 
     @classmethod
     def unsubscribe_movie(cls, movie_number: str) -> None:
@@ -1575,6 +1304,7 @@ class MovieService:
             for movie in blacklisted_movies
         )
 
+        updated_count = 0
         for movie in matched_movies:
             if movie.is_blacklisted:
                 continue
@@ -1583,18 +1313,19 @@ class MovieService:
             movie.is_subscribed = True
             if not was_subscribed or movie.subscribed_at is None:
                 movie.subscribed_at = utc_now_for_db()
-                cls._reset_subscription_search_state(movie)
+                MovieSubscriptionSearchStateService.reset_movie_instance(movie)
             movie.save(
                 only=[
                     Movie.is_subscribed,
                     Movie.subscribed_at,
-                    *cls._subscription_search_state_fields(),
+                    *MovieSubscriptionSearchStateService.STATE_FIELDS,
                 ]
             )
+            updated_count += 1
 
         return MovieSubscriptionBatchResponse(
             requested_count=requested_count,
-            updated_count=len(matched_movies),
+            updated_count=updated_count,
             skipped_count=len(skipped),
             skipped=skipped,
         )

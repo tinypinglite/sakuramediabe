@@ -20,7 +20,7 @@ from src.schema.transfers.download_selection import (
 from src.service.catalog.movie_subscription_search_state_service import (
     MovieSubscriptionSearchStateService,
 )
-from src.service.system.activity.task_summary import has_failed_summary
+from src.service.system.activity.task_text import has_failed_summary
 from src.service.transfers.downloads.auto_subscribed.auto_download_service import (
     MIN_SIZE_BYTES,
     SubscribedMovieAutoDownloadService,

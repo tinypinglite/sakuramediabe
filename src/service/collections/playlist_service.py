@@ -13,6 +13,7 @@ from src.common.runtime_time import utc_now_for_db
 from src.common.service_helpers import (
     build_ordered_expressions,
     count_by_owner,
+    ensure_unique_name,
     playable_exists_expression,
     require_by_id,
     require_record,
@@ -77,11 +78,6 @@ class PlaylistService:
     @staticmethod
     def _playlist_system_order():
         """让系统播放列表固定排在普通列表之前，并给系统列表内部稳定次序。"""
-        return Case(Playlist.kind, _SYSTEM_KIND_ORDER, len(_SYSTEM_KIND_ORDER))
-
-    @staticmethod
-    def _movie_playlist_system_order():
-        """列出影片所属播放列表时同样优先展示系统列表。"""
         return Case(Playlist.kind, _SYSTEM_KIND_ORDER, len(_SYSTEM_KIND_ORDER))
 
     _playable_exists_expression = staticmethod(playable_exists_expression)
@@ -174,16 +170,13 @@ class PlaylistService:
     @classmethod
     def _ensure_name_available(cls, name: str, exclude_playlist_id: int | None = None) -> None:
         """校验播放列表名唯一；更新时允许排除当前列表自己。"""
-        query = Playlist.select().where(Playlist.name == name)
-        if exclude_playlist_id is not None:
-            query = query.where(Playlist.id != exclude_playlist_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "playlist_name_conflict",
-                "Playlist name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            Playlist,
+            name,
+            exclude_id=exclude_playlist_id,
+            error_code="playlist_name_conflict",
+            error_message="Playlist name already exists",
+        )
 
     @classmethod
     def _ensure_name_not_reserved(cls, name: str) -> None:
@@ -365,16 +358,17 @@ class PlaylistService:
         return PlaylistResource.from_playlist(playlist, movie_count=movie_count)
 
     @classmethod
+    def _playlist_movie_count(cls, playlist: Playlist) -> int:
+        if playlist.kind == PLAYLIST_KIND_SMART:
+            return cls._smart_playlist_count(playlist)
+        return cls._playlist_counts([playlist.id]).get(playlist.id, 0)
+
+    @classmethod
     def get_playlist(cls, playlist_id: int) -> PlaylistResource:
         playlist = cls._require_playlist(playlist_id)
-        movie_count = (
-            cls._smart_playlist_count(playlist)
-            if playlist.kind == PLAYLIST_KIND_SMART
-            else cls._playlist_counts([playlist.id]).get(playlist.id, 0)
-        )
         return PlaylistResource.from_playlist(
             playlist,
-            movie_count=movie_count,
+            movie_count=cls._playlist_movie_count(playlist),
         )
 
     @classmethod
@@ -418,14 +412,9 @@ class PlaylistService:
 
         playlist.updated_at = utc_now_for_db()
         playlist.save()
-        movie_count = (
-            cls._smart_playlist_count(playlist)
-            if playlist.kind == PLAYLIST_KIND_SMART
-            else cls._playlist_counts([playlist.id]).get(playlist.id, 0)
-        )
         return PlaylistResource.from_playlist(
             playlist,
-            movie_count=movie_count,
+            movie_count=cls._playlist_movie_count(playlist),
         )
 
     @classmethod
@@ -695,9 +684,7 @@ class PlaylistService:
         return options
 
     @classmethod
-    def add_movie_to_playlist(cls, playlist_id: int, movie_number: str) -> None:
-        playlist = cls._require_member_mutable_playlist(playlist_id)
-        movie = cls._require_movie(movie_number)
+    def _upsert_playlist_movie(cls, playlist: Playlist, movie: Movie) -> None:
         touched_at = utc_now_for_db()
         playlist_movie = PlaylistMovie.get_or_none(
             PlaylistMovie.playlist == playlist,
@@ -715,6 +702,12 @@ class PlaylistService:
             playlist_movie.save(only=[PlaylistMovie.updated_at])
         # 无论是新加还是重新加入，都把列表本身更新时间往前推，便于 UI 按最近活跃排序。
         cls._touch_playlist(playlist, touched_at)
+
+    @classmethod
+    def add_movie_to_playlist(cls, playlist_id: int, movie_number: str) -> None:
+        playlist = cls._require_member_mutable_playlist(playlist_id)
+        movie = cls._require_movie(movie_number)
+        cls._upsert_playlist_movie(playlist, movie)
 
     @classmethod
     def add_movies_to_playlist(
@@ -799,23 +792,7 @@ class PlaylistService:
     @classmethod
     def touch_recently_played(cls, movie: Movie) -> None:
         """把影片写入系统最近播放列表，并刷新排序时间。"""
-        playlist = cls._get_or_create_recently_played_playlist()
-        touched_at = utc_now_for_db()
-        playlist_movie = PlaylistMovie.get_or_none(
-            PlaylistMovie.playlist == playlist,
-            PlaylistMovie.movie == movie,
-        )
-        if playlist_movie is None:
-            PlaylistMovie.create(
-                playlist=playlist,
-                movie=movie,
-                created_at=touched_at,
-                updated_at=touched_at,
-            )
-        else:
-            playlist_movie.updated_at = touched_at
-            playlist_movie.save(only=[PlaylistMovie.updated_at])
-        cls._touch_playlist(playlist, touched_at)
+        cls._upsert_playlist_movie(cls._get_or_create_recently_played_playlist(), movie)
 
     @classmethod
     def list_movie_playlists(cls, movie: Movie) -> list[PlaylistSummaryResource]:
@@ -824,7 +801,7 @@ class PlaylistService:
             .join(PlaylistMovie)
             .where(PlaylistMovie.movie == movie)
             .order_by(
-                cls._movie_playlist_system_order().asc(),
+                cls._playlist_system_order().asc(),
                 Playlist.name.asc(),
                 Playlist.id.asc(),
             )

@@ -7,7 +7,7 @@ import pytest
 from src.common.runtime_time import utc_now_for_db
 from src.model import BackgroundTaskRun, SystemNotification
 from src.service.system import ActivityService
-from src.service.system.activity.task_summary import has_failed_summary
+from src.service.system.activity.task_text import has_failed_summary
 
 
 def _create_run(

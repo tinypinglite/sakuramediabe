@@ -13,7 +13,8 @@ from src.schema.transfers.media_import import (
     ImportBrowseRequest,
     ImportBrowseResponse,
 )
-from src.service.transfers.downloads.common import library_handle_for, require_library
+from src.service.playback.provider_helpers import library_handle_for, provider_error
+from src.service.transfers.downloads.common import require_library
 
 
 class ProviderBrowseService:
@@ -35,19 +36,7 @@ class ProviderBrowseService:
                 {"provider_key": library.provider_key},
             ) from exc
         except ProviderOperationError as exc:
-            status = {
-                "invalid_config": 422,
-                "authentication_failed": 401,
-                "source_not_found": 404,
-                "unsupported": 422,
-                "unavailable": 503,
-            }.get(exc.code, 502)
-            raise ApiError(
-                status,
-                f"provider_{exc.code}",
-                exc.safe_message,
-                {"provider_key": exc.provider_key, "operation": exc.operation},
-            ) from exc
+            raise provider_error(exc) from exc
         except Exception as exc:
             raise ApiError(502, "provider_browse_failed", "媒体提供方浏览失败") from exc
         if not isinstance(page, BrowsePage):

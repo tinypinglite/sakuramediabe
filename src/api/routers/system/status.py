@@ -10,7 +10,7 @@ from src.schema.system.status import (
     StatusWatchTrendRange,
     StatusWatchTrendResource,
 )
-from src.service.discovery.image_search_reset_service import ImageSearchResetService
+from src.service.discovery.image_search_index_service import ImageSearchResetService
 from src.service.system.announcement_service import announcement_service
 from src.service.system.optional_services import capabilities
 from src.service.system.status_service import StatusService

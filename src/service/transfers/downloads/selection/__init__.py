@@ -8,7 +8,6 @@ from .defaults import (
     seed_default_selection_policy,
 )
 from .evaluator import (
-    MAX_SELECTION_ATTEMPTS,
     evaluate_and_rank,
     evaluate_candidate,
     normalize_match_text,
@@ -17,7 +16,6 @@ from .policy_service import DownloadSelectionPolicyService
 
 __all__ = [
     "MAX_REJECTED_CANDIDATES",
-    "MAX_SELECTION_ATTEMPTS",
     "MAX_SIZE_BYTES",
     "MIN_SIZE_BYTES",
     "DownloadSelectionPolicyService",

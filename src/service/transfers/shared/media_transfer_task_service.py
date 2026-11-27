@@ -40,9 +40,22 @@ from src.service.playback.operation_locks import (
     MediaOperationBusy,
     media_operation_lock,
 )
-from src.service.playback.provider_helpers import library_handle_for, media_handle_for
+from src.service.playback.provider_helpers import (
+    library_handle_for,
+    media_handle_for,
+    provider_error,
+)
 from src.service.system import ActivityService
-from src.service.transfers.shared.write_scope import library_import_scope_key
+from src.service.transfers.shared.common import library_import_scope_key
+
+
+class _BatchFatalTransferError(Exception):
+    """封装整批终止异常及其所处阶段原因码，避免外层依赖可变 reason 变量。"""
+
+    def __init__(self, reason: str, cause: Exception):
+        self.reason = reason
+        self.cause = cause
+        super().__init__(reason)
 
 
 class MediaTransferTaskService:
@@ -230,6 +243,133 @@ class MediaTransferTaskService:
         return isinstance(exc, RuntimeError) and str(exc) in cls.BATCH_FATAL_REASONS
 
     @classmethod
+    def _transfer_single_media(
+        cls,
+        *,
+        task_id: int,
+        index: int,
+        media_id: int,
+        source_id: int,
+        source_storage,
+        target_library: MediaLibrary,
+        target_storage,
+        check_connection,
+        reporter,
+    ) -> None:
+        """在单媒体锁内执行一条媒体的两阶段迁移（stage → switch → finalize → cleanup）。"""
+        phase_reason = "media_unavailable"
+        with ExitStack() as item_scope:
+            try:
+                item_scope.enter_context(media_operation_lock(MEDIA_LOCK, media_id))
+            except MediaOperationBusy:
+                # 单媒体被其他任务占用只跳过当前条目，不能终止整批。
+                cls._skip_busy_item(task_id, reporter, index, media_id)
+                return
+            try:
+                check_connection()
+                cls._begin_item(task_id, index, media_id)
+            except Exception as exc:
+                raise _BatchFatalTransferError(phase_reason, exc) from exc
+
+            media = Media.get_or_none(Media.id == media_id)
+            if media is None or not media.valid or media.library_id != source_id:
+                cls._record_failure(
+                    task_id, "media_unavailable", reporter=reporter, terminal=False
+                )
+                return
+
+            original = media_handle_for(media)
+            staged = None
+            switch_attempted = False
+            try:
+                with source_storage.open_transfer_source(media=original) as source:
+                    cls._validate_source(
+                        source,
+                        expected_file_name=media.file_name,
+                        expected_size_bytes=media.file_size_bytes,
+                    )
+                    cls._persist_source_hashes(media, source.info)
+                    phase_reason = "stage_failed"
+                    staged = cls._stage_transfer_with_retry(
+                        task_id=task_id,
+                        media_id=media_id,
+                        index=index,
+                        source=source,
+                        target_storage=target_storage,
+                        placement=ImportPlacement(relative_path=cls._placement_for(media)),
+                    )
+                    check_connection()
+                    cls._require_running(task_id)
+                    if not isinstance(staged, StagedMediaTransfer):
+                        raise TypeError("invalid transfer response")
+                    if staged.status == "not_available":
+                        cls._validate_not_available(staged)
+                        cls._finish_item(task_id, reporter, "skipped_count")
+                        return
+                    cls._validate_staged(staged, source_size_bytes=source.info.size_bytes)
+                    if staged.file_name != original.file_name:
+                        raise ValueError("target name changed")
+                    phase_reason = "source_changed"
+                    source.assert_unchanged()
+                    check_connection()
+                    phase_reason = "switch_failed"
+                    # Attempted, not committed: commit ACK loss must never authorize abort.
+                    switch_attempted = True
+                    cls._switch_media(task_id, media, target_library, staged)
+                    phase_reason = "target_verification_failed"
+                    target_storage.finalize_transfer(receipt=staged.receipt)
+                    check_connection()
+                    cls._require_running(task_id)
+                    phase_reason = "source_cleanup_failed"
+                    source_storage.cleanup_transfer_source(media=original, source=source)
+                    phase_reason = "cleanup_unconfirmed"
+                    check_connection()
+                    cls._finish_item(task_id, reporter, "transferred_count")
+            except Exception as exc:
+                cls._abort_staged_if_safe(
+                    task_id=task_id,
+                    media_id=media_id,
+                    switch_attempted=switch_attempted,
+                    staged=staged,
+                    check_connection=check_connection,
+                    target_storage=target_storage,
+                )
+                if cls._is_batch_fatal(exc):
+                    raise _BatchFatalTransferError(phase_reason, exc) from exc
+                cls._record_failure(
+                    task_id, phase_reason, reporter=reporter, terminal=False
+                )
+
+    @classmethod
+    def _abort_staged_if_safe(
+        cls,
+        *,
+        task_id: int,
+        media_id: int,
+        switch_attempted: bool,
+        staged: object,
+        check_connection,
+        target_storage,
+    ) -> None:
+        if (
+            switch_attempted
+            or not isinstance(staged, StagedMediaTransfer)
+            or staged.status != "staged"
+            or not staged.receipt
+        ):
+            return
+        try:
+            check_connection()
+            cls._require_running(task_id)
+            target_storage.abort_transfer(receipt=staged.receipt)
+        except Exception:
+            logger.warning(
+                "媒体迁移补偿未完成 task_run_id={} media_id={}",
+                task_id,
+                media_id,
+            )
+
+    @classmethod
     def execute(cls, reporter, params: dict[str, Any]) -> dict[str, Any]:
         request = MediaStorageTransferRequest.model_validate(params)
         task_id = reporter.task_run_id
@@ -243,7 +383,7 @@ class MediaTransferTaskService:
         reporter.summary = dict(
             BackgroundTaskRun.get_by_id(task_id).result_summary or {}
         )
-        reason = "transfer_setup_failed"
+        setup_reason = "transfer_setup_failed"
         try:
             with ExitStack() as batch:
                 batch.enter_context(
@@ -256,17 +396,15 @@ class MediaTransferTaskService:
                     )
                 source_library = MediaLibrary.get_by_id(source_id)
                 target_library = MediaLibrary.get_by_id(request.target_library_id)
-                reason = "library_changed"
+                setup_reason = "library_changed"
                 for lib in (source_library, target_library):
                     if (
                         params["_library_versions"].get(str(lib.id))
                         != lib.updated_at.isoformat()
                     ):
                         raise RuntimeError("媒体库配置已变化，请重新发起")
-                source_storage, target_storage = (
-                    cls._storage_for(source_library),
-                    cls._storage_for(target_library),
-                )
+                source_storage = cls._storage_for(source_library)
+                target_storage = cls._storage_for(target_library)
                 cls._require_capabilities(source_storage, target_storage)
                 logger.info(
                     "Media storage transfer started source_library_id={} target_library_id={} media_count={}",
@@ -275,113 +413,17 @@ class MediaTransferTaskService:
                     len(request.media_ids),
                 )
                 for index, media_id in enumerate(request.media_ids):
-                    reason = "media_unavailable"
-                    with ExitStack() as item_scope:
-                        try:
-                            item_scope.enter_context(
-                                media_operation_lock(MEDIA_LOCK, media_id)
-                            )
-                        except MediaOperationBusy:
-                            # 单媒体被其他任务占用只跳过当前条目，不能终止整批。
-                            cls._skip_busy_item(task_id, reporter, index, media_id)
-                            continue
-                        check_connection()
-                        cls._begin_item(task_id, index, media_id)
-                        media = Media.get_or_none(Media.id == media_id)
-                        if (
-                            media is None
-                            or not media.valid
-                            or media.library_id != source_id
-                        ):
-                            cls._record_failure(
-                                task_id,
-                                "media_unavailable",
-                                reporter=reporter,
-                                terminal=False,
-                            )
-                            continue
-                        original = media_handle_for(media)
-                        staged = None
-                        switch_attempted = False
-                        try:
-                            with source_storage.open_transfer_source(
-                                media=original
-                            ) as source:
-                                cls._validate_source(
-                                    source,
-                                    expected_file_name=media.file_name,
-                                    expected_size_bytes=media.file_size_bytes,
-                                )
-                                cls._persist_source_hashes(media, source.info)
-                                reason = "stage_failed"
-                                staged = cls._stage_transfer_with_retry(
-                                    task_id=task_id,
-                                    media_id=media_id,
-                                    index=index,
-                                    source=source,
-                                    target_storage=target_storage,
-                                    placement=ImportPlacement(
-                                        relative_path=cls._placement_for(media)
-                                    ),
-                                )
-                                check_connection()
-                                cls._require_running(task_id)
-                                if not isinstance(staged, StagedMediaTransfer):
-                                    raise TypeError("invalid transfer response")
-                                if staged.status == "not_available":
-                                    cls._validate_not_available(staged)
-                                    cls._finish_item(task_id, reporter, "skipped_count")
-                                    continue
-                                cls._validate_staged(
-                                    staged, source_size_bytes=source.info.size_bytes
-                                )
-                                if staged.file_name != original.file_name:
-                                    raise ValueError("target name changed")
-                                reason = "source_changed"
-                                source.assert_unchanged()
-                                check_connection()
-                                reason = "switch_failed"
-                                # Attempted, not committed: commit ACK loss must never authorize abort.
-                                switch_attempted = True
-                                cls._switch_media(
-                                    task_id, media, target_library, staged
-                                )
-                                reason = "target_verification_failed"
-                                target_storage.finalize_transfer(receipt=staged.receipt)
-                                check_connection()
-                                cls._require_running(task_id)
-                                reason = "source_cleanup_failed"
-                                source_storage.cleanup_transfer_source(
-                                    media=original, source=source
-                                )
-                                reason = "cleanup_unconfirmed"
-                                check_connection()
-                                cls._finish_item(task_id, reporter, "transferred_count")
-                        except Exception as exc:
-                            if (
-                                not switch_attempted
-                                and isinstance(staged, StagedMediaTransfer)
-                                and staged.status == "staged"
-                                and staged.receipt
-                            ):
-                                try:
-                                    check_connection()
-                                    cls._require_running(task_id)
-                                    target_storage.abort_transfer(
-                                        receipt=staged.receipt
-                                    )
-                                except Exception:
-                                    logger.warning(
-                                        "媒体迁移补偿未完成 task_run_id={} media_id={}",
-                                        task_id,
-                                        media_id,
-                                    )
-                            if cls._is_batch_fatal(exc):
-                                raise
-                            cls._record_failure(
-                                task_id, reason, reporter=reporter, terminal=False
-                            )
-                            continue
+                    cls._transfer_single_media(
+                        task_id=task_id,
+                        index=index,
+                        media_id=media_id,
+                        source_id=source_id,
+                        source_storage=source_storage,
+                        target_library=target_library,
+                        target_storage=target_storage,
+                        check_connection=check_connection,
+                        reporter=reporter,
+                    )
                 summary = dict(reporter.summary or {})
                 if (
                     summary.get("transferred_count", 0) == 0
@@ -391,11 +433,18 @@ class MediaTransferTaskService:
                         or summary.get("cleanup_incomplete_count", 0)
                     )
                 ):
+                    setup_reason = summary.get("reason_code") or "transfer_setup_failed"
                     raise RuntimeError("媒体迁移未全部完成，请查看任务结果")
             reporter.summary = BackgroundTaskRun.get_by_id(task_id).result_summary
             return dict(reporter.summary)
         except Exception as exc:
-            if isinstance(exc, ApiError) and exc.status_code == 409:
+            if isinstance(exc, _BatchFatalTransferError):
+                reason = exc.reason
+                cause = exc.cause
+            else:
+                reason = setup_reason
+                cause = exc
+            if isinstance(cause, ApiError) and cause.status_code == 409:
                 reason = "media_busy"
             # 只记 reason，不落 provider 异常细节，避免凭据进入日志。
             logger.warning(
@@ -419,7 +468,7 @@ class MediaTransferTaskService:
         return run
 
     @classmethod
-    def _locked_run(cls, task_id):
+    def _locked_run(cls, task_id, *, require_running: bool = False):
         run = (
             BackgroundTaskRun.select()
             .where(BackgroundTaskRun.id == task_id)
@@ -428,13 +477,34 @@ class MediaTransferTaskService:
         )
         if run.task_key != cls.TASK_KEY:
             raise RuntimeError("media_transfer_wrong_task")
+        if require_running and run.state != "running":
+            raise RuntimeError("media_transfer_not_running")
         return run
+
+    @staticmethod
+    def _save_run_progress(
+        run: BackgroundTaskRun,
+        params: dict[str, Any],
+        summary: dict[str, Any],
+        *,
+        index: int,
+    ) -> None:
+        summary["unexecuted_media_ids"] = params["media_ids"][index:]
+        run.params, run.result_summary = params, summary
+        run.progress_current, run.progress_total = index, len(params["media_ids"])
+        run.save(
+            only=[
+                BackgroundTaskRun.params,
+                BackgroundTaskRun.result_summary,
+                BackgroundTaskRun.progress_current,
+                BackgroundTaskRun.progress_total,
+            ]
+        )
 
     @classmethod
     def _begin_item(cls, task_id, index, media_id):
         with get_database().atomic():
-            run = cls._locked_run(task_id)
-            cls._require_running(task_id)
+            run = cls._locked_run(task_id, require_running=True)
             params = dict(run.params)
             if params.get("_move_index", 0) != index or params.get("_current_item"):
                 raise RuntimeError("media_transfer_cannot_resume")
@@ -457,8 +527,7 @@ class MediaTransferTaskService:
                 getattr(current, name) != getattr(original, name) for name in fields
             ):
                 raise RuntimeError("media_transfer_source_changed")
-            run = cls._locked_run(task_id)
-            cls._require_running(task_id)
+            run = cls._locked_run(task_id, require_running=True)
             params = deepcopy(run.params)
             if params.get("_current_item") != {
                 "media_id": original.id,
@@ -480,52 +549,29 @@ class MediaTransferTaskService:
     @classmethod
     def _finish_item(cls, task_id, reporter, count_key):
         with get_database().atomic():
-            run = cls._locked_run(task_id)
-            cls._require_running(task_id)
+            run = cls._locked_run(task_id, require_running=True)
             params = dict(run.params)
             index = params["_move_index"]
             params.pop("_current_item")
-            params["_move_index"] += 1
+            params["_move_index"] = index + 1
             summary = dict(run.result_summary)
             summary[count_key] += 1
             if count_key == "transferred_count":
                 cls._update_file_result(
-                    summary,
-                    index,
-                    status="transferred",
-                    target_committed=True,
+                    summary, index, status="transferred", target_committed=True
                 )
             else:
                 cls._update_file_result(
-                    summary,
-                    index,
-                    status="skipped",
-                    reason_code="target_not_available",
+                    summary, index, status="skipped", reason_code="target_not_available"
                 )
-            summary["unexecuted_media_ids"] = params["media_ids"][
-                params["_move_index"] :
-            ]
-            run.params, run.result_summary = params, summary
-            run.progress_current, run.progress_total = (
-                params["_move_index"],
-                len(params["media_ids"]),
-            )
-            run.save(
-                only=[
-                    BackgroundTaskRun.params,
-                    BackgroundTaskRun.result_summary,
-                    BackgroundTaskRun.progress_current,
-                    BackgroundTaskRun.progress_total,
-                ]
-            )
+            cls._save_run_progress(run, params, summary, index=index + 1)
         reporter.summary = summary
 
     @classmethod
     def _skip_busy_item(cls, task_id, reporter, index, media_id):
         """媒体被其他任务占用：记为失败并推进游标，避免单条冲突终止整批。"""
         with get_database().atomic():
-            run = cls._locked_run(task_id)
-            cls._require_running(task_id)
+            run = cls._locked_run(task_id, require_running=True)
             params = dict(run.params)
             if params.get("_move_index", 0) != index or params.get("_current_item"):
                 raise RuntimeError("media_transfer_cannot_resume")
@@ -541,26 +587,10 @@ class MediaTransferTaskService:
                 },
             ]
             cls._update_file_result(
-                summary,
-                index,
-                status="failed",
-                reason_code="media_busy",
+                summary, index, status="failed", reason_code="media_busy"
             )
-            summary["unexecuted_media_ids"] = params["media_ids"][index + 1 :]
             summary["reason_code"] = "media_busy"
-            run.params, run.result_summary = params, summary
-            run.progress_current, run.progress_total = (
-                index + 1,
-                len(params["media_ids"]),
-            )
-            run.save(
-                only=[
-                    BackgroundTaskRun.params,
-                    BackgroundTaskRun.result_summary,
-                    BackgroundTaskRun.progress_current,
-                    BackgroundTaskRun.progress_total,
-                ]
-            )
+            cls._save_run_progress(run, params, summary, index=index + 1)
         reporter.summary = summary
         logger.info(
             "Media storage transfer skipped busy media task_run_id={} media_id={}",
@@ -604,23 +634,10 @@ class MediaTransferTaskService:
                     )
                     index += 1
                     params["_move_index"] = index
-                summary["unexecuted_media_ids"] = params["media_ids"][index:]
                 if terminal:
                     cls._mark_remaining_unexecuted(summary, index)
                 summary["reason_code"] = reason
-                run.params, run.result_summary = params, summary
-                run.progress_current, run.progress_total = (
-                    index,
-                    len(params["media_ids"]),
-                )
-                run.save(
-                    only=[
-                        BackgroundTaskRun.params,
-                        BackgroundTaskRun.result_summary,
-                        BackgroundTaskRun.progress_current,
-                        BackgroundTaskRun.progress_total,
-                    ]
-                )
+                cls._save_run_progress(run, params, summary, index=index)
         if reporter is not None:
             reporter.summary = summary
 
@@ -735,14 +752,7 @@ class MediaTransferTaskService:
         except ProviderUnavailableError as exc:
             raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
         except ProviderOperationError as exc:
-            status = {
-                "invalid_config": 422,
-                "authentication_failed": 401,
-                "source_not_found": 404,
-                "unsupported": 422,
-                "unavailable": 503,
-            }.get(exc.code, 502)
-            raise ApiError(status, f"provider_{exc.code}", exc.safe_message) from exc
+            raise provider_error(exc, include_details=False) from exc
 
     @staticmethod
     def _placement_for(media: Media) -> str:

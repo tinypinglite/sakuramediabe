@@ -8,6 +8,7 @@ from typing import Any
 
 from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
+from src.common.service_helpers import ensure_unique_name
 from src.model import DownloadClient, DownloadTask, IndexerDownloadClient
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -24,42 +25,24 @@ from src.schema.transfers.downloads import (
     DownloadClientTestRequest,
     DownloadClientUpdateRequest,
 )
-from src.service.transfers.downloads.common import (
+from src.service.playback.provider_helpers import (
     library_handle_for,
+    mask_secret_provider_config,
+    merge_preserved_provider_config,
+    provider_error,
+    require_media_provider,
+    validate_provider_config,
+)
+from src.service.transfers.downloads.common import (
     require_client,
     require_library,
 )
 
 
-def _provider_error(exc: ProviderOperationError) -> ApiError:
-    status = {
-        "invalid_config": 422,
-        "authentication_failed": 401,
-        "source_not_found": 404,
-        "task_not_managed": 409,
-        "unsupported": 422,
-        "unavailable": 503,
-    }.get(exc.code, 502)
-    return ApiError(
-        status,
-        f"provider_{exc.code}",
-        exc.safe_message,
-        {"provider_key": exc.provider_key, "operation": exc.operation},
-    )
-
-
 class DownloadClientService:
     @staticmethod
     def _bundle(library):
-        try:
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
-        except ProviderUnavailableError as exc:
-            raise ApiError(
-                503,
-                "provider_not_installed",
-                "媒体提供方未安装",
-                {"provider_key": library.provider_key},
-            ) from exc
+        bundle = require_media_provider(library.provider_key)
         if bundle.downloads is None:
             raise ApiError(
                 422,
@@ -87,14 +70,9 @@ class DownloadClientService:
                 client.library.provider_key
             )
         )
-        secret_keys = {
-            field.key for field in bundle.downloads.config_fields if field.input == "secret"
-        }
-        data.provider_config = {
-            key: value
-            for key, value in (client.provider_config or {}).items()
-            if key not in secret_keys
-        }
+        data.provider_config = mask_secret_provider_config(
+            client.provider_config, bundle.downloads.config_fields
+        )
         return data
 
     @staticmethod
@@ -104,61 +82,30 @@ class DownloadClientService:
         *,
         allow_read_only: bool = False,
     ) -> dict[str, Any]:
-        if not isinstance(submitted, dict):
-            raise ApiError(
-                422,
-                "invalid_download_client_provider_config",
-                "provider_config must be an object",
-            )
-        fields = tuple(bundle.downloads.config_fields)
-        unknown = sorted(set(submitted) - {field.key for field in fields})
-        if unknown:
-            raise ApiError(
-                422,
-                "invalid_download_client_provider_config",
-                "provider_config contains unknown fields",
-                {"fields": unknown},
-            )
-        if not allow_read_only:
-            read_only = sorted(
-                field.key
-                for field in bundle.downloads.config_fields
-                if field.read_only and field.key in submitted
-            )
-            if read_only:
-                raise ApiError(
-                    422,
-                    "invalid_download_client_provider_config",
-                    "provider_config contains read-only fields",
-                    {"fields": read_only},
-                )
-        return dict(submitted)
+        return validate_provider_config(
+            submitted,
+            bundle.downloads.config_fields,
+            error_code="invalid_download_client_provider_config",
+            allow_read_only=allow_read_only,
+        )
 
     @staticmethod
     def _ensure_name_available(name: str, exclude_client_id: int | None = None) -> None:
-        query = DownloadClient.select().where(DownloadClient.name == name)
-        if exclude_client_id is not None:
-            query = query.where(DownloadClient.id != exclude_client_id)
-        if query.exists():
-            raise ApiError(
-                409,
-                "download_client_name_conflict",
-                "Download client name already exists",
-                {"name": name},
-            )
+        ensure_unique_name(
+            DownloadClient,
+            name,
+            exclude_id=exclude_client_id,
+            error_code="download_client_name_conflict",
+            error_message="Download client name already exists",
+        )
 
     @classmethod
     def _prepare(cls, bundle, *, library, submitted: dict[str, Any], previous: DownloadClient | None):
-        previous_config = dict(previous.provider_config or {}) if previous is not None else {}
-        merged = dict(submitted)
-        if previous is not None:
-            for field in bundle.downloads.config_fields:
-                if (
-                    field.key not in merged
-                    and (field.input == "secret" or field.read_only)
-                    and field.key in previous_config
-                ):
-                    merged[field.key] = previous_config[field.key]
+        merged = merge_preserved_provider_config(
+            submitted,
+            previous.provider_config if previous is not None else None,
+            bundle.downloads.config_fields,
+        )
         previous_handle = None
         if previous is not None:
             previous_handle = DownloadClientHandle(
@@ -173,7 +120,7 @@ class DownloadClientService:
                 previous=previous_handle,
             )
         except ProviderOperationError as exc:
-            raise _provider_error(exc) from exc
+            raise provider_error(exc) from exc
         if not isinstance(prepared, dict):
             raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效下载配置")
         return dict(prepared)

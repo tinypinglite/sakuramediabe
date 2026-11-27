@@ -14,7 +14,7 @@ from src.schema.catalog.movies import (
     TagListItemResource,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.catalog.movie_service import MovieService
+from src.service.catalog.movie_service import MovieListFilter, MovieService
 
 
 class TagService:
@@ -89,20 +89,18 @@ class TagService:
         page_size: int = 20,
     ) -> PageResponse[MovieListItemResource]:
         cls.get_tag(tag_id)
-        page_result = MovieService.list_movies(
-            tag_ids=[tag_id],
-            years=years,
-            status=status,
-            collection_type=collection_type,
+        return MovieService.list_movie_items(
+            MovieListFilter(
+                tag_ids=[tag_id],
+                years=years,
+                status=status,
+                collection_type=collection_type,
+                director_name=director_name,
+                maker_name=maker_name,
+                heat_min=heat_min,
+                heat_max=heat_max,
+            ),
             sort=sort,
-            director_name=director_name,
-            maker_name=maker_name,
-            heat_min=heat_min,
-            heat_max=heat_max,
             page=page,
             page_size=page_size,
-        )
-        # list_movies 返回带个人评分的响应子类；标签列表沿用基础响应模型，丢弃评分字段。
-        return PageResponse[MovieListItemResource].model_validate(
-            page_result.model_dump()
         )

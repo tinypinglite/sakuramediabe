@@ -257,6 +257,7 @@
   "errors.plugin_download_candidate_target_mismatch": "The host search candidate targets a different downloader",
   "errors.plugin_in_use": "Plugin is in use",
   "errors.plugin_install_failed": "Plugin installation failed",
+  "errors.plugin_media_tag_not_found": "Media tag not found",
   "errors.plugin_operation_busy": "Plugin management or media transfer is in progress. Please try again later.",
   "errors.plugin_too_large": "Plugin package exceeds the size limit",
   "errors.plugin_torrent_bytes_unsupported": "The target downloader does not support torrent file submission",

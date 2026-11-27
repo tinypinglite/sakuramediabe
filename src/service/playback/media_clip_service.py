@@ -52,7 +52,7 @@ from src.service.playback.operation_locks import (
     MEDIA_LOCK,
     media_operation_lock,
 )
-from src.service.playback.provider_helpers import media_handle_for
+from src.service.playback.provider_helpers import media_handle_for, provider_error
 from src.service.playback.search_filters import keyword_conditions
 
 
@@ -194,9 +194,25 @@ class MediaClipService:
         clip = cls._require_clip(clip_id)
         return cls._clip_file_path(clip)
 
+    @staticmethod
+    def _is_incomplete_placeholder(clip: MediaClip) -> bool:
+        return (
+            int(clip.file_size_bytes or 0) <= 0
+            or int(clip.duration_seconds or 0) <= 0
+            or not (clip.file_path or "").strip()
+        )
+
+    @staticmethod
+    def _completed_clip_conditions() -> tuple:
+        return (
+            MediaClip.file_size_bytes > 0,
+            MediaClip.duration_seconds > 0,
+            MediaClip.file_path != "",
+        )
+
     @classmethod
     def _has_valid_artifact(cls, clip: MediaClip) -> bool:
-        if int(clip.file_size_bytes or 0) <= 0 or int(clip.duration_seconds or 0) <= 0:
+        if cls._is_incomplete_placeholder(clip):
             return False
         path = cls._clip_file_path(clip)
         if path is None:
@@ -219,12 +235,13 @@ class MediaClipService:
 
     @classmethod
     def valid_clips(cls, clips: Sequence[MediaClip]) -> list[MediaClip]:
+        """过滤有效片段；只清理切片中断残留的空壳占位行，不在读路径因磁盘探测删已完成片段。"""
         valid: list[MediaClip] = []
         for clip in clips:
-            if cls._has_valid_artifact(clip):
-                valid.append(clip)
-            else:
+            if cls._is_incomplete_placeholder(clip):
                 cls._discard_invalid_clip(clip)
+            else:
+                valid.append(clip)
         return valid
 
     @classmethod
@@ -314,18 +331,7 @@ class MediaClipService:
                             "媒体提供方未安装",
                         ) from exc
                     except ProviderOperationError as exc:
-                        status_code = {
-                            "source_not_found": 404,
-                            "authentication_failed": 401,
-                            "unavailable": 503,
-                            "invalid_config": 422,
-                            "unsupported": 422,
-                        }[exc.code]
-                        raise ApiError(
-                            status_code,
-                            f"provider_{exc.code}",
-                            exc.safe_message,
-                        ) from exc
+                        raise provider_error(exc, include_details=False) from exc
                     source_path = cls._workspace_file(workspace, artifact.relative_path)
                     if source_path.suffix.lower() != ".mp4" or not source_path.is_file():
                         raise RuntimeError("clip_output_invalid")
@@ -367,11 +373,11 @@ class MediaClipService:
     @classmethod
     def list_clips(cls, media_id: int) -> list[MediaClipResource]:
         cls._require_media(media_id)
-        clips = cls.valid_clips(list(
+        clips = list(
             MediaClip.select()
-            .where(MediaClip.media == media_id)
+            .where(MediaClip.media == media_id, *cls._completed_clip_conditions())
             .order_by(MediaClip.created_at.desc(), MediaClip.id.desc())
-        ))
+        )
         cover_map = cls.load_cover_map(clips)
         return [
             cls.build_clip_resource(
@@ -393,7 +399,7 @@ class MediaClipService:
     ) -> PageResponse[MediaClipResource]:
         validate_page(page, page_size, error_code="invalid_media_clip_filter")
         order_by = cls._resolve_media_clip_sort(sort)
-        query = MediaClip.select()
+        query = MediaClip.select().where(*cls._completed_clip_conditions())
         # 按番号过滤片段：MediaClip.movie_number 为来源快照列，来源删除后仍可命中。
         normalized_movie_number = (movie_number or "").strip()
         if normalized_movie_number:
@@ -415,13 +421,9 @@ class MediaClipService:
                     )
                 )
             )
-        clips = cls.valid_clips(list(
-            query
-            .order_by(*order_by)
-        ))
-        total = len(clips)
+        total = query.count()
         start = (page - 1) * page_size
-        clips = clips[start : start + page_size]
+        clips = list(query.order_by(*order_by).offset(start).limit(page_size))
         cover_map = cls.load_cover_map(clips)
         items = [
             cls.build_clip_resource(

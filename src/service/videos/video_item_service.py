@@ -46,7 +46,6 @@ from src.schema.videos.items import (
 
 class VideoItemService:
     @staticmethod
-    @staticmethod
     def _require_video(video_id: int) -> VideoItem:
         return require_by_id(VideoItem, video_id, "video_item", error_message="Video item not found")
 

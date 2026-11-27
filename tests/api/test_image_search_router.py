@@ -5,7 +5,7 @@ from fastapi import UploadFile
 from PIL import Image as PillowImage
 
 from src.api.routers.discovery import image_search
-from src.service.discovery.image_search_input import normalize_image_search_query
+from src.service.discovery import normalize_image_search_query
 
 
 def _png_bytes() -> bytes:

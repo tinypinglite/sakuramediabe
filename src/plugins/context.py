@@ -44,6 +44,49 @@ from src.plugins.types import (
 )
 
 
+def _validate_positive_id(value: int, field_name: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{field_name} 必须为正整数")
+
+
+def _validate_cursor_page(after_id: int, limit: int) -> None:
+    if type(after_id) is not int or after_id < 0:
+        raise ValueError("after_id 必须是非负整数")
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("limit 必须在 1 到 1000 之间")
+
+
+def _fetch_cursor_page(query, id_field, *, after_id: int, limit: int) -> tuple[list, int | None]:
+    rows = list(query.where(id_field > after_id).order_by(id_field).limit(limit + 1))
+    page_rows = rows[:limit]
+    return page_rows, (page_rows[-1].id if len(rows) > limit else None)
+
+
+def _resolve_entity_by_id_or_name(
+    model_class,
+    target: int | str,
+    *,
+    field_name: str,
+    label: str,
+    error_code: str,
+    error_message: str,
+):
+    from src.api.exception.errors import ApiError
+
+    if isinstance(target, bool) or not isinstance(target, (int, str)):
+        raise TypeError(f"{field_name} 必须是{label} id 或名称")
+    if isinstance(target, int):
+        found = model_class.get_or_none(model_class.id == target)
+    else:
+        name = target.strip()
+        if not name:
+            raise ValueError(f"{field_name} 名称不能为空")
+        found = model_class.get_or_none(model_class.name == name)
+    if found is None:
+        raise ApiError(404, error_code, error_message, {field_name: target})
+    return found
+
+
 class ActorApi:
     """context.actors：演员只读快照、资料 patch 与头像覆盖写入，不暴露 ORM。"""
 
@@ -66,22 +109,18 @@ class ActorApi:
         return self._to_snapshot(actor) if actor is not None else None
 
     def list_page(self, *, after_id: int = 0, limit: int = 500) -> ActorPage:
-        if type(after_id) is not int or after_id < 0:
-            raise ValueError("after_id 必须是非负整数")
-        if type(limit) is not int or not 1 <= limit <= 1000:
-            raise ValueError("limit 必须在 1 到 1000 之间")
+        _validate_cursor_page(after_id, limit)
         from src.model import Actor
 
-        rows = list(
-            Actor.select()
-            .where(Actor.id > after_id, Actor.merged_into.is_null())
-            .order_by(Actor.id)
-            .limit(limit + 1)
+        page, next_cursor = _fetch_cursor_page(
+            Actor.select().where(Actor.merged_into.is_null()),
+            Actor.id,
+            after_id=after_id,
+            limit=limit,
         )
-        page = rows[:limit]
         return ActorPage(
             items=tuple(self._to_snapshot(actor) for actor in page),
-            next_cursor=page[-1].id if len(rows) > limit else None,
+            next_cursor=next_cursor,
         )
 
     def patch(self, actor_id: int, fields: dict[str, Any], expected_revision: int) -> bool:
@@ -208,24 +247,15 @@ class MovieApi:
 
     def list_page(self, *, after_id: int = 0, limit: int = 500) -> MoviePage:
         """按 Movie.id 游标分页遍历全库，返回不可变影片快照。"""
-        if after_id < 0:
-            raise ValueError("after_id 不能小于 0")
-        if not 1 <= limit <= 1000:
-            raise ValueError("limit 必须在 1 到 1000 之间")
-
+        _validate_cursor_page(after_id, limit)
         from src.model import Movie
 
-        rows = list(
-            Movie.select()
-            .where(Movie.id > after_id)
-            .order_by(Movie.id)
-            .limit(limit + 1)
+        page_rows, next_cursor = _fetch_cursor_page(
+            Movie.select(), Movie.id, after_id=after_id, limit=limit
         )
-        has_more = len(rows) > limit
-        page_rows = rows[:limit]
         return MoviePage(
             items=tuple(self._to_snapshots(page_rows)),
-            next_cursor=page_rows[-1].id if has_more else None,
+            next_cursor=next_cursor,
         )
 
     @staticmethod
@@ -251,10 +281,7 @@ class MovieApi:
         limit: int = 500,
     ) -> MoviePage:
         """按宿主影片筛选逻辑游标查询，返回不可变快照。"""
-        if type(after_id) is not int or after_id < 0:
-            raise ValueError("after_id 必须是非负整数")
-        if type(limit) is not int or not 1 <= limit <= 1000:
-            raise ValueError("limit 必须在 1 到 1000 之间")
+        _validate_cursor_page(after_id, limit)
 
         query_filters = self._coerce_query_filters(filters)
         from src.model import Movie
@@ -264,7 +291,7 @@ class MovieApi:
             MovieNumberSource,
             TagMatchMode,
         )
-        from src.service.catalog.movie_service import MovieService
+        from src.service.catalog.movie_service import MovieListFilter, MovieService
 
         try:
             tag_match = TagMatchMode(query_filters.tag_match)
@@ -292,19 +319,21 @@ class MovieApi:
             raise ValueError("playable 必须是布尔值")
 
         query = MovieService.movie_list_query(
-            actor_id=query_filters.actor_id,
-            tag_ids=list(query_filters.tag_ids) or None,
-            tag_match=tag_match,
-            years=[query_filters.year] if query_filters.year is not None else None,
-            status=status,
-            collection_type=collection_type,
-            series_id=query_filters.series_id,
-            director_name=query_filters.director_name,
-            maker_name=query_filters.maker_name,
-            number_source=number_source,
-            heat_min=query_filters.heat_min,
-            heat_max=query_filters.heat_max,
-            blacklisted=query_filters.blacklisted,
+            MovieListFilter(
+                actor_id=query_filters.actor_id,
+                tag_ids=list(query_filters.tag_ids) or None,
+                tag_match=tag_match,
+                years=[query_filters.year] if query_filters.year is not None else None,
+                status=status,
+                collection_type=collection_type,
+                series_id=query_filters.series_id,
+                director_name=query_filters.director_name,
+                maker_name=query_filters.maker_name,
+                number_source=number_source,
+                heat_min=query_filters.heat_min,
+                heat_max=query_filters.heat_max,
+                blacklisted=query_filters.blacklisted,
+            )
         )
         search = (query_filters.search or "").strip()
         if search:
@@ -321,11 +350,12 @@ class MovieApi:
             )
 
         # movie_list_query 默认按展示字段排序；插件查询使用 id 游标，重设为稳定的 id 顺序。
-        rows = list(query.where(Movie.id > after_id).order_by(Movie.id).limit(limit + 1))
-        page_rows = rows[:limit]
+        page_rows, next_cursor = _fetch_cursor_page(
+            query, Movie.id, after_id=after_id, limit=limit
+        )
         return MoviePage(
             items=tuple(self._to_snapshots(page_rows)),
-            next_cursor=page_rows[-1].id if len(rows) > limit else None,
+            next_cursor=next_cursor,
         )
 
     def patch(
@@ -466,34 +496,22 @@ class VideoApi:
 
     def list_page(self, *, after_id: int = 0, limit: int = 500) -> PluginVideoPage:
         """按 VideoItem.id 游标分页遍历全部普通视频。"""
-        if after_id < 0:
-            raise ValueError("after_id 不能小于 0")
-        if not 1 <= limit <= 1000:
-            raise ValueError("limit 必须在 1 到 1000 之间")
-
+        _validate_cursor_page(after_id, limit)
         from src.model import VideoItem
 
-        rows = list(
-            VideoItem.select()
-            .where(VideoItem.id > after_id)
-            .order_by(VideoItem.id)
-            .limit(limit + 1)
+        page_rows, next_cursor = _fetch_cursor_page(
+            VideoItem.select(), VideoItem.id, after_id=after_id, limit=limit
         )
-        has_more = len(rows) > limit
-        page_rows = rows[:limit]
         return PluginVideoPage(
             items=tuple(self._to_snapshots(page_rows)),
-            next_cursor=page_rows[-1].id if has_more else None,
+            next_cursor=next_cursor,
         )
 
 
 class MediaApi:
     """``context.media``：按影片读取只读媒体快照。"""
 
-    @staticmethod
-    def _validate_positive_id(value: int, field_name: str) -> None:
-        if type(value) is not int or value <= 0:
-            raise ValueError(f"{field_name} 必须为正整数")
+    _validate_positive_id = staticmethod(_validate_positive_id)
 
     @staticmethod
     def _to_snapshot(
@@ -681,10 +699,7 @@ class MediaApi:
 class PluginDownloadService:
     """``context.downloads``：按目标下载器调用宿主搜索与提交链路。"""
 
-    @staticmethod
-    def _validate_positive_id(value: int, field_name: str) -> None:
-        if type(value) is not int or value <= 0:
-            raise ValueError(f"{field_name} 必须为正整数")
+    _validate_positive_id = staticmethod(_validate_positive_id)
 
     @staticmethod
     def _to_target(client) -> PluginDownloadTarget:
@@ -1040,8 +1055,7 @@ class SubscriptionApi:
         )
 
     def get(self, movie_id: int) -> PluginSubscription | None:
-        if type(movie_id) is not int or movie_id <= 0:
-            raise ValueError("movie_id 必须为正整数")
+        _validate_positive_id(movie_id, "movie_id")
         from src.service.catalog.movie_subscription_service import (
             MovieSubscriptionService,
         )
@@ -1068,8 +1082,7 @@ class SubscriptionApi:
             return MovieSubscriptionSearchStateService.reset()
         ids = tuple(dict.fromkeys(movie_ids))
         for movie_id in ids:
-            if type(movie_id) is not int or movie_id <= 0:
-                raise ValueError("movie_ids 必须是正整数")
+            _validate_positive_id(movie_id, "movie_ids")
         if not ids:
             return 0
         return MovieSubscriptionSearchStateService.reset(list(ids))
@@ -1236,19 +1249,10 @@ class CollectionApi:
         from src.model import MomentCollectionItem, PlaylistMovie, VideoCollectionItem
 
         if collection_type == "video":
-            # 视频合集没有插件归属与 key：按名称复用，key 固定为空。
             member_count = VideoCollectionItem.select().where(
                 VideoCollectionItem.collection == collection.id
             ).count()
-            return PluginCollection(
-                collection_type="video",
-                collection_id=collection.id,
-                key="",
-                name=collection.name,
-                description=collection.description,
-                member_count=member_count,
-            )
-        if collection_type == "playlist":
+        elif collection_type == "playlist":
             member_count = PlaylistMovie.select().where(
                 PlaylistMovie.playlist == collection.id
             ).count()
@@ -1267,7 +1271,8 @@ class CollectionApi:
         return PluginCollection(
             collection_type=collection_type,
             collection_id=collection.id,
-            key=collection.plugin_key,
+            # 视频合集没有插件归属与 key：按名称复用，key 固定为空。
+            key="" if collection_type == "video" else collection.plugin_key,
             name=collection.name,
             description=collection.description,
             member_count=member_count,
@@ -1366,26 +1371,16 @@ class CollectionApi:
 
     @staticmethod
     def _resolve_video_collection(collection: int | str):
-        from src.api.exception.errors import ApiError
         from src.model import VideoCollection
 
-        if isinstance(collection, bool) or not isinstance(collection, (int, str)):
-            raise TypeError("collection 必须是合集 id 或名称")
-        if isinstance(collection, int):
-            found = VideoCollection.get_or_none(VideoCollection.id == collection)
-        else:
-            name = collection.strip()
-            if not name:
-                raise ValueError("collection 名称不能为空")
-            found = VideoCollection.get_or_none(VideoCollection.name == name)
-        if found is None:
-            raise ApiError(
-                404,
-                "video_collection_not_found",
-                "视频合集不存在",
-                {"collection": collection},
-            )
-        return found
+        return _resolve_entity_by_id_or_name(
+            VideoCollection,
+            collection,
+            field_name="collection",
+            label="合集",
+            error_code="video_collection_not_found",
+            error_message="视频合集不存在",
+        )
 
     @staticmethod
     def _normalize_video_ids(video_ids) -> list[int]:
@@ -1393,8 +1388,7 @@ class CollectionApi:
         if not normalized:
             raise ValueError("video_ids 不能为空")
         for video_id in normalized:
-            if type(video_id) is not int or video_id <= 0:
-                raise ValueError("video_ids 必须只包含正整数")
+            _validate_positive_id(video_id, "video_ids")
         return normalized
 
     def add_video_items(
@@ -1449,26 +1443,16 @@ class ImportApi:
 
     @staticmethod
     def _library(library: int | str):
-        from src.api.exception.errors import ApiError
         from src.model import MediaLibrary
 
-        if isinstance(library, bool) or not isinstance(library, (int, str)):
-            raise TypeError("library 必须是媒体库 id 或名称")
-        if isinstance(library, int):
-            found = MediaLibrary.get_or_none(MediaLibrary.id == library)
-        else:
-            name = library.strip()
-            if not name:
-                raise ValueError("library 名称不能为空")
-            found = MediaLibrary.get_or_none(MediaLibrary.name == name)
-        if found is None:
-            raise ApiError(
-                404,
-                "media_library_not_found",
-                "媒体库不存在",
-                {"library": library},
-            )
-        return found
+        return _resolve_entity_by_id_or_name(
+            MediaLibrary,
+            library,
+            field_name="library",
+            label="媒体库",
+            error_code="media_library_not_found",
+            error_message="媒体库不存在",
+        )
 
     def list_libraries(self) -> tuple[PluginLibrary, ...]:
         """列出全部媒体库身份；不包含 provider 配置与凭据。"""
