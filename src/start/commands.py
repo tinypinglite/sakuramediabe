@@ -14,9 +14,8 @@ from src.config.config import settings
 from src.model import init_database
 from src.plugins.bundled import DEFAULT_BUNDLE_DIR
 from src.plugins.manager import PluginManager
-from src.service.catalog import MovieThinCoverBackfillService
-from src.service.system import TaskRunConflictError
-from src.service.system.plugin_admin_service import PluginRemovalService
+from src.service.catalog import movie_image_service
+from src.service.system import TaskRunConflictError, plugin_admin_service
 from src.start.initdb import create_tables
 
 
@@ -387,7 +386,7 @@ def plugins_install(plugin_path: Path, sha256: str | None, no_enable: bool):
 def plugins_remove(plugin_id: str):
     """删除插件代码并保留 data/；被媒体库使用的 provider 不可删除。"""
     _ensure_database_ready()
-    _plugin_operation(lambda: PluginRemovalService.remove(plugin_id))
+    _plugin_operation(lambda: plugin_admin_service.remove_plugin_files(plugin_id))
     click.echo(f"插件 {plugin_id} 已删除")
 
 
@@ -497,15 +496,16 @@ def plugins_validate_installation():
 )
 def plugins_clear_field_owners(plugin_id: str, fields: tuple[str, ...], entity: str):
     """解除插件对影片或演员字段、图片的接管，保留字段值与图片。"""
-    from src.service.catalog.ownership_gateway import (
-        ActorOwnershipGateway,
-        MovieOwnershipGateway,
-    )
+    from src.service.catalog import ownership_gateway
 
     _ensure_database_ready()
     try:
-        gateway = ActorOwnershipGateway if entity == "actor" else MovieOwnershipGateway
-        affected = gateway.release_plugin_owners(
+        release_owners = (
+            ownership_gateway.release_actor_plugin_owners
+            if entity == "actor"
+            else ownership_gateway.release_movie_plugin_owners
+        )
+        affected = release_owners(
             plugin_id,
             fields=fields if fields else None,
         )
@@ -594,8 +594,7 @@ def reset_account(username: str, password: str):
 def backfill_movie_thin_cover_images():
     logger.info("CLI backfill-movie-thin-cover-images start")
     _ensure_database_ready()
-    service = MovieThinCoverBackfillService()
-    stats = service.backfill_missing_thin_cover_images()
+    stats = movie_image_service.backfill_missing_thin_cover_images()
     logger.info(
         "CLI backfill-movie-thin-cover-images finished scanned_movies={} updated_movies={} skipped_movies={} failed_movies={}",
         stats["scanned_movies"],

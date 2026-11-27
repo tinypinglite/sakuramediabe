@@ -3,7 +3,7 @@ from datetime import datetime
 import pytest
 
 from src.model import Media, MediaLibrary, Movie, MovieTag, Tag, VideoItem
-from src.service.playback.media_service import MediaService
+from src.service.playback import media_service
 
 
 def _headers(client, user):
@@ -57,19 +57,19 @@ def test_pagination_excludes_vr_numbers_and_returns_all_versions(test_db):
             MovieTag.create(movie=movie, tag=tag)
         for index in range(3):
             Media.create(movie=movie, library=library, file_name=str(index), updated_at=timestamp)
-    first = MediaService.list_multi_version_movies(page_size=1)
-    second = MediaService.list_multi_version_movies(page=2, page_size=1)
+    first = media_service.list_multi_version_movies(page_size=1)
+    second = media_service.list_multi_version_movies(page=2, page_size=1)
     assert first.total == second.total == 3
     assert first.items[0].movie_number == 'MULTI-001'
     assert second.items[0].movie_number == 'MULTI-002'
     assert len(second.items[0].media_items) == 3
     Media.delete_by_id(first.items[0].media_items[0].id)
-    assert MediaService.list_multi_version_movies().items[0].media_count == 2
+    assert media_service.list_multi_version_movies().items[0].media_count == 2
     Media.delete_by_id(first.items[0].media_items[1].id)
-    after = MediaService.list_multi_version_movies(page_size=1)
+    after = media_service.list_multi_version_movies(page_size=1)
     assert after.total == 2
     assert after.items[0].movie_number == 'MULTI-002'
-    assert MediaService.list_multi_version_movies(page=4, page_size=1).items == []
+    assert media_service.list_multi_version_movies(page=4, page_size=1).items == []
 
 
 def test_requires_authentication(client):

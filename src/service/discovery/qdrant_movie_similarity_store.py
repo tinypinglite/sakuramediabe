@@ -9,7 +9,7 @@ from typing import Any
 
 from src.config.config import register_settings_reload_hook
 
-from .qdrant_base import QdrantStoreBase, qdrant_models
+from .qdrant_base import QdrantConnection, qdrant_models
 
 
 class MovieSimilarityIndexError(RuntimeError):
@@ -30,11 +30,10 @@ class MovieSimilaritySearchHit:
     score: float
 
 
-class QdrantMovieSimilarityStore(QdrantStoreBase):
+class QdrantMovieSimilarityStore:
     ALIAS_NAME = "movie_metadata_similarity"
     COLLECTION_PREFIX = "movie_metadata_similarity_v1_"
     VECTOR_NAME = "metadata"
-    _dependency_error_cls = MovieSimilarityUnavailableError
 
     def __init__(
         self,
@@ -43,13 +42,18 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
         api_key: str | None = None,
         client: Any | None = None,
     ) -> None:
-        super().__init__(url=url, api_key=api_key, client=client)
+        self._conn = QdrantConnection(
+            url=url,
+            api_key=api_key,
+            client=client,
+            dependency_error_cls=MovieSimilarityUnavailableError,
+        )
         # alias 只会被原子替换、不会被删除，就绪状态单调递增，只缓存已就绪。
         self._alias_ready = False
 
     def get_alias_target(self) -> str | None:
         try:
-            aliases = self._get_client().get_aliases().aliases
+            aliases = self._conn.get_client().get_aliases().aliases
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
         for alias in aliases:
@@ -68,7 +72,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
     def list_index_collections(self) -> list[str]:
         """列出本索引前缀下的全部集合，用于清理历史遗留。"""
         try:
-            collections = self._get_client().get_collections().collections
+            collections = self._conn.get_client().get_collections().collections
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
         return [
@@ -80,7 +84,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
     def create_collection(self, collection_name: str) -> None:
         models = qdrant_models()
         try:
-            self._get_client().create_collection(
+            self._conn.get_client().create_collection(
                 collection_name=collection_name,
                 vectors_config={},
                 sparse_vectors_config={
@@ -118,15 +122,15 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
             for movie_id, indices, values in points
         ]
         try:
-            # 复用基类瞬时断连重试，避免 30w 级重建中途因单次连接抖动整批失败。
-            self._upsert_points(qdrant_points, collection_name=collection_name)
+            # 复用公共连接断连重试，避免 30w 级重建中途因单次连接抖动整批失败。
+            self._conn.upsert_points(qdrant_points, collection_name=collection_name)
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
 
     def count(self, collection_name: str) -> int:
         try:
             return int(
-                self._get_client()
+                self._conn.get_client()
                 .count(collection_name=collection_name, exact=True)
                 .count
             )
@@ -153,7 +157,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
         )
         try:
             # 同一请求内删旧 alias、挂新 alias，查询侧不会看到半成品索引。
-            self._get_client().update_collection_aliases(
+            self._conn.get_client().update_collection_aliases(
                 change_aliases_operations=operations
             )
         except Exception as exc:
@@ -163,7 +167,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
 
     def delete_collection(self, collection_name: str) -> None:
         try:
-            self._get_client().delete_collection(collection_name=collection_name)
+            self._conn.get_client().delete_collection(collection_name=collection_name)
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
 
@@ -181,7 +185,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
 
         models = qdrant_models()
         try:
-            source_points = self._get_client().retrieve(
+            source_points = self._conn.get_client().retrieve(
                 collection_name=self.ALIAS_NAME,
                 ids=unique_source_ids,
                 with_payload=False,
@@ -207,7 +211,7 @@ class QdrantMovieSimilarityStore(QdrantStoreBase):
                 for movie_id in searchable_ids
             ]
             responses = (
-                self._get_client().query_batch_points(
+                self._conn.get_client().query_batch_points(
                     collection_name=self.ALIAS_NAME,
                     requests=requests,
                 )

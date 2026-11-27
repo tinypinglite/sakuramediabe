@@ -1,6 +1,6 @@
 from src.api.exception.errors import ApiError
 from src.model import Movie
-from src.service.catalog import MovieMetadataRefreshService, MovieService
+from src.service.catalog import movie_metadata_service, movie_service
 
 
 def _auth_headers(client, account_user):
@@ -17,11 +17,9 @@ def test_refresh_movie_metadata_returns_latest_detail(
     movie = Movie.create(movie_number="ABC-001", title="旧标题")
     headers = _auth_headers(client, account_user)
     monkeypatch.setattr(
-        MovieMetadataRefreshService,
+        movie_metadata_service,
         "refresh_movie_metadata",
-        classmethod(
-            lambda _cls, movie_number: MovieService.get_movie_detail(movie_number)
-        ),
+        lambda movie_number: movie_service.get_movie_detail(movie_number),
     )
 
     response = client.post(
@@ -39,7 +37,7 @@ def test_refresh_movie_metadata_preserves_api_error_code(
     Movie.create(movie_number="ABC-001", title="旧标题")
     headers = _auth_headers(client, account_user)
 
-    def missing(_cls, _movie_number):
+    def missing(_movie_number):
         raise ApiError(
             404,
             "movie_metadata_not_found",
@@ -47,9 +45,9 @@ def test_refresh_movie_metadata_preserves_api_error_code(
         )
 
     monkeypatch.setattr(
-        MovieMetadataRefreshService,
+        movie_metadata_service,
         "refresh_movie_metadata",
-        classmethod(missing),
+        missing,
     )
 
     response = client.post(

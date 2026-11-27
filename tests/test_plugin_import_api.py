@@ -30,7 +30,7 @@ from src.plugins.provider_protocol import (
     BrowsePage,
     ProviderOperationError,
 )
-from src.service.videos.video_collection_service import VideoCollectionService
+from src.service.videos import video_collection_service
 
 
 def _library(name: str = "插件导入库") -> MediaLibrary:
@@ -278,7 +278,7 @@ def test_get_or_create_by_name_recovers_from_concurrent_create(test_db, monkeypa
     monkeypatch.setattr(VideoCollection, "get_or_none", flaky_get_or_none)
     monkeypatch.setattr(VideoCollection, "create", failing_create)
 
-    collection = VideoCollectionService.get_or_create_by_name("并发合集")
+    collection = video_collection_service.get_or_create_by_name("并发合集")
 
     assert collection.id == existing.id
     assert calls["count"] == 2

@@ -4,7 +4,7 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
 )
 from src.service.playback.media_maintenance_service import (
-    MediaFileHashBackfillService,
+    backfill_missing_file_hashes,
 )
 
 
@@ -51,7 +51,7 @@ def test_backfill_calculates_only_missing_file_hashes(test_db, monkeypatch):
     )
     reporter = Reporter()
 
-    stats = MediaFileHashBackfillService.backfill_missing_file_hashes(reporter=reporter)
+    stats = backfill_missing_file_hashes(reporter=reporter)
 
     assert stats == {
         "missing_media": 2,
@@ -96,7 +96,7 @@ def test_backfill_continues_after_a_provider_failure(test_db, monkeypatch):
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage()
     )
 
-    stats = MediaFileHashBackfillService.backfill_missing_file_hashes(
+    stats = backfill_missing_file_hashes(
         reporter=Reporter()
     )
 

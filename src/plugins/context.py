@@ -125,12 +125,12 @@ class ActorApi:
 
     def patch(self, actor_id: int, fields: dict[str, Any], expected_revision: int) -> bool:
         from src.model import Actor
-        from src.service.catalog.ownership_gateway import ActorOwnershipGateway
+        from src.service.catalog.ownership_gateway import patch_actor_plugin
 
         canonical = Actor.resolve_canonical(actor_id)
         if canonical is None:
             return False
-        return ActorOwnershipGateway.patch_plugin(
+        return patch_actor_plugin(
             canonical.id, self._plugin_id, fields, expected_revision
         )
 
@@ -142,17 +142,17 @@ class ActorApi:
         ``image_path`` 必须位于插件自己的 ``data/`` 目录内；人工上传的头像覆盖
         或别的插件已持有时返回 False 且零修改。
         """
-        from src.service.catalog.actor_service import ActorService
+        from src.service.catalog import actor_service
 
-        return ActorService.set_profile_image_override(
+        return actor_service.set_profile_image_override(
             actor_id, self._plugin_id, image_path, expected_revision
         )
 
     def clear_profile_image(self, actor_id: int, expected_revision: int) -> bool:
         """移除插件自己写入的头像覆盖，回到宿主原头像；人工覆盖不受影响。"""
-        from src.service.catalog.actor_service import ActorService
+        from src.service.catalog import actor_service
 
-        return ActorService.clear_profile_image_override(
+        return actor_service.clear_profile_image_override(
             actor_id, self._plugin_id, expected_revision
         )
 
@@ -160,7 +160,7 @@ class ActorApi:
 class MovieApi:
     """``context.movies``：影片只读快照与受保护字段 patch（v2-lite 契约 v2）。
 
-    读取和 patch 都不暴露 ORM 对象；写入只经 MovieOwnershipGateway，插件拿不到
+    读取和 patch 都不暴露 ORM 对象；写入只经 ownership_gateway 模块，插件拿不到
     任何可写句柄。字段 owner 与 revision 语义见 v2-lite 设计文档第 3/4 节。
     """
 
@@ -291,10 +291,8 @@ class MovieApi:
             MovieNumberSource,
             TagMatchMode,
         )
-        from src.service.catalog.movie_query_service import (
-            MovieListFilter,
-            MovieQueryService,
-        )
+        from src.service.catalog import movie_query_service
+        from src.service.catalog.movie_query_service import MovieListFilter
         from src.service.helpers import playable_exists_expression
 
         try:
@@ -322,7 +320,7 @@ class MovieApi:
         if query_filters.playable is not None and type(query_filters.playable) is not bool:
             raise ValueError("playable 必须是布尔值")
 
-        query = MovieQueryService.movie_list_query(
+        query = movie_query_service.movie_list_query(
             MovieListFilter(
                 actor_id=query_filters.actor_id,
                 tag_ids=list(query_filters.tag_ids) or None,
@@ -373,9 +371,9 @@ class MovieApi:
         不存在、revision 不匹配、字段由人工/其他插件持有，或试图屏蔽已订阅影片时，
         返回 False 且整次零修改；插件应重新读取 snapshot 后决定是否重试。
         """
-        from src.service.catalog.ownership_gateway import MovieOwnershipGateway
+        from src.service.catalog.ownership_gateway import patch_movie_plugin
 
-        return MovieOwnershipGateway.patch_plugin(
+        return patch_movie_plugin(
             movie_id,
             self._plugin_id,
             fields,
@@ -390,9 +388,9 @@ class MovieApi:
         ``image_path`` 必须位于插件自己的 ``data/`` 目录内；版本或 owner 冲突
         返回 False。替换会同步重算薄封面并清理旧图。
         """
-        from src.service.catalog.movie_image_service import MovieImageWriteService
+        from src.service.catalog import movie_image_service
 
-        return MovieImageWriteService().set_cover(
+        return movie_image_service.set_movie_cover_image(
             movie_id, self._plugin_id, image_path, expected_revision
         )
 
@@ -400,9 +398,9 @@ class MovieApi:
         self, movie_id: int, image_paths: list[str], expected_revision: int
     ) -> bool:
         """整组替换剧情图并取得 owner；传空列表表示清空。路径规则同 ``set_cover``。"""
-        from src.service.catalog.movie_image_service import MovieImageWriteService
+        from src.service.catalog import movie_image_service
 
-        return MovieImageWriteService().set_plot_images(
+        return movie_image_service.set_movie_plot_images(
             movie_id, self._plugin_id, image_paths, expected_revision
         )
 
@@ -413,16 +411,16 @@ class SubtitleApi:
     @staticmethod
     def list(movie_id: int) -> tuple[SubtitleAsset, ...]:
         """列出仍可访问的字幕；影片不存在时抛 SubtitleReadError。"""
-        from src.service.catalog.movie_subtitle_service import MovieSubtitleService
+        from src.service.catalog import movie_subtitle_service
 
-        return MovieSubtitleService.list_subtitle_assets(movie_id)
+        return movie_subtitle_service.list_subtitle_assets(movie_id)
 
     @staticmethod
     def read(movie_id: int, subtitle_id: int) -> SubtitleContent:
         """读取属于该影片的字幕，最多 10 MiB；失败抛 SubtitleReadError。"""
-        from src.service.catalog.movie_subtitle_service import MovieSubtitleService
+        from src.service.catalog import movie_subtitle_service
 
-        return MovieSubtitleService.read_subtitle_content(movie_id, subtitle_id)
+        return movie_subtitle_service.read_subtitle_content(movie_id, subtitle_id)
 
 
 class VideoApi:
@@ -434,13 +432,13 @@ class VideoApi:
 
         from src.common.media_formats import normalize_media_resolution
         from src.model import Media, VideoCollectionItem
-        from src.service.videos.video_item_service import VideoItemService
+        from src.service.videos import video_item_service
 
         if not videos:
             return []
         video_ids = [video.id for video in videos]
         # 一页内批量聚合媒体统计、首条有效媒体与合集归属，避免逐个视频查询。
-        stats = VideoItemService.media_stats(video_ids)
+        stats = video_item_service.media_stats(video_ids)
         first_media_ids = (
             Media.select(fn.MIN(Media.id))
             .where((Media.video_item.in_(video_ids)) & (Media.valid == True))
@@ -774,11 +772,11 @@ class PluginDownloadService:
         """可限定下载器；省略时沿用宿主索引器绑定路由，固定每条候选的目标。"""
         if download_client_id is not None:
             self._validate_positive_id(download_client_id, "download_client_id")
+        from src.service.transfers.downloads import search_service
         from src.service.transfers.downloads.common import require_client
-        from src.service.transfers.downloads.search_service import DownloadSearchService
 
         client = require_client(download_client_id) if download_client_id is not None else None
-        raw_candidates = DownloadSearchService().search_candidates(
+        raw_candidates = search_service.search_candidates(
             movie_number=movie_number,
             indexer_kind=indexer_kind,
             download_client_id=download_client_id,
@@ -834,11 +832,9 @@ class PluginDownloadService:
             )
 
         from src.schema.transfers.downloads import DownloadRequestCreateRequest
-        from src.service.transfers.downloads.request_service import (
-            DownloadRequestService,
-        )
+        from src.service.transfers.downloads import request_service
 
-        response = DownloadRequestService().create_request(
+        response = request_service.create_request(
             DownloadRequestCreateRequest(
                 client_id=client.id,
                 movie_number=normalized_movie_number,
@@ -868,12 +864,10 @@ class PluginDownloadService:
 
         from src.common.errors import ApiError
         from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
+        from src.service.transfers.downloads import request_service
         from src.service.transfers.downloads.common import (
             require_client,
             validate_non_empty,
-        )
-        from src.service.transfers.downloads.request_service import (
-            DownloadRequestService,
         )
 
         normalized_movie_number = validate_non_empty(
@@ -900,7 +894,7 @@ class PluginDownloadService:
                 },
             )
 
-        response = DownloadRequestService().create_manual_request(
+        response = request_service.create_manual_request(
             client_id=client.id,
             media_kind="jav",
             torrent_bytes=torrent_bytes,
@@ -920,16 +914,14 @@ class PluginDownloadService:
     ) -> PluginDownloadResult:
         """把插件拿到的 ed2k / 磁力外链提交成下载任务；已有活跃任务就直接返回它。"""
         from src.common.errors import ApiError
-        from src.service.transfers.downloads.request_service import (
-            DownloadRequestService,
-        )
+        from src.service.transfers.downloads import request_service
 
         active_task_id = self._active_task_id(movie_number)
         if active_task_id is not None:
             return PluginDownloadResult(task_id=active_task_id, created=False)
 
         try:
-            response = DownloadRequestService().create_manual_request(
+            response = request_service.create_manual_request(
                 client_id=download_client_id,
                 media_kind="jav",
                 source_uri=source_uri,
@@ -1021,16 +1013,14 @@ class SubscriptionApi:
             MovieSubscriptionSort,
             MovieSubscriptionStatus,
         )
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionService,
-        )
+        from src.service.catalog import movie_subscription_service
 
         try:
             parsed_status = MovieSubscriptionStatus(status)
             parsed_sort = MovieSubscriptionSort(sort)
         except ValueError as exc:
             raise ValueError(f"订阅筛选值无效: {exc}") from exc
-        page_resource = MovieSubscriptionService.list_subscriptions(
+        page_resource = movie_subscription_service.list_subscriptions(
             page=page,
             page_size=page_size,
             status=parsed_status,
@@ -1045,51 +1035,41 @@ class SubscriptionApi:
         )
 
     def count_by_status(self) -> PluginSubscriptionStatusCounts:
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionService,
-        )
+        from src.service.catalog import movie_subscription_service
 
-        resource = MovieSubscriptionService.count_by_status()
+        resource = movie_subscription_service.count_by_status()
         return PluginSubscriptionStatusCounts(
             counts=MappingProxyType(resource.model_dump()),
         )
 
     def get(self, movie_id: int) -> PluginSubscription | None:
         _validate_positive_id(movie_id, "movie_id")
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionService,
-        )
+        from src.service.catalog import movie_subscription_service
 
-        resource = MovieSubscriptionService.get_subscription(movie_id)
+        resource = movie_subscription_service.get_subscription(movie_id)
         return self._to_snapshot(resource) if resource is not None else None
 
     def subscribe(self, movie_number: str) -> None:
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionService,
-        )
+        from src.service.catalog import movie_subscription_service
 
-        MovieSubscriptionService.set_subscription(movie_number, True)
+        movie_subscription_service.set_subscription(movie_number, True)
 
     def unsubscribe(self, movie_number: str) -> None:
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionService,
-        )
+        from src.service.catalog import movie_subscription_service
 
-        MovieSubscriptionService.unsubscribe_movie(movie_number)
+        movie_subscription_service.unsubscribe_movie(movie_number)
 
     def reset_search(self, movie_ids: Collection[int] | None = None) -> int:
-        from src.service.catalog.movie_subscription_service import (
-            MovieSubscriptionSearchStateService,
-        )
+        from src.service.catalog import movie_subscription_service
 
         if movie_ids is None:
-            return MovieSubscriptionSearchStateService.reset()
+            return movie_subscription_service.reset_search_state()
         ids = tuple(dict.fromkeys(movie_ids))
         for movie_id in ids:
             _validate_positive_id(movie_id, "movie_ids")
         if not ids:
             return 0
-        return MovieSubscriptionSearchStateService.reset(list(ids))
+        return movie_subscription_service.reset_search_state(list(ids))
 
 
 class NotificationApi:
@@ -1172,9 +1152,9 @@ class NotificationApi:
         related_resource_type: str | None = None,
         related_resource_id: int | None = None,
     ) -> PluginNotification:
-        from src.service.system.activity.notifications import NotificationService
+        from src.service.system.activity import notifications
 
-        resource = NotificationService.create(
+        resource = notifications.create_notification(
             self._draft(
                 category=category,
                 title=title,
@@ -1204,9 +1184,9 @@ class NotificationApi:
         related_resource_type: str | None = None,
         related_resource_id: int | None = None,
     ) -> PluginNotification:
-        from src.service.system.activity.notifications import NotificationService
+        from src.service.system.activity import notifications
 
-        resource = NotificationService.create_once(
+        resource = notifications.create_notification_once(
             self._draft(
                 category=category,
                 title=title,
@@ -1223,20 +1203,20 @@ class NotificationApi:
         return self._to_snapshot(resource)
 
     def resolve(self, dedupe_key: str) -> int:
-        from src.service.system.activity.notifications import NotificationService
+        from src.service.system.activity import notifications
 
         namespaced_key = self._dedupe_key(dedupe_key)
         if namespaced_key is None:
             raise ValueError("dedupe_key 不能为空")
-        return NotificationService.release_notification_dedupe_key(
+        return notifications.release_notification_dedupe_key(
             namespaced_key
         )
 
     def list(self, *, after_id: int = 0, limit: int = 100) -> tuple[PluginNotification, ...]:
         """按通知 ID 升序增量读取宿主通知；只读，不改变已读状态。"""
-        from src.service.system.activity.notifications import NotificationService
+        from src.service.system.activity import notifications
 
-        resources = NotificationService.list_notifications_after(
+        resources = notifications.list_notifications_after(
             after_id=after_id, limit=limit
         )
         return tuple(self._to_snapshot(resource) for resource in resources)
@@ -1265,11 +1245,9 @@ class CollectionApi:
                 MomentCollectionItem.collection == collection.id
             ).count()
         else:
-            from src.service.collections.clip_collection_service import (
-                ClipCollectionService,
-            )
+            from src.service.collections import clip_collection_service
 
-            member_count = ClipCollectionService.collection_counts([collection.id]).get(
+            member_count = clip_collection_service.collection_counts([collection.id]).get(
                 collection.id, 0
             )
         return PluginCollection(
@@ -1285,25 +1263,21 @@ class CollectionApi:
     def ensure_playlist(
         self, key: str, name: str, description: str | None = None
     ) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "playlist",
-            PluginCollectionService.ensure_playlist(
+            plugin_collection_service.ensure_playlist(
                 self._plugin_id, key, name, description
             ),
         )
 
     def set_playlist_movies(self, key: str, movie_numbers) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "playlist",
-            PluginCollectionService.set_playlist_movies(
+            plugin_collection_service.set_playlist_movies(
                 self._plugin_id, key, movie_numbers
             ),
         )
@@ -1311,25 +1285,21 @@ class CollectionApi:
     def ensure_moment(
         self, key: str, name: str, description: str | None = None
     ) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "moment",
-            PluginCollectionService.ensure_moment(
+            plugin_collection_service.ensure_moment(
                 self._plugin_id, key, name, description
             ),
         )
 
     def set_moment_points(self, key: str, point_ids) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "moment",
-            PluginCollectionService.set_moment_points(
+            plugin_collection_service.set_moment_points(
                 self._plugin_id, key, point_ids
             ),
         )
@@ -1337,25 +1307,21 @@ class CollectionApi:
     def ensure_clip(
         self, key: str, name: str, description: str | None = None
     ) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "clip",
-            PluginCollectionService.ensure_clip(
+            plugin_collection_service.ensure_clip(
                 self._plugin_id, key, name, description
             ),
         )
 
     def set_clip_clips(self, key: str, clip_ids) -> PluginCollection:
-        from src.service.collections.plugin_collection_service import (
-            PluginCollectionService,
-        )
+        from src.service.collections import plugin_collection_service
 
         return self._to_collection(
             "clip",
-            PluginCollectionService.set_clip_clips(
+            plugin_collection_service.set_clip_clips(
                 self._plugin_id, key, clip_ids
             ),
         )
@@ -1364,13 +1330,11 @@ class CollectionApi:
         self, name: str, description: str | None = None
     ) -> PluginCollection:
         """按名称获取或创建视频合集；已存在的同名合集原样复用，不覆盖其字段。"""
-        from src.service.videos.video_collection_service import (
-            VideoCollectionService,
-        )
+        from src.service.videos import video_collection_service
 
         return self._to_collection(
             "video",
-            VideoCollectionService.get_or_create_by_name(name, description),
+            video_collection_service.get_or_create_by_name(name, description),
         )
 
     @staticmethod
@@ -1401,9 +1365,7 @@ class CollectionApi:
         """把视频幂等加入指定合集；任一视频不存在时报 404。"""
         from src.common.errors import ApiError
         from src.model import VideoItem
-        from src.service.videos.video_collection_service import (
-            VideoCollectionService,
-        )
+        from src.service.videos import video_collection_service
 
         target = self._resolve_video_collection(collection)
         normalized = self._normalize_video_ids(video_ids)
@@ -1422,20 +1384,18 @@ class CollectionApi:
                 {"video_ids": missing},
             )
         for video_id in normalized:
-            VideoCollectionService.add_video(target.id, video_id)
+            video_collection_service.add_video(target.id, video_id)
         return self._to_collection("video", target)
 
     def remove_video_items(
         self, collection: int | str, video_ids
     ) -> PluginCollection:
         """把视频从合集移除；不存在的视频 id 静默跳过，幂等。"""
-        from src.service.videos.video_collection_service import (
-            VideoCollectionService,
-        )
+        from src.service.videos import video_collection_service
 
         target = self._resolve_video_collection(collection)
         normalized = self._normalize_video_ids(video_ids)
-        VideoCollectionService.remove_videos(target.id, normalized)
+        video_collection_service.remove_videos(target.id, normalized)
         return self._to_collection("video", target)
 
 
@@ -1481,12 +1441,10 @@ class ImportApi:
     ) -> PluginBrowsePage:
         """浏览目标媒体库的 provider 存储；返回的 source_ref 可直接用于 enqueue。"""
         from src.schema.transfers.media_import import ImportBrowseRequest
-        from src.service.transfers.imports.provider_browse_service import (
-            ProviderBrowseService,
-        )
+        from src.service.transfers.imports import provider_browse_service
 
         target = self._library(library)
-        response = ProviderBrowseService.browse(
+        response = provider_browse_service.browse(
             ImportBrowseRequest(
                 library_id=target.id,
                 parent_ref=parent_ref,
@@ -1520,7 +1478,7 @@ class ImportApi:
     ) -> PluginImportBatch:
         """按 provider 引用发起媒体库导入；导入复用宿主任务队列，同媒体库任务按 FIFO 排队。"""
         from src.schema.transfers.media_import import ImportRequest
-        from src.service.transfers.imports.task_service import ImportTaskService
+        from src.service.transfers.imports import task_service as import_task_service
 
         target = self._library(library)
         if not isinstance(source_ref, Mapping) or not source_ref:
@@ -1532,7 +1490,7 @@ class ImportApi:
             source_disposition=source_disposition,
             collection_id=collection_id,
         )
-        accepted = ImportTaskService.enqueue(
+        accepted = import_task_service.enqueue(
             request,
             trigger_type="plugin",
             plugin_id=self._plugin_id,
@@ -1546,11 +1504,11 @@ class ImportApi:
     def get(self, task_run_id: int) -> PluginImportStatus | None:
         """读取本插件发起的导入任务状态；不属于本插件或不存在时返回 None。"""
         from src.model import BackgroundTaskRun
-        from src.service.transfers.imports.task_service import ImportTaskService
+        from src.service.transfers.imports import task_service as import_task_service
 
         task_run = BackgroundTaskRun.get_or_none(
             (BackgroundTaskRun.id == task_run_id)
-            & (BackgroundTaskRun.task_key == ImportTaskService.TASK_KEY)
+            & (BackgroundTaskRun.task_key == import_task_service.IMPORT_TASK_KEY)
         )
         if task_run is None:
             return None
@@ -1716,9 +1674,9 @@ class PluginContext:
         language: str | None = None,
     ):
         """给影片写入一段字幕内容；统一处理扩展名校验、去重、落盘与登记。"""
-        from src.service.catalog.movie_subtitle_service import MovieSubtitleService
+        from src.service.catalog import movie_subtitle_service
 
-        return MovieSubtitleService.import_subtitle_content(
+        return movie_subtitle_service.import_subtitle_content(
             movie_number,
             content,
             filename,
@@ -1730,19 +1688,16 @@ class PluginContext:
         progress_callback=None,
     ) -> dict[str, int]:
         """同步当前插件声明的全部排行榜来源，返回统计 dict。"""
-        from src.service.discovery.ranking_service import (
-            RANKING_SOURCE_OWNERS,
-            RankingSyncService,
-        )
+        from src.service.discovery import ranking_service
 
         source_keys = tuple(
             source_key
-            for source_key, owner in RANKING_SOURCE_OWNERS.items()
+            for source_key, owner in ranking_service.RANKING_SOURCE_OWNERS.items()
             if owner == self.plugin_id
         )
         if not source_keys:
             raise RuntimeError(f"插件 {self.plugin_id} 未注册排行榜来源")
-        return RankingSyncService().sync_all_rankings(
+        return ranking_service.sync_all_rankings(
             progress_callback=progress_callback,
             source_keys=source_keys,
         )
@@ -1754,16 +1709,13 @@ class PluginContext:
         period: str | None = None,
     ) -> dict[str, int | str]:
         """同步单个榜单；source_key 必须是本插件声明的来源。"""
-        from src.service.discovery.ranking_service import (
-            RANKING_SOURCE_OWNERS,
-            RankingSyncService,
-        )
+        from src.service.discovery import ranking_service
 
-        if RANKING_SOURCE_OWNERS.get(source_key) != self.plugin_id:
+        if ranking_service.RANKING_SOURCE_OWNERS.get(source_key) != self.plugin_id:
             raise ValueError(
                 f"排行榜来源 {source_key} 不属于插件 {self.plugin_id}"
             )
-        return RankingSyncService().sync_board_period(
+        return ranking_service.sync_board_period(
             source_key=source_key,
             board_key=board_key,
             period=period,

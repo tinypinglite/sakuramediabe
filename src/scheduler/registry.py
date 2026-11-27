@@ -17,10 +17,12 @@ from src.plugins.loader import PLUGIN_LOAD_ERRORS, load_enabled_plugins
 from src.plugins.provider_protocol import refresh_media_provider_registry
 from src.scheduler.contracts import JobDefinition
 from src.scheduler.ranking_plugin_adapter import apply_plugin_ranking_sources
-from src.service.catalog.image_pack_service import MovieAssetPackBackfillService
-from src.service.catalog.movie_stats_sync_service import MovieStatsSyncService
-from src.service.catalog.movie_subscription_service import (
-    MovieSubscriptionSearchStateService,
+from src.service.catalog import (
+    image_pack_service,
+    movie_stats_sync_service,
+    movie_subscription_service,
+    subscribed_actor_movie_sync_service,
+    tag_service,
 )
 from src.service.catalog.plugin_sources import (
     MetadataSourceService,
@@ -29,29 +31,21 @@ from src.service.catalog.plugin_sources import (
 )
 from src.service.catalog.subscribed_actor_movie_sync_service import (
     ActorSubscriptionSyncParams,
-    SubscribedActorMovieSyncService,
 )
-from src.service.catalog.tag_service import TagNameNormalizeService
 from src.service.discovery import (
-    DailyRecommendationService,
-    ImageSearchIndexService,
-    MomentRecommendationService,
-    MovieRecommendationService,
+    daily_recommendation_service,
+    image_search_index_service,
+    moment_recommendation_service,
+    recommendation_service,
 )
 from src.service.playback import (
-    MediaFileHashBackfillService,
-    MediaTagRetagService,
-    MediaThumbnailPackBackfillService,
-    MediaThumbnailService,
-    MediaValidityScanService,
-    MediaVideoInfoBackfillService,
+    media_maintenance_service,
+    media_tag_service,
+    media_thumbnail_service,
 )
-from src.service.system import ActivityCleanupService
+from src.service.system import activity_cleanup_service
 from src.service.system.plugin_test_service import PluginTestService
-from src.service.transfers.downloads.auto_download_service import (
-    SubscribedMovieAutoDownloadService,
-)
-from src.service.transfers.downloads.sync_service import DownloadSyncService
+from src.service.transfers.downloads import auto_download_service, sync_service
 
 # ---------------------------------------------------------------------------
 # 并发道定义
@@ -77,33 +71,33 @@ LANE_CONCURRENCY: dict[str, int] = {
 
 
 def _run_library_import(reporter, params: dict[str, Any]) -> dict:
-    from src.service.transfers.imports.task_service import ImportTaskService
+    from src.service.transfers.imports import task_service as import_task_service
 
-    return ImportTaskService.execute(reporter, params)
+    return import_task_service.execute(reporter, params)
 
 
 def _recover_library_imports() -> dict[str, int]:
-    from src.service.transfers.imports.task_service import ImportTaskService
+    from src.service.transfers.imports import task_service as import_task_service
 
-    return ImportTaskService.recover_interrupted_downloads()
+    return import_task_service.recover_interrupted_downloads()
 
 
 def _run_media_storage_transfer(reporter, params: dict[str, Any]) -> dict:
-    from src.service.transfers.media_transfer_service import MediaTransferTaskService
+    from src.service.transfers import media_transfer_service
 
-    return MediaTransferTaskService.execute(reporter, params)
+    return media_transfer_service.execute(reporter, params)
 
 
 def _recover_media_storage_transfers() -> dict[str, int]:
-    from src.service.transfers.media_transfer_service import MediaTransferTaskService
+    from src.service.transfers import media_transfer_service
 
-    return MediaTransferTaskService.recover_interrupted_transfers()
+    return media_transfer_service.recover_interrupted_transfers()
 
 
 def _run_batch_operation(reporter, params: dict[str, Any]) -> dict:
-    from src.service.system.batch_operation_service import BatchOperationTaskService
+    from src.service.system import batch_operation_service
 
-    return BatchOperationTaskService.execute(reporter, params)
+    return batch_operation_service.execute(reporter, params)
 
 
 def _run_gfriends_filetree_refresh(_reporter, params: dict[str, Any]) -> dict:
@@ -162,14 +156,16 @@ QUEUE_TASK_REGISTRY: dict[str, JobDefinition] = {
 
 BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
     JobDefinition(
-        task_key=SubscribedActorMovieSyncService.TASK_KEY,
+        task_key=subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_TASK_KEY,
         log_name="actor-subscription-sync",
         cli_name="sync-subscribed-actor-movies",
         cli_help="执行一次订阅演员影片列表同步",
         cron_setting="actor_subscription_sync_cron",
         params_schema=ActorSubscriptionSyncParams,
-        handler=lambda reporter, params: SubscribedActorMovieSyncService().run(
-            reporter=reporter, params=params
+        handler=lambda reporter, params: (
+            subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(
+                reporter=reporter, params=params
+            )
         ),
     ),
     JobDefinition(
@@ -178,20 +174,20 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="auto-download-subscribed-movies",
         cli_help="执行一次已订阅缺失影片自动下载",
         cron_setting="subscribed_movie_auto_download_cron",
-        handler=lambda reporter, _params: SubscribedMovieAutoDownloadService().run(reporter=reporter),
+        handler=lambda reporter, _params: auto_download_service.run(reporter=reporter),
         business_recovery=lambda: {
             "recovered_running_movies": (
-                MovieSubscriptionSearchStateService.recover_interrupted_running_movies()
+                movie_subscription_service.recover_interrupted_running_movies()
             )
         },
     ),
     JobDefinition(
-        task_key=MovieStatsSyncService.TASK_KEY,
+        task_key=movie_stats_sync_service.MOVIE_STATS_SYNC_TASK_KEY,
         log_name="movie-stats-sync",
         cli_name="sync-movie-stats",
         cli_help="按绑定插件刷新影片互动数与热度",
         cron_setting="movie_stats_sync_cron",
-        handler=lambda reporter, params: MovieStatsSyncService.run(
+        handler=lambda reporter, params: movie_stats_sync_service.run(
             reporter=reporter, params=params
         ),
     ),
@@ -201,7 +197,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="sync-download-tasks",
         cli_help="执行一次下载任务状态同步",
         cron_setting="download_task_sync_cron",
-        handler=lambda _reporter, _params: DownloadSyncService().sync_all_clients(),
+        handler=lambda _reporter, _params: sync_service.sync_all_clients(),
     ),
     JobDefinition(
         task_key="download_task_auto_import",
@@ -209,85 +205,85 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="auto-import-download-tasks",
         cli_help="执行一次已完成下载自动导入",
         cron_setting="download_task_auto_import_cron",
-        handler=lambda _reporter, _params: DownloadSyncService().enqueue_auto_imports(),
+        handler=lambda _reporter, _params: sync_service.enqueue_auto_imports(),
     ),
     JobDefinition(
-        task_key=MediaFileHashBackfillService.TASK_KEY,
+        task_key=media_maintenance_service.MEDIA_FILE_HASH_BACKFILL_TASK_KEY,
         log_name="media-file-hash-backfill",
         cli_name="backfill-media-file-hashes",
         cli_help="执行一次空媒体文件哈希补算",
         cron_setting="media_file_hash_backfill_cron",
-        handler=lambda reporter, _params: MediaFileHashBackfillService.backfill_missing_file_hashes(
+        handler=lambda reporter, _params: media_maintenance_service.backfill_missing_file_hashes(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=MediaTagRetagService.TASK_KEY,
+        task_key=media_tag_service.MEDIA_TAG_RETAG_TASK_KEY,
         log_name="media-tag-retag",
         cli_name="retag-media",
         cli_help="按当前标签规则重算媒体文件标签",
         manual_only=True,
-        handler=lambda reporter, _params: MediaTagRetagService.retag_all_jav_media(
+        handler=lambda reporter, _params: media_tag_service.retag_all_jav_media(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=MediaVideoInfoBackfillService.TASK_KEY,
+        task_key=media_maintenance_service.MEDIA_VIDEO_INFO_BACKFILL_TASK_KEY,
         log_name="media-video-info-backfill",
         cli_name="backfill-media-video-info",
         cli_help="媒体信息回填",
         manual_only=True,
-        handler=lambda reporter, _params: MediaVideoInfoBackfillService.backfill_missing_video_infos(
+        handler=lambda reporter, _params: media_maintenance_service.backfill_missing_video_infos(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=MediaValidityScanService.TASK_KEY,
+        task_key=media_maintenance_service.MEDIA_FILE_SCAN_TASK_KEY,
         log_name="media-file-scan",
         cli_name="scan-media-files",
         cli_help="执行一次媒体文件巡检",
         cron_setting="media_file_scan_cron",
-        handler=lambda reporter, _params: MediaValidityScanService.scan_media_validity(
+        handler=lambda reporter, _params: media_maintenance_service.scan_media_validity(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key="media_thumbnail_generation",
+        task_key=media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY,
         log_name="media-thumbnail-generation",
         cli_name="generate-media-thumbnails",
         cli_help="执行一次媒体缩略图生成",
         cron_setting="media_thumbnail_cron",
-        handler=lambda reporter, _params: MediaThumbnailService.generate_pending_thumbnails(
+        handler=lambda reporter, _params: media_thumbnail_service.generate_pending_thumbnails(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=MediaThumbnailPackBackfillService.TASK_KEY,
+        task_key=media_maintenance_service.MEDIA_THUMBNAIL_PACK_BACKFILL_TASK_KEY,
         log_name="media-thumbnail-pack-backfill",
         cli_name="backfill-media-thumbnail-packs",
         cli_help="媒体缩略图打包回填（存量单文件 → thumbnails.zip）",
         manual_only=True,
-        handler=lambda reporter, _params: MediaThumbnailPackBackfillService.backfill(
+        handler=lambda reporter, _params: media_maintenance_service.backfill_media_thumbnail_packs(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=MovieAssetPackBackfillService.TASK_KEY,
+        task_key=image_pack_service.MOVIE_ASSET_PACK_BACKFILL_TASK_KEY,
         log_name="movie-asset-pack-backfill",
         cli_name="backfill-movie-asset-packs",
         cli_help="影片图片打包回填（封面/薄封面/剧情图 → assets.zip）",
         manual_only=True,
-        handler=lambda reporter, _params: MovieAssetPackBackfillService.backfill(
+        handler=lambda reporter, _params: image_pack_service.backfill(
             reporter=reporter,
         ),
     ),
     JobDefinition(
-        task_key=TagNameNormalizeService.TASK_KEY,
+        task_key=tag_service.TAG_NAME_NORMALIZE_TASK_KEY,
         log_name="tag-name-normalize",
         cli_name="normalize-tag-names",
         cli_help="按当前账号语言统一影片标签",
         manual_only=True,
-        handler=lambda reporter, _params: TagNameNormalizeService.normalize_tags(
+        handler=lambda reporter, _params: tag_service.normalize_tags(
             reporter=reporter,
         ),
     ),
@@ -297,7 +293,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="index-image-search",
         cli_help="持续构建缩略图和剧情图的搜索向量索引，直到待处理队列为空",
         cron_setting="image_search_index_cron",
-        handler=lambda reporter, params: ImageSearchIndexService().index_pending_images(
+        handler=lambda reporter, params: image_search_index_service.index_pending_images(
             progress_callback=reporter.progress_callback,
             reset=params.get("reset") is True,
         ),
@@ -308,7 +304,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="recompute-movie-similarities",
         cli_help="执行一次影片相似度全量重算",
         cron_setting="movie_similarity_recompute_cron",
-        handler=lambda reporter, _params: MovieRecommendationService().recompute_all(
+        handler=lambda reporter, _params: recommendation_service.recompute_all(
             progress_callback=reporter.progress_callback,
         ),
     ),
@@ -318,7 +314,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="generate-moment-recommendations",
         cli_help="执行一次推荐时刻生成",
         cron_setting="moment_recommendation_generate_cron",
-        handler=lambda reporter, _params: MomentRecommendationService().generate_recommendations(
+        handler=lambda reporter, _params: moment_recommendation_service.generate_recommendations(
             progress_callback=reporter.progress_callback,
         ),
     ),
@@ -328,7 +324,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="generate-daily-recommendations",
         cli_help="执行一次每日推荐快照生成",
         cron_setting="daily_recommendation_generate_cron",
-        handler=lambda reporter, _params: DailyRecommendationService.generate_latest_snapshot(
+        handler=lambda reporter, _params: daily_recommendation_service.generate_latest_snapshot(
             progress_callback=reporter.progress_callback,
         ),
     ),
@@ -346,7 +342,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="cleanup-activity-records",
         cli_help="执行一次活动中心记录清理（任务运行 / 已读通知）",
         cron_setting="activity_cleanup_cron",
-        handler=lambda _reporter, _params: ActivityCleanupService().cleanup(),
+        handler=lambda _reporter, _params: activity_cleanup_service.cleanup(),
     ),
 ]
 

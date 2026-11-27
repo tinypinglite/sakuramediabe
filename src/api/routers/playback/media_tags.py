@@ -7,7 +7,7 @@ from src.schema.playback.media_tags import (
     MediaTagResource,
     MediaTagUpsertRequest,
 )
-from src.service.playback.media_tag_service import MediaTagService
+from src.service.playback import media_tag_service
 
 router = APIRouter(
     prefix="/media-tags",
@@ -21,7 +21,7 @@ def list_media_tags(
     query: str | None = Query(default=None),
     sort: str | None = Query(default=None),
 ):
-    return MediaTagService.list_tags(query=query, sort=sort)
+    return media_tag_service.list_tags(query=query, sort=sort)
 
 
 @router.post(
@@ -30,13 +30,13 @@ def list_media_tags(
     status_code=status.HTTP_201_CREATED,
 )
 def create_media_tag(payload: MediaTagUpsertRequest):
-    return MediaTagService.create_tag(payload)
+    return media_tag_service.create_tag(payload)
 
 
 @router.post("/preview", response_model=MediaTagPreviewResponse)
 def preview_media_tags(payload: MediaTagPreviewRequest):
     return MediaTagPreviewResponse(
-        matches=MediaTagService.preview(
+        matches=media_tag_service.preview(
             file_name=payload.file_name,
             release_title=payload.release_title,
             release_description=payload.release_description,
@@ -46,10 +46,10 @@ def preview_media_tags(payload: MediaTagPreviewRequest):
 
 @router.put("/{tag_id}", response_model=MediaTagResource)
 def update_media_tag(tag_id: int, payload: MediaTagUpsertRequest):
-    return MediaTagService.update_tag(tag_id, payload)
+    return media_tag_service.update_tag(tag_id, payload)
 
 
 @router.delete("/{tag_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_media_tag(tag_id: int):
-    MediaTagService.delete_tag(tag_id)
+    media_tag_service.delete_tag(tag_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

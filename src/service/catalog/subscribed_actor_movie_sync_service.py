@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from loguru import logger
@@ -22,6 +23,7 @@ from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.helpers import find_movie_by_number
 
+ACTOR_SUBSCRIPTION_SYNC_TASK_KEY = "actor_subscription_sync"
 MAX_PAGES_PER_SOURCE = 500
 
 
@@ -31,150 +33,145 @@ class ActorSubscriptionSyncParams(BaseModel):
     mode: Literal["incremental", "full"] = "incremental"
 
 
-class SubscribedActorMovieSyncService:
-    TASK_KEY = "actor_subscription_sync"
+def _actor_ref(actor: Actor) -> PluginActorRef:
+    primary_key = (actor.name or "").strip().casefold()
+    alias_names = [
+        name
+        for name in split_actor_alias_name(actor.alias_name)
+        if name.casefold() != primary_key
+    ]
+    return PluginActorRef(
+        actor_id=actor.id,
+        name=actor.name,
+        alias_names=alias_names,
+        gender=actor.gender,
+    )
 
-    def __init__(
-        self,
-        *,
-        import_service: CatalogImportService | None = None,
-    ):
-        self._import_service = import_service
 
-    @property
-    def import_service(self) -> CatalogImportService:
-        if self._import_service is None:
-            self._import_service = CatalogImportService()
-        return self._import_service
-
-    @staticmethod
-    def _actor_ref(actor: Actor) -> PluginActorRef:
-        primary_key = (actor.name or "").strip().casefold()
-        alias_names = [
-            name
-            for name in split_actor_alias_name(actor.alias_name)
-            if name.casefold() != primary_key
-        ]
-        return PluginActorRef(
-            actor_id=actor.id,
-            name=actor.name,
-            alias_names=alias_names,
-            gender=actor.gender,
+def _subscribed_actors() -> list[Actor]:
+    return list(
+        Actor.select(Actor.id, Actor.name, Actor.alias_name, Actor.gender)
+        .where(
+            Actor.is_subscribed == True,
+            Actor.merged_into.is_null(),
         )
+        .order_by(Actor.id)
+    )
 
-    @staticmethod
-    def _subscribed_actors() -> list[Actor]:
-        return list(
-            Actor.select(Actor.id, Actor.name, Actor.alias_name, Actor.gender)
-            .where(
-                Actor.is_subscribed == True,
-                Actor.merged_into.is_null(),
+
+def _fetch_source_numbers(
+    fetch_page,
+    actor: PluginActorRef,
+    mode: Literal["incremental", "full"],
+) -> tuple[list[str] | None, Exception | None]:
+    numbers: list[str] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    try:
+        for _ in range(MAX_PAGES_PER_SOURCE):
+            result = fetch_page(
+                PluginActorMovieQuery(actor=actor, cursor=cursor, mode=mode)
             )
-            .order_by(Actor.id)
+            if result is None:
+                return (numbers or None), None
+            page = PluginActorMoviePage.model_validate(result)
+            numbers.extend(page.movie_numbers)
+            if page.next_cursor is None:
+                return numbers, None
+            if page.next_cursor in seen_cursors:
+                raise ValueError("插件返回了重复的演员影片游标")
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+        raise ValueError(
+            f"插件演员影片翻页超过上限 {MAX_PAGES_PER_SOURCE} 页"
         )
+    except Exception as exc:
+        return (numbers or None), exc
 
-    @staticmethod
-    def _fetch_source_numbers(
-        fetch_page,
-        actor: PluginActorRef,
-        mode: Literal["incremental", "full"],
-    ) -> tuple[list[str] | None, Exception | None]:
-        numbers: list[str] = []
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        try:
-            for _ in range(MAX_PAGES_PER_SOURCE):
-                result = fetch_page(
-                    PluginActorMovieQuery(actor=actor, cursor=cursor, mode=mode)
-                )
-                if result is None:
-                    return (numbers or None), None
-                page = PluginActorMoviePage.model_validate(result)
-                numbers.extend(page.movie_numbers)
-                if page.next_cursor is None:
-                    return numbers, None
-                if page.next_cursor in seen_cursors:
-                    raise ValueError("插件返回了重复的演员影片游标")
-                seen_cursors.add(page.next_cursor)
-                cursor = page.next_cursor
-            raise ValueError(
-                f"插件演员影片翻页超过上限 {MAX_PAGES_PER_SOURCE} 页"
-            )
-        except Exception as exc:
-            return (numbers or None), exc
 
-    @staticmethod
-    def _ensure_actor_link(movie, actor: Actor) -> bool:
-        owners = movie.field_owners or {}
-        if owners.get(MOVIE_ACTOR_LIST_FIELD) == MANUAL_MOVIE_FIELD_OWNER:
-            return False
-        try:
-            _, created = MovieActor.get_or_create(movie=movie, actor=actor)
-        except Exception as exc:
-            logger.warning(
-                "Actor movie sync link failed actor_id={} movie_id={} detail={}",
-                actor.id,
-                movie.id,
-                exc,
-            )
-            return False
-        return created
-
-    @staticmethod
-    def _emit(reporter, **payload) -> None:
-        if reporter is not None:
-            reporter.emit(**payload)
-
-    def run(self, reporter=None, params=None) -> dict[str, Any]:
-        config = (
-            params
-            if isinstance(params, ActorSubscriptionSyncParams)
-            else ActorSubscriptionSyncParams.model_validate(params or {})
+def _ensure_actor_link(movie, actor: Actor) -> bool:
+    owners = movie.field_owners or {}
+    if owners.get(MOVIE_ACTOR_LIST_FIELD) == MANUAL_MOVIE_FIELD_OWNER:
+        return False
+    try:
+        _, created = MovieActor.get_or_create(movie=movie, actor=actor)
+    except Exception as exc:
+        logger.warning(
+            "Actor movie sync link failed actor_id={} movie_id={} detail={}",
+            actor.id,
+            movie.id,
+            exc,
         )
-        sources = MetadataSourceService.enabled_actor_movie_sources()
-        actors = self._subscribed_actors()
-        stats: dict[str, Any] = {
-            "status": "ok" if sources else "skipped",
-            "reason": None if sources else "no_actor_movie_source",
-            "mode": config.mode,
-            "sources": [entry[0] for entry in sources],
-            "total_actors": len(actors),
-            "processed_actors": 0,
-            "failed_actors": 0,
-            "unresolved_actors": 0,
-            "source_calls": 0,
-            "source_failures": 0,
-            "discovered_movies": 0,
-            "existing_movies": 0,
-            "imported_movies": 0,
-            "failed_movies": 0,
-            "linked_movies": 0,
-        }
-        logger.info(
-            "Subscribed actor movie sync start actors={} sources={} mode={}",
-            len(actors),
-            stats["sources"],
-            config.mode,
-        )
-        if not sources:
-            logger.info("Subscribed actor movie sync skipped: no capable source")
-            return stats
+        return False
+    return created
 
-        self.import_service.reset_actor_lookup()
-        discovered_keys: set[str] = set()
-        self._emit(
-            reporter,
-            current=0,
+
+def _emit(reporter, **payload) -> None:
+    if reporter is not None:
+        reporter.emit(**payload)
+
+
+def sync_subscribed_actor_movies(
+    reporter=None,
+    params=None,
+    *,
+    import_service: CatalogImportService | None = None,
+) -> dict[str, Any]:
+    config = (
+        params
+        if isinstance(params, ActorSubscriptionSyncParams)
+        else ActorSubscriptionSyncParams.model_validate(params or {})
+    )
+    sources = MetadataSourceService.enabled_actor_movie_sources()
+    actors = _subscribed_actors()
+    stats: dict[str, Any] = {
+        "status": "ok" if sources else "skipped",
+        "reason": None if sources else "no_actor_movie_source",
+        "mode": config.mode,
+        "sources": [entry[0] for entry in sources],
+        "total_actors": len(actors),
+        "processed_actors": 0,
+        "failed_actors": 0,
+        "unresolved_actors": 0,
+        "source_calls": 0,
+        "source_failures": 0,
+        "discovered_movies": 0,
+        "existing_movies": 0,
+        "imported_movies": 0,
+        "failed_movies": 0,
+        "linked_movies": 0,
+    }
+    logger.info(
+        "Subscribed actor movie sync start actors={} sources={} mode={}",
+        len(actors),
+        stats["sources"],
+        config.mode,
+    )
+    if not sources:
+        logger.info("Subscribed actor movie sync skipped: no capable source")
+        return stats
+
+    discovered_keys: set[str] = set()
+    _emit(
+        reporter,
+        current=0,
+        total=len(actors),
+        text=translate(
+            "tasks.actor_subscription_sync.progress.start",
             total=len(actors),
-            text=translate(
-                "tasks.actor_subscription_sync.progress.start",
-                total=len(actors),
-            ),
-            summary_patch=stats,
-        )
+        ),
+        summary_patch=stats,
+    )
 
+    service_ctx = (
+        nullcontext(import_service)
+        if import_service is not None
+        else CatalogImportService()
+    )
+    with service_ctx as importer:
+        importer.reset_actor_lookup()
         for index, actor in enumerate(actors, start=1):
-            actor_ref = self._actor_ref(actor)
+            actor_ref = _actor_ref(actor)
             movie_numbers: dict[str, str] = {}
             resolved = False
             actor_source_failures = 0
@@ -184,7 +181,7 @@ class SubscribedActorMovieSyncService:
                 if fetch_page is None:
                     continue
                 stats["source_calls"] += 1
-                numbers, error = self._fetch_source_numbers(
+                numbers, error = _fetch_source_numbers(
                     fetch_page, actor_ref, config.mode
                 )
                 if error is not None:
@@ -220,13 +217,13 @@ class SubscribedActorMovieSyncService:
                     existing = find_movie_by_number(number)
                     if existing is not None:
                         stats["existing_movies"] += 1
-                        if self._ensure_actor_link(existing, actor):
+                        if _ensure_actor_link(existing, actor):
                             stats["linked_movies"] += 1
                         continue
                     try:
                         movie, created = MetadataSourceService.import_by_number(
                             number,
-                            self.import_service,
+                            importer,
                             force_subscribed=False,
                         )
                     except Exception as exc:
@@ -244,7 +241,7 @@ class SubscribedActorMovieSyncService:
                         stats["imported_movies"] += 1
                     else:
                         stats["existing_movies"] += 1
-                    if self._ensure_actor_link(movie, actor):
+                    if _ensure_actor_link(movie, actor):
                         stats["linked_movies"] += 1
 
             stats["processed_actors"] = index
@@ -258,7 +255,7 @@ class SubscribedActorMovieSyncService:
                 stats["imported_movies"],
                 stats["failed_movies"],
             )
-            self._emit(
+            _emit(
                 reporter,
                 current=index,
                 total=len(actors),
@@ -272,17 +269,17 @@ class SubscribedActorMovieSyncService:
                 summary_patch=stats,
             )
 
-        self._emit(
-            reporter,
-            current=len(actors),
-            total=len(actors),
-            text=translate(
-                "tasks.actor_subscription_sync.progress.finished",
-                actors=stats["processed_actors"],
-                imported=stats["imported_movies"],
-                failed=stats["failed_movies"],
-            ),
-            summary_patch=stats,
-        )
-        logger.info("Subscribed actor movie sync finished stats={}", stats)
-        return stats
+    _emit(
+        reporter,
+        current=len(actors),
+        total=len(actors),
+        text=translate(
+            "tasks.actor_subscription_sync.progress.finished",
+            actors=stats["processed_actors"],
+            imported=stats["imported_movies"],
+            failed=stats["failed_movies"],
+        ),
+        summary_patch=stats,
+    )
+    logger.info("Subscribed actor movie sync finished stats={}", stats)
+    return stats

@@ -6,7 +6,6 @@ from src.model import Image, Media, MediaClip, MediaLibrary, MediaThumbnail, Mov
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY, ClipArtifact
 from src.schema.playback.clips import MediaClipCreateRequest
 from src.service.playback import media_clip_service
-from src.service.playback.media_clip_service import MediaClipService
 
 
 def test_invalid_clip_placeholder_is_removed_and_regenerated(
@@ -39,12 +38,12 @@ def test_invalid_clip_placeholder_is_removed_and_regenerated(
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
     monkeypatch.setattr(
-        media_clip_service.MediaMetadataProbeService,
+        media_clip_service.media_metadata_probe_service,
         "probe_file",
         lambda _path: SimpleNamespace(duration_seconds=10),
     )
 
-    resource, created = MediaClipService.create_clip(
+    resource, created = media_clip_service.create_clip(
         media.id,
         MediaClipCreateRequest(
             start_thumbnail_id=start_thumbnail.id,
@@ -56,4 +55,4 @@ def test_invalid_clip_placeholder_is_removed_and_regenerated(
     assert created is True
     assert resource.clip_id != stale.id
     assert MediaClip.get_or_none(MediaClip.id == stale.id) is None
-    assert MediaClipService.list_media_clips().total == 1
+    assert media_clip_service.list_media_clips().total == 1

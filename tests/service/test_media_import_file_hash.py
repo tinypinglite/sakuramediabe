@@ -2,7 +2,7 @@ import pytest
 
 from src.model import Media, MediaLibrary, Movie, VideoItem
 from src.plugins.provider_protocol import ImportFile, StagedMedia
-from src.service.transfers.imports.import_service import MediaImportService
+from src.service.transfers.imports import import_service
 
 
 def test_create_media_persists_provider_file_hash(test_db):
@@ -35,7 +35,7 @@ def test_create_media_persists_provider_file_hash(test_db):
             assert media.file_size_bytes == staged.size_bytes
             return file_hash
 
-    media = MediaImportService._create_media(
+    media = import_service._create_media(
         storage=Storage(),
         movie=movie,
         video_item=None,
@@ -86,7 +86,7 @@ def test_create_media_normalizes_provider_resolution(
         def compute_file_hash(self, *, media):
             return "media-file-hash-v1:" + "b" * 40
 
-    media = MediaImportService._create_media(
+    media = import_service._create_media(
         storage=Storage(),
         movie=None,
         video_item=video,

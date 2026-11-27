@@ -24,7 +24,7 @@ from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
 from src.model import BackgroundTaskRun
 from src.model.base import get_database
-from src.service.system.activity.task_runs import TaskRunService
+from src.service.system.activity import task_runs
 
 # 与 APS 现有互斥命名空间保持一致。
 QUEUE_MUTEX_PREFIX = "aps:"
@@ -51,243 +51,237 @@ class TaskQueueConflictError(RuntimeError):
         self.blocking_task_run_id = blocking_task_run_id
 
 
-class TaskQueueService:
-    @staticmethod
-    def build_mutex_key(task_key: str) -> str:
-        return f"{QUEUE_MUTEX_PREFIX}{task_key}"
+def build_mutex_key(task_key: str) -> str:
+    return f"{QUEUE_MUTEX_PREFIX}{task_key}"
 
-    @classmethod
-    def enqueue(
-        cls,
-        *,
-        task_key: str,
-        trigger_type: str,
-        task_name: str | None = None,
-        params: dict[str, Any] | None = None,
-        conflict: str = "skip",
-    ) -> BackgroundTaskRun | None:
-        """入队一次执行。conflict="skip" 返回 None（scheduled 的 coalesce 语义），
-        conflict="raise" 抛 TaskQueueConflictError 并带上阻塞方 run id（manual 用）。"""
-        if conflict not in ("skip", "raise"):
-            raise ValueError(f"unsupported_conflict_policy: {conflict}")
-        mutex_key = cls.build_mutex_key(task_key)
-        try:
-            return TaskRunService.create_task_run(
-                task_key=task_key,
-                task_name=task_name,
-                trigger_type=trigger_type,
-                state="pending",
-                mutex_key=mutex_key,
-                params=params,
+
+def enqueue(
+    *,
+    task_key: str,
+    trigger_type: str,
+    task_name: str | None = None,
+    params: dict[str, Any] | None = None,
+    conflict: str = "skip",
+) -> BackgroundTaskRun | None:
+    """入队一次执行。conflict="skip" 返回 None（scheduled 的 coalesce 语义），
+    conflict="raise" 抛 TaskQueueConflictError 并带上阻塞方 run id（manual 用）。"""
+    if conflict not in ("skip", "raise"):
+        raise ValueError(f"unsupported_conflict_policy: {conflict}")
+    mutex_key = build_mutex_key(task_key)
+    try:
+        return task_runs.create_task_run(
+            task_key=task_key,
+            task_name=task_name,
+            trigger_type=trigger_type,
+            state="pending",
+            mutex_key=mutex_key,
+            params=params,
+        )
+    except IntegrityError:
+        if conflict == "skip":
+            return None
+        blocking = task_runs.find_task_run_by_mutex_key(mutex_key)
+        raise TaskQueueConflictError(
+            task_key, blocking.id if blocking is not None else None
+        ) from None
+
+
+def settle_bootstrap_blocker(
+    *,
+    task_key: str,
+    task_run_id: int,
+) -> BackgroundTaskRun | None:
+    """锁定并收敛 bootstrap 冲突行，只回收两个内建引导任务的过期租约。
+
+    返回锁内最新快照；行不存在或已不属于目标 task_key 时返回 None。过期判断与
+    失败终态写入位于同一 PostgreSQL 行锁事务，避免先扫 lease、后强制回收时误伤
+    已续租任务的 TOCTOU 窗口。
+    """
+    if task_key not in BOOTSTRAP_QUEUE_TASK_KEYS:
+        raise ValueError(f"unsupported_bootstrap_task_key: {task_key}")
+
+    current = utc_now_for_db()
+    with get_database().atomic():
+        task_run = (
+            BackgroundTaskRun.select()
+            .where(
+                BackgroundTaskRun.id == task_run_id,
+                BackgroundTaskRun.task_key == task_key,
             )
-        except IntegrityError:
-            if conflict == "skip":
-                return None
-            blocking = TaskRunService.find_task_run_by_mutex_key(mutex_key)
-            raise TaskQueueConflictError(
-                task_key, blocking.id if blocking is not None else None
-            ) from None
-
-    @classmethod
-    def settle_bootstrap_blocker(
-        cls,
-        *,
-        task_key: str,
-        task_run_id: int,
-    ) -> BackgroundTaskRun | None:
-        """锁定并收敛 bootstrap 冲突行，只回收两个内建引导任务的过期租约。
-
-        返回锁内最新快照；行不存在或已不属于目标 task_key 时返回 None。过期判断与
-        失败终态写入位于同一 PostgreSQL 行锁事务，避免先扫 lease、后强制回收时误伤
-        已续租任务的 TOCTOU 窗口。
-        """
-        if task_key not in BOOTSTRAP_QUEUE_TASK_KEYS:
-            raise ValueError(f"unsupported_bootstrap_task_key: {task_key}")
-
-        current = utc_now_for_db()
-        with get_database().atomic():
-            task_run = (
-                BackgroundTaskRun.select()
-                .where(
-                    BackgroundTaskRun.id == task_run_id,
-                    BackgroundTaskRun.task_key == task_key,
-                )
-                .for_update()
-                .first()
+            .for_update()
+            .first()
+        )
+        if task_run is None:
+            return None
+        if (
+            task_run.state == "running"
+            and task_run.lease_expires_at is not None
+            and task_run.lease_expires_at < current
+        ):
+            # 已持有行锁，直接在锁内完成失败收口。
+            task_runs.fail_locked_task_run(
+                task_run,
+                error_message=translate(
+                    "system.queue.bootstrap_lease_expired",
+                    default=BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
+                ),
+                result_summary={
+                    INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
+                },
             )
-            if task_run is None:
-                return None
-            if (
-                task_run.state == "running"
-                and task_run.lease_expires_at is not None
-                and task_run.lease_expires_at < current
-            ):
-                # 已持有行锁，直接在锁内完成失败收口。
-                TaskRunService.fail_locked_task_run(
-                    task_run,
-                    error_message=translate(
-                        "system.queue.bootstrap_lease_expired",
-                        default=BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
-                    ),
-                    result_summary={
-                        INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
-                    },
-                )
-            return task_run
+        return task_run
 
-    @classmethod
-    def claim_next(
-        cls,
-        *,
-        lease_seconds: int = DEFAULT_LEASE_SECONDS,
-        include_task_keys: set[str] | None = None,
-        exclude_task_keys: set[str] | None = None,
-    ) -> BackgroundTaskRun | None:
-        """领取最早到期的队列行并置 running + 租约；无可领取行返回 None。
 
-        SKIP LOCKED 保证多 worker 并发领取互不阻塞、也不会重复领取同一行。
-        include/exclude 供并发道（lane）按 task_key 划分领取范围。
-        带 ``scope_key`` 的行按 scope 串行：同 scope 已有 running 时保持 pending 排队，
-        不同 scope 不受影响。
-        """
-        current = utc_now_for_db()
-        conditions = [
-            BackgroundTaskRun.state == "pending",
-            BackgroundTaskRun.scheduled_at.is_null(False),
-            BackgroundTaskRun.scheduled_at <= current,
-        ]
-        if include_task_keys:
-            conditions.append(BackgroundTaskRun.task_key.in_(tuple(include_task_keys)))
-        if exclude_task_keys:
-            conditions.append(
-                BackgroundTaskRun.task_key.not_in(tuple(exclude_task_keys))
-            )
-        # 同 scope 已有 running 行时，后续 pending 行保持排队；不同 scope 可继续领取。
-        active_scope = BackgroundTaskRun.alias("active_scope")
+def claim_next(
+    *,
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    include_task_keys: set[str] | None = None,
+    exclude_task_keys: set[str] | None = None,
+) -> BackgroundTaskRun | None:
+    """领取最早到期的队列行并置 running + 租约；无可领取行返回 None。
+
+    SKIP LOCKED 保证多 worker 并发领取互不阻塞、也不会重复领取同一行。
+    include/exclude 供并发道（lane）按 task_key 划分领取范围。
+    带 ``scope_key`` 的行按 scope 串行：同 scope 已有 running 时保持 pending 排队，
+    不同 scope 不受影响。
+    """
+    current = utc_now_for_db()
+    conditions = [
+        BackgroundTaskRun.state == "pending",
+        BackgroundTaskRun.scheduled_at.is_null(False),
+        BackgroundTaskRun.scheduled_at <= current,
+    ]
+    if include_task_keys:
+        conditions.append(BackgroundTaskRun.task_key.in_(tuple(include_task_keys)))
+    if exclude_task_keys:
         conditions.append(
-            ~fn.EXISTS(
-                active_scope.select(active_scope.id).where(
-                    (active_scope.state == "running")
-                    & (active_scope.scope_key == BackgroundTaskRun.scope_key)
-                )
+            BackgroundTaskRun.task_key.not_in(tuple(exclude_task_keys))
+        )
+    # 同 scope 已有 running 行时，后续 pending 行保持排队；不同 scope 可继续领取。
+    active_scope = BackgroundTaskRun.alias("active_scope")
+    conditions.append(
+        ~fn.EXISTS(
+            active_scope.select(active_scope.id).where(
+                (active_scope.state == "running")
+                & (active_scope.scope_key == BackgroundTaskRun.scope_key)
             )
         )
-        candidate = (
-            BackgroundTaskRun.select(BackgroundTaskRun.id)
-            .where(*conditions)
+    )
+    candidate = (
+        BackgroundTaskRun.select(BackgroundTaskRun.id)
+        .where(*conditions)
+        .order_by(BackgroundTaskRun.id.asc())
+        .limit(1)
+        .for_update("FOR UPDATE SKIP LOCKED")
+    )
+    try:
+        with get_database().atomic():
+            claimed = list(
+                BackgroundTaskRun.update(
+                    state="running",
+                    started_at=fn.COALESCE(BackgroundTaskRun.started_at, current),
+                    lease_expires_at=current + timedelta(seconds=lease_seconds),
+                    updated_at=current,
+                )
+                .where(BackgroundTaskRun.id.in_(candidate))
+                .returning(BackgroundTaskRun)
+                .execute()
+            )
+    except IntegrityError:
+        # 两个 worker 同时领取同一 scope 时，部分唯一索引只允许一个 running。
+        # 落败者本轮放弃，下一轮会因 NOT EXISTS 过滤掉该行。
+        return None
+    if not claimed:
+        return None
+    return claimed[0]
+
+
+def renew_leases(
+    task_run_ids: Iterable[int],
+    *,
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+) -> int:
+    run_ids = list(task_run_ids)
+    if not run_ids:
+        return 0
+    current = utc_now_for_db()
+    return (
+        BackgroundTaskRun.update(
+            lease_expires_at=current + timedelta(seconds=lease_seconds),
+            updated_at=current,
+        )
+        .where(
+            BackgroundTaskRun.id.in_(run_ids),
+            BackgroundTaskRun.state == "running",
+        )
+        .execute()
+    )
+
+
+def recover_interrupted_runs() -> list[BackgroundTaskRun]:
+    """单 APS 启动时回收旧进程遗留任务，必须在领取线程启动前调用。"""
+    with get_database().atomic():
+        interrupted = list(
+            BackgroundTaskRun.select()
+            .where(
+                BackgroundTaskRun.state == "running",
+                BackgroundTaskRun.scheduled_at.is_null(False),
+            )
             .order_by(BackgroundTaskRun.id.asc())
-            .limit(1)
+            .for_update()
+        )
+        message = translate(
+            "system.queue.interrupted_on_restart",
+            default=INTERRUPTED_ERROR_MESSAGE,
+        )
+        for task_run in interrupted:
+            task_runs.fail_locked_task_run(
+                task_run,
+                error_message=message,
+            )
+        return interrupted
+
+
+def recover_expired_leases(
+    *, error_message: str | None = None
+) -> list[BackgroundTaskRun]:
+    """在单个 PostgreSQL 事务内锁定并回收租约过期的 running 行。
+
+    固定一次 ``now``，候选通过 ``FOR UPDATE SKIP LOCKED`` 领取并在锁内再次校验；
+    heartbeat 先持锁/续租则本轮跳过，recovery 先持锁则 heartbeat 的 state 条件更新
+    为 0，并发 recovery 也只有持锁方能完成终态与通知。领域侧联动仍由调用方处理。
+    """
+    message = error_message or translate(
+        "system.queue.lease_expired",
+        default=LEASE_EXPIRED_ERROR_MESSAGE,
+    )
+    current = utc_now_for_db()
+    recovered: list[BackgroundTaskRun] = []
+    with get_database().atomic():
+        candidates = (
+            BackgroundTaskRun.select()
+            .where(
+                BackgroundTaskRun.state == "running",
+                BackgroundTaskRun.lease_expires_at.is_null(False),
+                BackgroundTaskRun.lease_expires_at < current,
+            )
+            .order_by(BackgroundTaskRun.id.asc())
             .for_update("FOR UPDATE SKIP LOCKED")
         )
-        try:
-            with get_database().atomic():
-                claimed = list(
-                    BackgroundTaskRun.update(
-                        state="running",
-                        started_at=fn.COALESCE(BackgroundTaskRun.started_at, current),
-                        lease_expires_at=current + timedelta(seconds=lease_seconds),
-                        updated_at=current,
-                    )
-                    .where(BackgroundTaskRun.id.in_(candidate))
-                    .returning(BackgroundTaskRun)
-                    .execute()
-                )
-        except IntegrityError:
-            # 两个 worker 同时领取同一 scope 时，部分唯一索引只允许一个 running。
-            # 落败者本轮放弃，下一轮会因 NOT EXISTS 过滤掉该行。
-            return None
-        if not claimed:
-            return None
-        return claimed[0]
-
-    @classmethod
-    def renew_leases(
-        cls,
-        task_run_ids: Iterable[int],
-        *,
-        lease_seconds: int = DEFAULT_LEASE_SECONDS,
-    ) -> int:
-        run_ids = list(task_run_ids)
-        if not run_ids:
-            return 0
-        current = utc_now_for_db()
-        return (
-            BackgroundTaskRun.update(
-                lease_expires_at=current + timedelta(seconds=lease_seconds),
-                updated_at=current,
-            )
-            .where(
-                BackgroundTaskRun.id.in_(run_ids),
-                BackgroundTaskRun.state == "running",
-            )
-            .execute()
-        )
-
-    @classmethod
-    def recover_interrupted_runs(cls) -> list[BackgroundTaskRun]:
-        """单 APS 启动时回收旧进程遗留任务，必须在领取线程启动前调用。"""
-        with get_database().atomic():
-            interrupted = list(
-                BackgroundTaskRun.select()
-                .where(
-                    BackgroundTaskRun.state == "running",
-                    BackgroundTaskRun.scheduled_at.is_null(False),
-                )
-                .order_by(BackgroundTaskRun.id.asc())
-                .for_update()
-            )
-            message = translate(
-                "system.queue.interrupted_on_restart",
-                default=INTERRUPTED_ERROR_MESSAGE,
-            )
-            for task_run in interrupted:
-                TaskRunService.fail_locked_task_run(
-                    task_run,
-                    error_message=message,
-                )
-            return interrupted
-
-    @classmethod
-    def recover_expired_leases(
-        cls, *, error_message: str | None = None
-    ) -> list[BackgroundTaskRun]:
-        """在单个 PostgreSQL 事务内锁定并回收租约过期的 running 行。
-
-        固定一次 ``now``，候选通过 ``FOR UPDATE SKIP LOCKED`` 领取并在锁内再次校验；
-        heartbeat 先持锁/续租则本轮跳过，recovery 先持锁则 heartbeat 的 state 条件更新
-        为 0，并发 recovery 也只有持锁方能完成终态与通知。领域侧联动仍由调用方处理。
-        """
-        message = error_message or translate(
-            "system.queue.lease_expired",
-            default=LEASE_EXPIRED_ERROR_MESSAGE,
-        )
-        current = utc_now_for_db()
-        recovered: list[BackgroundTaskRun] = []
-        with get_database().atomic():
-            candidates = (
-                BackgroundTaskRun.select()
-                .where(
-                    BackgroundTaskRun.state == "running",
-                    BackgroundTaskRun.lease_expires_at.is_null(False),
-                    BackgroundTaskRun.lease_expires_at < current,
-                )
-                .order_by(BackgroundTaskRun.id.asc())
-                .for_update("FOR UPDATE SKIP LOCKED")
-            )
-            for task_run in candidates:
-                # PostgreSQL 在锁等待后会重检 WHERE；这里再按同一个 fixed now 明确护栏。
-                if (
-                    task_run.state != "running"
-                    or task_run.lease_expires_at is None
-                    or task_run.lease_expires_at >= current
-                ):
-                    continue
-                if TaskRunService.fail_locked_task_run(
-                    task_run,
-                    error_message=message,
-                    result_summary={
-                        INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
-                    },
-                ):
-                    recovered.append(task_run)
-        return recovered
+        for task_run in candidates:
+            # PostgreSQL 在锁等待后会重检 WHERE；这里再按同一个 fixed now 明确护栏。
+            if (
+                task_run.state != "running"
+                or task_run.lease_expires_at is None
+                or task_run.lease_expires_at >= current
+            ):
+                continue
+            if task_runs.fail_locked_task_run(
+                task_run,
+                error_message=message,
+                result_summary={
+                    INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
+                },
+            ):
+                recovered.append(task_run)
+    return recovered

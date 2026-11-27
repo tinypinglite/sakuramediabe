@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, status
 from src.api.routers.deps import db_deps, get_current_user
 from src.scheduler.registry import JOB_REGISTRY, JOB_REGISTRY_BY_KEY
 from src.schema.system.jobs import JobMetadataResource, ManualJobTriggerResponse
-from src.service.system.job_service import JobService
+from src.service.system import job_service
 
 router = APIRouter(
     tags=["jobs"],
@@ -13,7 +13,7 @@ router = APIRouter(
 
 @router.get("/system/jobs", response_model=list[JobMetadataResource])
 def list_jobs():
-    return JobService.list_jobs(JOB_REGISTRY)
+    return job_service.list_jobs(JOB_REGISTRY)
 
 
 @router.post(
@@ -22,7 +22,7 @@ def list_jobs():
     status_code=status.HTTP_202_ACCEPTED,
 )
 def trigger_job(task_key: str, payload: dict | None = None):
-    return JobService.trigger_job(
+    return job_service.trigger_job(
         JOB_REGISTRY_BY_KEY.get(task_key),
         task_key=task_key,
         payload=payload,

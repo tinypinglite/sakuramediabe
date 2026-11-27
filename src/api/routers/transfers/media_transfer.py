@@ -8,7 +8,7 @@ from src.schema.transfers.media_transfer import (
     MediaStorageTransferFileResource,
     MediaStorageTransferRequest,
 )
-from src.service.transfers.media_transfer_service import MediaTransferTaskService
+from src.service.transfers import media_transfer_service
 
 router = APIRouter(
     tags=["media-transfer"],
@@ -21,7 +21,7 @@ router = APIRouter(
     response_model=MediaStorageTransferCandidatesResponse,
 )
 def list_media_transfer_candidates(payload: MediaStorageTransferCandidatesRequest):
-    return MediaTransferTaskService.list_candidates(payload)
+    return media_transfer_service.list_candidates(payload)
 
 
 @router.post(
@@ -30,7 +30,7 @@ def list_media_transfer_candidates(payload: MediaStorageTransferCandidatesReques
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_media_transfer(payload: MediaStorageTransferRequest):
-    return MediaTransferTaskService.enqueue(payload)
+    return media_transfer_service.enqueue(payload)
 
 
 @router.get(
@@ -38,4 +38,4 @@ def create_media_transfer(payload: MediaStorageTransferRequest):
     response_model=list[MediaStorageTransferFileResource],
 )
 def list_media_transfer_files(task_run_id: int):
-    return MediaTransferTaskService.list_files(task_run_id)
+    return media_transfer_service.list_files(task_run_id)

@@ -11,7 +11,7 @@ from click.testing import CliRunner
 from src.model import Actor
 from src.model.catalog.actors import PROTECTED_ACTOR_FIELDS
 from src.plugins import PluginContext
-from src.service.catalog.ownership_gateway import ActorOwnershipGateway
+from src.service.catalog import ownership_gateway
 
 
 @pytest.fixture
@@ -48,14 +48,14 @@ def test_patch_ownership_conflict_null_and_release(actors, tmp_path):
     assert other.patch(actor.id, {"cup": "F"}, 1)
     assert actors.patch(actor.id, {"birthday": None}, 2)
     assert actors.get(actor.id).owners["birthday"] == "plugin:actor_demo"
-    assert ActorOwnershipGateway.release_plugin_owners("actor_demo", ("birthday", "cup")) == 1
+    assert ownership_gateway.release_actor_plugin_owners("actor_demo", ("birthday", "cup")) == 1
     snapshot = actors.get(actor.id)
     assert snapshot.revision == 4
     assert snapshot.owners == {"height_cm": "plugin:actor_demo", "cup": "plugin:other"}
     assert snapshot.values["height_cm"] == 159
     assert not actors.patch(actor.id, {"birthday": "1993-08-16"}, 3)
-    assert ActorOwnershipGateway.release_plugin_owners("actor_demo") == 1
-    assert ActorOwnershipGateway.release_plugin_owners("actor_demo") == 0
+    assert ownership_gateway.release_actor_plugin_owners("actor_demo") == 1
+    assert ownership_gateway.release_actor_plugin_owners("actor_demo") == 0
     assert actors.get(actor.id).owners == {"cup": "plugin:other"}
     assert not actors.patch(999999, {"cup": "F"}, 0)
 
@@ -168,11 +168,11 @@ def test_cli_releases_actor_ownership(actors, monkeypatch):
 
 
 def test_actor_api_resolves_merged_actor(actors, test_db):
-    from src.service.catalog.actor_merge_service import ActorMergeService
+    from src.service.catalog import actor_merge_service
 
     target = Actor.create(name="新名")
     source = Actor.create(name="旧名")
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
     snapshot = actors.get(source.id)
     assert snapshot is not None

@@ -3,12 +3,11 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from peewee import JOIN, IntegrityError, Model, ModelSelect, Ordering, chunked, fn
+from peewee import JOIN, Model, ModelSelect, Ordering, fn
 
 from src.common.errors import ApiError
 from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
 from src.common.movie_numbers import movie_number_lookup_values
-from src.common.runtime_time import utc_now_for_db
 from src.common.utils import (
     backoff_delay,
     poll_until,
@@ -18,11 +17,9 @@ from src.common.utils import (
 )
 from src.i18n import translate
 from src.model import DownloadTask, Image, Media, Movie, MovieSeries
-from src.model.base import get_database
 
 __all__ = [
     "active_download_task_exists_expression",
-    "add_ordered_member",
     "apply_numeric_range_filters",
     "backoff_delay",
     "build_ordered_expressions",
@@ -34,8 +31,6 @@ __all__ = [
     "paginate",
     "playable_exists_expression",
     "poll_until",
-    "remove_ordered_members",
-    "replace_ordered_members",
     "require_by_id",
     "require_record",
     "resolve_sort",
@@ -314,104 +309,3 @@ def ensure_unique_name(
     if query.exists():
         raise ApiError(409, error_code, error_message, {"name": name})
 
-
-def add_ordered_member(
-    link_model: type[Model],
-    owner: Model,
-    member: Model,
-    *,
-    owner_field,
-    member_field,
-) -> None:
-    """向有序合集追加单个成员（幂等），并在同一事务内刷新合集 updated_at。"""
-    if link_model.get_or_none(owner_field == owner, member_field == member) is not None:
-        return
-    touched_at = utc_now_for_db()
-    try:
-        with get_database().atomic():
-            next_position = (
-                link_model.select(fn.COALESCE(fn.MAX(link_model.position), -1))
-                .where(owner_field == owner)
-                .scalar()
-            ) + 1
-            link_model.create(
-                **{
-                    owner_field.name: owner,
-                    member_field.name: member,
-                    "position": next_position,
-                    "created_at": touched_at,
-                    "updated_at": touched_at,
-                }
-            )
-            owner.updated_at = touched_at
-            owner.save(only=[type(owner).updated_at])
-    except IntegrityError:
-        return
-
-
-def remove_ordered_members(
-    link_model: type[Model],
-    owner: Model,
-    member_ids: Sequence[int],
-    *,
-    owner_field,
-    member_field,
-) -> None:
-    """从有序合集批量移除成员；不存在的静默跳过，有删除时刷新合集 updated_at。"""
-    normalized = list(dict.fromkeys(member_ids))
-    if not normalized:
-        return
-    with get_database().atomic():
-        deleted = (
-            link_model.delete()
-            .where(owner_field == owner, member_field.in_(normalized))
-            .execute()
-        )
-        if deleted:
-            owner.updated_at = utc_now_for_db()
-            owner.save(only=[type(owner).updated_at])
-
-
-def replace_ordered_members(
-    link_model: type[Model],
-    owner: Model,
-    member_ids: Sequence[int],
-    *,
-    owner_field,
-    member_field,
-    member_model: type[Model],
-    require_member: Callable[[int], Any],
-) -> None:
-    """幂等地把有序合集成员替换为给定有序列表（去重保序，批量校验 + 批量写入）。"""
-    ordered_ids = list(dict.fromkeys(member_ids))
-    if ordered_ids:
-        existing_ids = {
-            row[0]
-            for row in member_model.select(member_model.id)
-            .where(member_model.id.in_(ordered_ids))
-            .tuples()
-        }
-        for member_id in ordered_ids:
-            if member_id not in existing_ids:
-                require_member(member_id)
-
-    touched_at = utc_now_for_db()
-    owner_key = owner_field.name
-    member_key = member_field.name
-    with get_database().atomic():
-        link_model.delete().where(owner_field == owner).execute()
-        if ordered_ids:
-            rows = [
-                {
-                    owner_key: owner.id,
-                    member_key: member_id,
-                    "position": position,
-                    "created_at": touched_at,
-                    "updated_at": touched_at,
-                }
-                for position, member_id in enumerate(ordered_ids)
-            ]
-            for batch in chunked(rows, 500):
-                link_model.insert_many(batch).execute()
-        owner.updated_at = touched_at
-        owner.save(only=[type(owner).updated_at])

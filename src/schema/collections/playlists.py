@@ -20,7 +20,7 @@ from src.schema.catalog.movies import (
     MovieWatchStatus,
     TagMatchMode,
 )
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import NonBlankStr, SchemaModel, UniqueNonBlankStrList
 from src.schema.common.batch import MAX_BATCH_ITEMS
 
 
@@ -153,34 +153,16 @@ class PlaylistResource(SchemaModel):
 
 
 class PlaylistCreateRequest(SchemaModel):
-    name: str = Field(min_length=1)
+    name: NonBlankStr
     description: str = ""
     kind: Literal["custom", "smart"] = PLAYLIST_KIND_CUSTOM
     filter: SmartPlaylistFilterResource | None = None
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("name cannot be blank")
-        return normalized
-
 
 class PlaylistUpdateRequest(SchemaModel):
-    name: str | None = None
+    name: NonBlankStr | None = None
     description: str | None = None
     filter: SmartPlaylistFilterResource | None = None
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("name cannot be blank")
-        return normalized
 
 
 class PlaylistMovieListItemResource(MovieListItemResource):
@@ -188,22 +170,7 @@ class PlaylistMovieListItemResource(MovieListItemResource):
 
 
 class PlaylistMovieBatchAddRequest(SchemaModel):
-    movie_numbers: list[str] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
-
-    @field_validator("movie_numbers")
-    @classmethod
-    def validate_movie_numbers(cls, value: list[str]) -> list[str]:
-        normalized_numbers: list[str] = []
-        seen: set[str] = set()
-        for movie_number in value:
-            normalized = (movie_number or "").strip()
-            if not normalized:
-                raise ValueError("movie_numbers item cannot be blank")
-            if normalized in seen:
-                raise ValueError("movie_numbers 不可重复")
-            seen.add(normalized)
-            normalized_numbers.append(normalized)
-        return normalized_numbers
+    movie_numbers: UniqueNonBlankStrList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
 
 
 class PlaylistMovieBatchAddSkippedItem(SchemaModel):

@@ -2,10 +2,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
 from src.schema.catalog.actors import ImageResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import SchemaModel, UniquePositiveIntList
 from src.schema.common.batch import MAX_BATCH_ITEMS
 from src.schema.common.media_tags import MediaTagBriefResource
 from src.schema.videos.items import VideoCollectionRef
@@ -27,28 +27,10 @@ class MediaThumbnailGenerationState(str, Enum):
 
 
 class MediaThumbnailResetRequest(SchemaModel):
-    media_ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
+    media_ids: UniquePositiveIntList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
     # force=True 时删除已有缩略图产物后重置，等待定时任务重新生成；
     # 默认只重置「terminal 且无缩略图」的失败状态。
     force: bool = False
-
-    @field_validator("media_ids", mode="before")
-    @classmethod
-    def reject_boolean_media_ids(cls, value):
-        if isinstance(value, (list, tuple)) and any(
-            isinstance(item, bool) for item in value
-        ):
-            raise ValueError("media_ids 必须全部为正整数")
-        return value
-
-    @field_validator("media_ids")
-    @classmethod
-    def validate_media_ids(cls, value: list[int]) -> list[int]:
-        if any(item <= 0 for item in value):
-            raise ValueError("media_ids 必须全部为正整数")
-        if len(set(value)) != len(value):
-            raise ValueError("media_ids 不可重复")
-        return value
 
 
 class MediaThumbnailResetResponse(SchemaModel):
@@ -57,13 +39,6 @@ class MediaThumbnailResetResponse(SchemaModel):
 
 class MediaProgressUpdateRequest(SchemaModel):
     position_seconds: int = Field(ge=0)
-
-    @field_validator("position_seconds")
-    @classmethod
-    def validate_position_seconds(cls, value: int) -> int:
-        if value < 0:
-            raise ValueError("position_seconds cannot be negative")
-        return value
 
 
 class MediaProgressResource(SchemaModel):
@@ -79,13 +54,6 @@ class MediaPlaybackModeResource(SchemaModel):
 class MediaPointCreateRequest(SchemaModel):
     media_id: int = Field(gt=0)
     thumbnail_id: int = Field(gt=0)
-
-    @field_validator("thumbnail_id")
-    @classmethod
-    def validate_thumbnail_id(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("thumbnail_id must be greater than 0")
-        return value
 
 
 class MediaPointResource(SchemaModel):
@@ -181,22 +149,4 @@ class MultiVersionMovieResource(SchemaModel):
 
 
 class MultiVersionProcessedRequest(SchemaModel):
-    media_ids: list[int] = Field(min_length=2, max_length=MAX_BATCH_ITEMS)
-
-    @field_validator("media_ids", mode="before")
-    @classmethod
-    def reject_boolean_media_ids(cls, value):
-        if isinstance(value, (list, tuple)) and any(
-            isinstance(item, bool) for item in value
-        ):
-            raise ValueError("media_ids 必须全部为正整数")
-        return value
-
-    @field_validator("media_ids")
-    @classmethod
-    def validate_media_ids(cls, value: list[int]) -> list[int]:
-        if any(item <= 0 for item in value):
-            raise ValueError("media_ids 必须全部为正整数")
-        if len(set(value)) != len(value):
-            raise ValueError("media_ids 不可重复")
-        return value
+    media_ids: UniquePositiveIntList = Field(min_length=2, max_length=MAX_BATCH_ITEMS)

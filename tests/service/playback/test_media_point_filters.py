@@ -13,7 +13,7 @@ from src.model import (
     VideoItem,
 )
 from src.schema.playback.media import MediaPointKind
-from src.service.playback.media_point_service import MediaPointService as MediaService
+from src.service.playback import media_point_service
 
 
 def _library() -> MediaLibrary:
@@ -58,7 +58,7 @@ def test_keyword_matches_normalized_movie_number(test_db):
     first = _create_jav_point(1, "POINTFILTER-001")
     _create_jav_point(2, "POINTFILTER-002")
 
-    page = MediaService.list_media_points(keyword="pointfilter001")
+    page = media_point_service.list_media_points(keyword="pointfilter001")
 
     assert [item.point_id for item in page.items] == [first.id]
     assert page.total == 1
@@ -68,7 +68,7 @@ def test_keyword_terms_are_anded(test_db):
     first = _create_jav_point(1, "POINTFILTER-001")
     _create_jav_point(2, "OTHER-001")
 
-    page = MediaService.list_media_points(keyword="POINTFILTER 001")
+    page = media_point_service.list_media_points(keyword="POINTFILTER 001")
 
     assert [item.point_id for item in page.items] == [first.id]
     assert page.total == 1
@@ -78,11 +78,11 @@ def test_keyword_matches_video_title_only_for_video_kind(test_db):
     _create_jav_point(1, "POINTFILTER-001")
     video_point = _create_video_point(2, "海边日落片段")
 
-    video_page = MediaService.list_media_points(
+    video_page = media_point_service.list_media_points(
         keyword="日落", kind=MediaPointKind.VIDEO
     )
-    jav_page = MediaService.list_media_points(keyword="日落", kind=MediaPointKind.JAV)
-    all_page = MediaService.list_media_points(keyword="日落", kind=MediaPointKind.ALL)
+    jav_page = media_point_service.list_media_points(keyword="日落", kind=MediaPointKind.JAV)
+    all_page = media_point_service.list_media_points(keyword="日落", kind=MediaPointKind.ALL)
 
     assert [item.point_id for item in video_page.items] == [video_point.id]
     assert jav_page.total == 0
@@ -92,7 +92,7 @@ def test_keyword_matches_video_title_only_for_video_kind(test_db):
 def test_keyword_matches_fc2_number_folding(test_db):
     point = _create_jav_point(1, "FC2PPV-1234567")
 
-    page = MediaService.list_media_points(keyword="fc2-1234567")
+    page = media_point_service.list_media_points(keyword="fc2-1234567")
 
     assert [item.point_id for item in page.items] == [point.id]
 
@@ -101,14 +101,14 @@ def test_numeric_number_separator_is_significant(test_db):
     point = _create_jav_point(1, "0100123-456")
     _create_jav_point(2, "0100123_456")
 
-    page = MediaService.list_media_points(keyword="0100123-456")
+    page = media_point_service.list_media_points(keyword="0100123-456")
 
     assert [item.point_id for item in page.items] == [point.id]
 
 
 def test_keyword_over_limit_raises(test_db):
     with pytest.raises(ApiError) as error:
-        MediaService.list_media_points(keyword="x" * 65)
+        media_point_service.list_media_points(keyword="x" * 65)
 
     assert error.value.status_code == 422
     assert error.value.code == "invalid_media_point_filter"
@@ -117,7 +117,7 @@ def test_keyword_over_limit_raises(test_db):
 def test_symbol_only_keyword_matches_nothing(test_db):
     _create_jav_point(1, "POINTFILTER-001")
 
-    page = MediaService.list_media_points(keyword="!!!")
+    page = media_point_service.list_media_points(keyword="!!!")
 
     assert page.total == 0
 
@@ -129,7 +129,7 @@ def test_exclude_collection_filters_members(test_db):
     collection = MomentCollection.create(name="过滤合集", description="")
     MomentCollectionItem.create(collection=collection, point=first, position=0)
 
-    page = MediaService.list_media_points(exclude_collection_id=collection.id)
+    page = media_point_service.list_media_points(exclude_collection_id=collection.id)
 
     assert {item.point_id for item in page.items} == {second.id, third.id}
     assert page.total == 2
@@ -139,14 +139,14 @@ def test_kind_filter_counts(test_db):
     _create_jav_point(1, "POINTFILTER-001")
     _create_video_point(2, "视频时刻")
 
-    assert MediaService.list_media_points(kind=MediaPointKind.JAV).total == 1
-    assert MediaService.list_media_points(kind=MediaPointKind.VIDEO).total == 1
-    assert MediaService.list_media_points(kind=MediaPointKind.ALL).total == 2
+    assert media_point_service.list_media_points(kind=MediaPointKind.JAV).total == 1
+    assert media_point_service.list_media_points(kind=MediaPointKind.VIDEO).total == 1
+    assert media_point_service.list_media_points(kind=MediaPointKind.ALL).total == 2
 
 
 def test_invalid_page_size_raises(test_db):
     with pytest.raises(ApiError) as error:
-        MediaService.list_media_points(page_size=101)
+        media_point_service.list_media_points(page_size=101)
 
     assert error.value.status_code == 422
     assert error.value.code == "invalid_media_point_filter"

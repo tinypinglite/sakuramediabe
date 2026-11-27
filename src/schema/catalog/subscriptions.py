@@ -18,7 +18,7 @@ from src.schema.common.batch import MAX_BATCH_ITEMS
 class MovieSubscriptionStatus(str, Enum):
     """订阅影片的资源状态。
 
-    ALL 之外的七项由 ``MovieSubscriptionService._status_expression()`` 这**一个** SQL CASE
+    ALL 之外的七项由 ``movie_subscription_service._status_expression()`` 这**一个** SQL CASE
     表达式判定，筛选 / 计数 / 列表展示共用它，所以枚举顺序即优先级、七项严格互斥、计数之和
     恒等于订阅总数。
     """

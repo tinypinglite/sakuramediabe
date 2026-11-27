@@ -5,10 +5,16 @@ from types import SimpleNamespace
 import pytest
 
 from src.plugins.provider_protocol import ThumbnailArtifact, ThumbnailGeneration
-from src.service.playback import media_thumbnail_service as progress_module
-from src.service.playback import media_thumbnail_service as task_service
+from src.service.playback import (
+    media_thumbnail_service as progress_module,
+)
+from src.service.playback import (
+    media_thumbnail_service as task_service,
+)
+from src.service.playback import (
+    media_thumbnail_storage,
+)
 from src.service.playback.media_thumbnail_service import (
-    MediaThumbnailTaskService,
     ThumbnailGenerationOutcome,
     ThumbnailTaskProgress,
 )
@@ -49,14 +55,14 @@ def test_thumbnail_progress_during_scan_and_first_media(monkeypatch, fail):
             raise RuntimeError("task interrupted")
         return ThumbnailGenerationOutcome("succeeded", generated_count=3)
 
-    monkeypatch.setattr(MediaThumbnailTaskService, "_candidate_entries", candidates)
-    monkeypatch.setattr(MediaThumbnailTaskService, "_generate_one", generate)
+    monkeypatch.setattr(task_service, "_candidate_entries", candidates)
+    monkeypatch.setattr(task_service, "_generate_one", generate)
     reporter = SimpleNamespace(emit=emit)
     if fail:
         with pytest.raises(RuntimeError, match="task interrupted"):
-            MediaThumbnailTaskService.generate_pending_thumbnails(reporter=reporter)
+            task_service.generate_pending_thumbnails(reporter=reporter)
     else:
-        MediaThumbnailTaskService.generate_pending_thumbnails(reporter=reporter)
+        task_service.generate_pending_thumbnails(reporter=reporter)
         assert events[-1]["current"] == events[-1]["total"] == 1
         assert "任务完成" in events[-1]["text"]
         assert "成功 1" in events[-1]["text"]
@@ -68,8 +74,8 @@ def test_thumbnail_progress_during_scan_and_first_media(monkeypatch, fail):
 
 def test_thumbnail_empty_task_finishes_explicitly(monkeypatch):
     events = []
-    monkeypatch.setattr(MediaThumbnailTaskService, "_candidate_entries", list)
-    result = MediaThumbnailTaskService.generate_pending_thumbnails(
+    monkeypatch.setattr(task_service, "_candidate_entries", list)
+    result = task_service.generate_pending_thumbnails(
         reporter=SimpleNamespace(emit=lambda **payload: events.append(payload)),
     )
     assert result["pending_media"] == 0
@@ -95,11 +101,16 @@ def test_thumbnail_provider_progress_and_installed_legacy_provider(monkeypatch, 
         lambda _library: SimpleNamespace(generate_thumbnails=modern if supports_progress else legacy),
     )
     monkeypatch.setattr(
-        task_service.ThumbnailArtifactService, "validate_artifact",
+        media_thumbnail_storage,
+        "validate_artifact",
         lambda workspace, artifact: workspace / artifact.relative_path,
     )
-    monkeypatch.setattr(task_service.ThumbnailArtifactService, "persist", lambda media, artifacts: len(artifacts))
-    result = MediaThumbnailTaskService._generate_artifacts(
+    monkeypatch.setattr(
+        media_thumbnail_storage,
+        "persist_thumbnails",
+        lambda media, artifacts: len(artifacts),
+    )
+    result = task_service._generate_artifacts(
         SimpleNamespace(id=1, library=None), events.append,
     )
     assert result == 1

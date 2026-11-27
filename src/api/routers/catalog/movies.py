@@ -38,17 +38,14 @@ from src.schema.catalog.movies import (
 from src.schema.catalog.subtitles import MovieSubtitleListResource
 from src.schema.common.pagination import PageResponse
 from src.service.catalog import (
-    MovieActorService,
     MovieListFilter,
-    MovieMetadataImportService,
-    MovieMetadataRefreshService,
-    MovieQueryService,
-    MovieService,
-    MovieSubscriptionService,
-    MovieSubtitleService,
-    MovieWatchService,
+    movie_metadata_service,
+    movie_query_service,
+    movie_service,
+    movie_subscription_service,
+    movie_subtitle_service,
 )
-from src.service.discovery import MovieRecommendationService
+from src.service.discovery import recommendation_service
 
 router = APIRouter(
     prefix="/movies",
@@ -110,7 +107,7 @@ def list_movies(
         blacklisted=blacklisted,
         rated=rated,
     )
-    return MovieQueryService.list_movies(
+    return movie_query_service.list_movies(
         filters,
         sort=sort,
         query=query,
@@ -124,17 +121,17 @@ def list_movies(
     response_model=MovieInteractionFilterOptionsResource,
 )
 def get_movie_interaction_filter_options():
-    return MovieQueryService.get_interaction_filter_options()
+    return movie_query_service.get_interaction_filter_options()
 
 
 @router.get("/latest", response_model=PageResponse[MovieListItemResource])
 def list_latest_movies(page: int = 1, page_size: int = 20):
-    return MovieQueryService.list_latest_movies(page=page, page_size=page_size)
+    return movie_query_service.list_latest_movies(page=page, page_size=page_size)
 
 
 @router.post("/by-series", response_model=PageResponse[MovieListItemResource])
 def list_movies_by_series(payload: MovieSeriesListRequest):
-    return MovieQueryService.list_movies_by_series(
+    return movie_query_service.list_movies_by_series(
         series_id=payload.series_id,
         sort=payload.sort,
         page=payload.page,
@@ -144,29 +141,29 @@ def list_movies_by_series(payload: MovieSeriesListRequest):
 
 @router.get("/subscribed-actors/latest", response_model=PageResponse[MovieListItemResource])
 def list_subscribed_actor_latest_movies(page: int = 1, page_size: int = 20):
-    return MovieQueryService.list_subscribed_actor_latest_movies(
+    return movie_query_service.list_subscribed_actor_latest_movies(
         page=page, page_size=page_size
     )
 
 
 @router.post("/search/parse-number", response_model=MovieNumberParseResponse)
 def parse_movie_number(payload: MovieNumberParseRequest):
-    return MovieQueryService.parse_movie_number_query(payload.query)
+    return movie_query_service.parse_movie_number_query(payload.query)
 
 
 @router.get("/{movie_number}/collection-status", response_model=MovieCollectionStatusResource)
 def get_movie_collection_status(movie_number: str):
-    return MovieService.get_movie_collection_status(movie_number)
+    return movie_service.get_movie_collection_status(movie_number)
 
 
 @router.put("/{movie_number}/watch-state", response_model=MovieWatchStateResource)
 def set_movie_watch_state(movie_number: str, payload: MovieWatchStateRequest):
-    return MovieWatchService.set_watch_state(movie_number, payload.state)
+    return movie_service.set_watch_state(movie_number, payload.state)
 
 
 @router.patch("/collection-type", response_model=MovieCollectionMarkResponse)
 def mark_movie_collection_type(payload: MovieCollectionMarkRequest):
-    return MovieService.mark_movie_collection_type(
+    return movie_service.mark_movie_collection_type(
         movie_numbers=payload.movie_numbers,
         collection_type=payload.collection_type,
     )
@@ -174,23 +171,23 @@ def mark_movie_collection_type(payload: MovieCollectionMarkRequest):
 
 @router.post("/subscriptions", response_model=MovieSubscriptionBatchResponse)
 def batch_subscribe_movies(payload: MovieSubscriptionBatchRequest):
-    return MovieSubscriptionService.batch_set_subscription(payload.movie_numbers)
+    return movie_subscription_service.batch_set_subscription(payload.movie_numbers)
 
 
 @router.post("/unsubscriptions", response_model=MovieSubscriptionBatchResponse)
 def batch_unsubscribe_movies(payload: MovieSubscriptionBatchRequest):
-    return MovieSubscriptionService.batch_unsubscribe_movies(payload.movie_numbers)
+    return movie_subscription_service.batch_unsubscribe_movies(payload.movie_numbers)
 
 
 @router.put("/blacklist", status_code=status.HTTP_204_NO_CONTENT)
 def blacklist_movies(payload: MovieBlacklistBatchRequest):
-    MovieService.set_blacklisted(payload, blacklisted=True)
+    movie_service.set_blacklisted(payload, blacklisted=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/blacklist", status_code=status.HTTP_204_NO_CONTENT)
 def unblacklist_movies(payload: MovieBlacklistBatchRequest):
-    MovieService.set_blacklisted(payload, blacklisted=False)
+    movie_service.set_blacklisted(payload, blacklisted=False)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -201,7 +198,7 @@ def get_movie_reviews(
     page_size: int = Query(default=20, ge=1),
     sort: MovieReviewSort = MovieReviewSort.RECENTLY,
 ):
-    return MovieService.get_movie_reviews(
+    return movie_service.get_movie_reviews(
         movie_number=movie_number,
         page=page,
         page_size=page_size,
@@ -211,7 +208,7 @@ def get_movie_reviews(
 
 @router.get("/{movie_number}/subtitles", response_model=MovieSubtitleListResource)
 def get_movie_subtitles(movie_number: str):
-    return MovieSubtitleService.get_movie_subtitles(movie_number)
+    return movie_subtitle_service.get_movie_subtitles(movie_number)
 
 
 @router.get("/{movie_number}/similar", response_model=list[SimilarMovieListItemResource])
@@ -219,7 +216,7 @@ def list_similar_movies(
     movie_number: str,
     limit: int = Query(default=20, ge=0, le=100),
 ):
-    return MovieRecommendationService().list_similar_resources(
+    return recommendation_service.list_similar_resources(
         movie_number=movie_number,
         limit=limit,
     )
@@ -229,7 +226,7 @@ def list_similar_movies(
 def create_movie_metadata_import(payload: MovieMetadataImportRequest):
     def stream():
         for event, event_payload in (
-            MovieMetadataImportService.stream_search_and_upsert_movie(
+            movie_metadata_service.stream_search_and_upsert_movie(
                 payload.movie_number
             )
         ):
@@ -243,7 +240,7 @@ def create_movie_metadata_import(payload: MovieMetadataImportRequest):
     response_model=MovieDetailResource,
 )
 def refresh_movie_metadata(movie_number: str):
-    return MovieMetadataRefreshService.refresh_movie_metadata(movie_number)
+    return movie_metadata_service.refresh_movie_metadata(movie_number)
 
 
 # 影片单片翻译端点已删除；互动数由绑定插件通过 movie_stats_sync 定时刷新。
@@ -254,7 +251,7 @@ def refresh_movie_metadata(movie_number: str):
 )
 def add_movie_actor(movie_number: str, actor_id: int):
     """幂等加入演员；首次编辑后影片演员表转为人工管理。"""
-    MovieActorService.add_actor(movie_number, actor_id)
+    movie_service.add_movie_actor(movie_number, actor_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -263,7 +260,7 @@ def add_movie_actor(movie_number: str, actor_id: int):
 )
 def remove_movie_actor(movie_number: str, actor_id: int):
     """幂等移除演员；首次编辑后影片演员表转为人工管理。"""
-    MovieActorService.remove_actor(movie_number, actor_id)
+    movie_service.remove_movie_actor(movie_number, actor_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -272,7 +269,7 @@ def remove_movie_actor(movie_number: str, actor_id: int):
 )
 def reset_movie_actor_ownership(movie_number: str):
     """恢复演员表自动管理；下一次元数据刷新会重新同步远端演员。"""
-    MovieActorService.reset_ownership(movie_number)
+    movie_service.reset_movie_actor_ownership(movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -282,7 +279,7 @@ def get_merged_playback(
     library_id: int = Query(..., ge=1),
     media_ids: str | None = Query(default=None),
 ):
-    return MovieService.get_merged_playback(
+    return movie_service.get_merged_playback(
         movie_number,
         library_id,
         media_ids=parse_csv_positive_ints(
@@ -295,16 +292,16 @@ def get_merged_playback(
 
 @router.get("/{movie_number}", response_model=MovieDetailResource)
 def get_movie_detail(movie_number: str):
-    return MovieService.get_movie_detail(movie_number)
+    return movie_service.get_movie_detail(movie_number)
 
 
 @router.put("/{movie_number}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def subscribe_movie(movie_number: str):
-    MovieSubscriptionService.set_subscription(movie_number, True)
+    movie_subscription_service.set_subscription(movie_number, True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/{movie_number}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def unsubscribe_movie(movie_number: str):
-    MovieSubscriptionService.unsubscribe_movie(movie_number)
+    movie_subscription_service.unsubscribe_movie(movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

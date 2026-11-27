@@ -20,10 +20,9 @@ from src.schema.transfers.downloads import (
     DownloadRequestCreateResponse,
     DownloadTaskResource,
 )
-from src.service.system.task_queue_service import TaskQueueService
-from src.service.transfers.downloads import task_service
-from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.imports.task_service import ImportTaskService
+from src.service.system import task_queue_service
+from src.service.transfers.downloads import request_service
+from src.service.transfers.imports import task_service as import_task_service
 
 
 def _login(client, username: str) -> str:
@@ -485,8 +484,8 @@ def test_batch_import_queues_when_library_busy(client, account_user):
     accepted = client.post(f"/download-tasks/{first.id}/import", headers=_auth(token))
     assert accepted.status_code == 202, accepted.text
     # 把第一个任务置为 running，后续同库任务必须排队而不是冲突。
-    claimed = TaskQueueService.claim_next(
-        include_task_keys={ImportTaskService.TASK_KEY}
+    claimed = task_queue_service.claim_next(
+        include_task_keys={import_task_service.IMPORT_TASK_KEY}
     )
     assert claimed is not None
 
@@ -541,7 +540,7 @@ def test_manual_link_route_passes_source_kind(client, account_user, monkeypatch)
     token = _login(client, account_user.username)
     captured = {}
 
-    def fake_create_manual_request(self, **kwargs):
+    def fake_create_manual_request(**kwargs):
         captured.update(kwargs)
         now = datetime.now(timezone.utc)
         return DownloadRequestCreateResponse(
@@ -560,7 +559,7 @@ def test_manual_link_route_passes_source_kind(client, account_user, monkeypatch)
         )
 
     monkeypatch.setattr(
-        DownloadRequestService, "create_manual_request", fake_create_manual_request
+        request_service, "create_manual_request", fake_create_manual_request
     )
 
     response = client.post(
@@ -588,7 +587,7 @@ def test_manual_torrent_route_passes_uploaded_bytes(
     token = _login(client, account_user.username)
     captured = {}
 
-    def fake_create_manual_request(self, **kwargs):
+    def fake_create_manual_request(**kwargs):
         captured.update(kwargs)
         now = datetime.now(timezone.utc)
         return DownloadRequestCreateResponse(
@@ -607,7 +606,7 @@ def test_manual_torrent_route_passes_uploaded_bytes(
         )
 
     monkeypatch.setattr(
-        DownloadRequestService, "create_manual_request", fake_create_manual_request
+        request_service, "create_manual_request", fake_create_manual_request
     )
 
     response = client.post(

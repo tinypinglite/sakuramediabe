@@ -10,7 +10,7 @@ from src.schema.videos.collections import (
     VideoCollectionSetVideosRequest,
     VideoCollectionUpdateRequest,
 )
-from src.service.videos import VideoCollectionService
+from src.service.videos import video_collection_service
 
 router = APIRouter(
     prefix="/video-collections",
@@ -21,27 +21,27 @@ router = APIRouter(
 
 @router.get("", response_model=list[VideoCollectionResource])
 def list_collections():
-    return VideoCollectionService.list_collections()
+    return video_collection_service.list_collections()
 
 
 @router.post("", response_model=VideoCollectionResource, status_code=status.HTTP_201_CREATED)
 def create_collection(payload: VideoCollectionCreateRequest):
-    return VideoCollectionService.create_collection(payload)
+    return video_collection_service.create_collection(payload)
 
 
 @router.get("/{collection_id}", response_model=VideoCollectionResource)
 def get_collection(collection_id: int):
-    return VideoCollectionService.get_collection(collection_id)
+    return video_collection_service.get_collection(collection_id)
 
 
 @router.patch("/{collection_id}", response_model=VideoCollectionResource)
 def update_collection(collection_id: int, payload: VideoCollectionUpdateRequest):
-    return VideoCollectionService.update_collection(collection_id, payload)
+    return video_collection_service.update_collection(collection_id, payload)
 
 
 @router.delete("/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_collection(collection_id: int):
-    VideoCollectionService.delete_collection(collection_id)
+    video_collection_service.delete_collection(collection_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -53,7 +53,7 @@ def list_collection_videos(
     page_size: int = 20,
     include_play_url: bool = False,
 ):
-    return VideoCollectionService.list_collection_items(
+    return video_collection_service.list_collection_items(
         collection_id,
         sort=sort,
         page=page,
@@ -65,18 +65,18 @@ def list_collection_videos(
 @router.put("/{collection_id}/videos/{video_item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def add_collection_video(collection_id: int, video_item_id: int):
     """幂等追加到合集末尾（已存在则无副作用）。"""
-    VideoCollectionService.add_video(collection_id, video_item_id)
+    video_collection_service.add_video(collection_id, video_item_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/{collection_id}/videos/{video_item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_collection_video(collection_id: int, video_item_id: int):
     """按视频 id 移出合集；加入合集弹窗做勾选切换时用，无需成员行 id。幂等。"""
-    VideoCollectionService.remove_videos(collection_id, [video_item_id])
+    video_collection_service.remove_videos(collection_id, [video_item_id])
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.put("/{collection_id}/videos", status_code=status.HTTP_204_NO_CONTENT)
 def set_collection_videos(collection_id: int, payload: VideoCollectionSetVideosRequest):
-    VideoCollectionService.set_videos(collection_id, payload.video_item_ids)
+    video_collection_service.set_videos(collection_id, payload.video_item_ids)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

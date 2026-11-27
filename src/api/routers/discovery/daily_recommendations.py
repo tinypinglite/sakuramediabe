@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query
 from src.api.routers.deps import db_deps, get_current_user
 from src.schema.common.pagination import PageResponse
 from src.schema.discovery import DailyRecommendationMovieResource
-from src.service.discovery import DailyRecommendationService
+from src.service.discovery import daily_recommendation_service
 
 router = APIRouter(
     prefix="/daily-recommendations",
@@ -17,4 +17,4 @@ def list_daily_recommendations(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
-    return DailyRecommendationService.list_items(page=page, page_size=page_size)
+    return daily_recommendation_service.list_items(page=page, page_size=page_size)

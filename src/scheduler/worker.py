@@ -2,7 +2,7 @@
 
 跑在 APS 进程内：N 条领取线程 + 1 条 housekeeper 线程。
 - 领取线程：``claim_next`` 拿到行后按统一 JobDefinition 解析 executor，
-  经 ``TaskExecutionService.run_task(task_run_id=...)`` 复用同一行执行；
+  经 ``run_task(task_run_id=...)`` 复用同一行执行；
 - housekeeper：为在飞行的 run 续租；回收租约过期的队列行并联动业务恢复钩子。
 """
 
@@ -26,11 +26,9 @@ from src.scheduler.registry import (
     non_default_lane_task_keys,
     recover_business_states,
 )
-from src.service.system import TaskExecutionService, TaskRunService
-from src.service.system.task_queue_service import (
-    DEFAULT_LEASE_SECONDS,
-    TaskQueueService,
-)
+from src.service.system import task_queue_service
+from src.service.system.activity import task_execution, task_runs
+from src.service.system.task_queue_service import DEFAULT_LEASE_SECONDS
 
 CLAIM_POLL_INTERVAL_SECONDS = 1.0
 
@@ -54,7 +52,7 @@ class TaskWorker:
         self._in_flight: dict[int, str] = {}
 
     def start(self) -> None:
-        interrupted = TaskQueueService.recover_interrupted_runs()
+        interrupted = task_queue_service.recover_interrupted_runs()
         recoverable_task_keys = {
             definition.task_key
             for definition in all_task_definitions()
@@ -94,7 +92,7 @@ class TaskWorker:
         exclude_task_keys = non_default_lane_task_keys() if lane == LANE_DEFAULT else None
         while not self._stop.is_set():
             try:
-                task_run = TaskQueueService.claim_next(
+                task_run = task_queue_service.claim_next(
                     lease_seconds=self._lease_seconds,
                     include_task_keys=include_task_keys,
                     exclude_task_keys=exclude_task_keys,
@@ -112,7 +110,7 @@ class TaskWorker:
         definition = get_task_definition(task_run.task_key)
         reason = job_disabled_reason(task_run.task_key)
         if reason:
-            TaskRunService.complete_task_run(task_run.id, result_summary={"skipped": True, "reason": reason}, result_text=reason, notify_result=False)
+            task_runs.complete_task_run(task_run.id, result_summary={"skipped": True, "reason": reason}, result_text=reason, notify_result=False)
             return
         try:
             if definition is None:
@@ -120,7 +118,7 @@ class TaskWorker:
             func = definition.build_executor(task_run.params)
         except JobExecutionError as exc:
             # 插件停用、持久参数与声明不匹配等情况明确失败，避免无限重领。
-            TaskRunService.fail_task_run(
+            task_runs.fail_task_run(
                 task_run.id,
                 error_message=str(exc),
             )
@@ -128,7 +126,7 @@ class TaskWorker:
         with self._lock:
             self._in_flight[task_run.id] = task_run.task_key
         try:
-            TaskExecutionService.run_task(
+            task_execution.run_task(
                 func=func,
                 task_run_id=task_run.id,
                 log_task_name=definition.log_name,
@@ -163,10 +161,12 @@ class TaskWorker:
         with self._lock:
             in_flight_ids = list(self._in_flight)
         if in_flight_ids:
-            TaskQueueService.renew_leases(in_flight_ids, lease_seconds=self._lease_seconds)
+            task_queue_service.renew_leases(
+                in_flight_ids, lease_seconds=self._lease_seconds
+            )
 
     def _recover_expired_leases(self) -> None:
-        recovered = TaskQueueService.recover_expired_leases()
+        recovered = task_queue_service.recover_expired_leases()
         if not recovered:
             return
         self._run_business_recovery({run.task_key for run in recovered})

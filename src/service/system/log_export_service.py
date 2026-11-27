@@ -92,9 +92,17 @@ class _SeekableSpooledTemporaryFile:
         return getattr(self._file, name)
 
 
+def _replace_sensitive_value(match: re.Match[str]) -> str:
+    value = match.group("value")
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = f"{value[0]}{_REDACTED}{value[0]}"
+    else:
+        value = _REDACTED
+    return f"{match.group('key')}{match.group('separator')}{value}"
+
+
 def redact_log_text(text: str) -> str:
     """屏蔽日志中的凭据与访问签名，不改动其余上下文。"""
-
     text = _HEADER_PATTERN.sub(
         lambda match: f"{match.group(1)}: {_REDACTED}",
         text,
@@ -112,163 +120,150 @@ def redact_log_text(text: str) -> str:
     return _JWT_PATTERN.sub(_REDACTED, text)
 
 
-def _replace_sensitive_value(match: re.Match[str]) -> str:
-    value = match.group("value")
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        value = f"{value[0]}{_REDACTED}{value[0]}"
-    else:
-        value = _REDACTED
-    return f"{match.group('key')}{match.group('separator')}{value}"
+def _archive_filename(
+    export_range: LogExportRange,
+    reference_time: datetime,
+) -> str:
+    timestamp = reference_time.strftime("%Y%m%d-%H%M%S")
+    return f"sakuramedia-logs-{export_range.value}-{timestamp}.zip"
 
 
-class LogExportService:
-    @classmethod
-    def build_archive(
-        cls,
-        *,
-        export_range: LogExportRange,
-        redact_sensitive: bool,
-        now: datetime | None = None,
-    ) -> LogExportArchive:
-        if not LOG_DIR.is_dir():
-            raise LogsUnavailableError("log directory is unavailable")
+def _resolve_log_files(source: str) -> list[Path]:
+    # 不枚举目录：线上日志目录可能只授予 other 执行位，固定文件名探测更稳。
+    paths: list[Path] = []
+    for index in range(LOG_BACKUP_COUNT, 0, -1):
+        backup = LOG_DIR / f"{source}.{index}"
+        if backup.is_file():
+            paths.append(backup)
+    active = LOG_DIR / source
+    if active.is_file():
+        paths.append(active)
+    return paths
 
-        reference_time = (now or runtime_now()).replace(tzinfo=None)
-        cutoff = reference_time - _RANGE_DELTAS[export_range]
-        cutoff_text = cutoff.strftime("%Y-%m-%d %H:%M:%S")
-        cutoff_epoch = cutoff.replace(tzinfo=get_runtime_timezone()).timestamp()
-        files_by_source = {
-            source: cls._resolve_log_files(source) for source in LOG_SOURCE_NAMES
-        }
 
-        spool = _SeekableSpooledTemporaryFile()
+def _iter_included_lines(
+    paths: list[Path],
+    *,
+    cutoff_text: str,
+    cutoff_epoch: float,
+) -> Iterator[str]:
+    for path in paths:
+        include_current_record = False
         try:
-            filtered_bytes = 0
-            with zipfile.ZipFile(
-                spool,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-            ) as archive:
-                for source in LOG_SOURCE_NAMES:
-                    filtered_bytes += cls._append_source(
-                        archive,
-                        source_name=source,
-                        paths=files_by_source[source],
-                        cutoff_text=cutoff_text,
-                        cutoff_epoch=cutoff_epoch,
-                        redact_sensitive=redact_sensitive,
-                        filtered_bytes=filtered_bytes,
-                    )
-
-            if filtered_bytes == 0:
-                raise LogEntriesNotFoundError("no log entries in range")
-
-            archive_size = spool.tell()
-            if archive_size > MAX_ARCHIVE_BYTES:
-                raise LogExportTooLargeError("log archive exceeds size limit")
-            spool.seek(0)
-            return LogExportArchive(
-                filename=cls._archive_filename(export_range, reference_time),
-                stream=spool,
-                size_bytes=archive_size,
-            )
-        except Exception:
-            spool.close()
-            raise
-
-    @staticmethod
-    def _archive_filename(
-        export_range: LogExportRange,
-        reference_time: datetime,
-    ) -> str:
-        timestamp = reference_time.strftime("%Y%m%d-%H%M%S")
-        return f"sakuramedia-logs-{export_range.value}-{timestamp}.zip"
-
-    @staticmethod
-    def _resolve_log_files(source: str) -> list[Path]:
-        # 不枚举目录：线上日志目录可能只授予 other 执行位，固定文件名探测更稳。
-        paths: list[Path] = []
-        for index in range(LOG_BACKUP_COUNT, 0, -1):
-            backup = LOG_DIR / f"{source}.{index}"
-            if backup.is_file():
-                paths.append(backup)
-        active = LOG_DIR / source
-        if active.is_file():
-            paths.append(active)
-        return paths
-
-    @classmethod
-    def _append_source(
-        cls,
-        archive: zipfile.ZipFile,
-        *,
-        source_name: str,
-        paths: list[Path],
-        cutoff_text: str,
-        cutoff_epoch: float,
-        redact_sensitive: bool,
-        filtered_bytes: int,
-    ) -> int:
-        written_bytes = 0
-        entry: zipfile.ZipExtFile | None = None
-        try:
-            for line in cls._iter_included_lines(
-                paths,
-                cutoff_text=cutoff_text,
-                cutoff_epoch=cutoff_epoch,
-            ):
-                payload = redact_log_text(line) if redact_sensitive else line
-                encoded = payload.encode("utf-8")
-                if (
-                    filtered_bytes + written_bytes + len(encoded)
-                    > MAX_FILTERED_CONTENT_BYTES
-                ):
-                    raise LogExportTooLargeError("log content exceeds size limit")
-                if entry is None:
-                    entry = archive.open(source_name, mode="w", force_zip64=True)
-                entry.write(encoded)
-                written_bytes += len(encoded)
-        finally:
-            if entry is not None:
-                entry.close()
-        return written_bytes
-
-    @staticmethod
-    def _iter_included_lines(
-        paths: list[Path],
-        *,
-        cutoff_text: str,
-        cutoff_epoch: float,
-    ) -> Iterator[str]:
-        for path in paths:
-            include_current_record = False
-            try:
-                if path.stat().st_mtime < cutoff_epoch:
-                    continue
-                with path.open(
-                    "r",
-                    encoding="utf-8",
-                    errors="replace",
-                    newline="",
-                ) as handle:
-                    for line in handle:
-                        timestamp_match = _LOG_TIMESTAMP_PATTERN.match(line)
-                        if timestamp_match is not None:
-                            include_current_record = (
-                                timestamp_match.group(1) >= cutoff_text
-                            )
-                        if include_current_record:
-                            yield line
-            except FileNotFoundError:
-                # 轮转可能刚好在发现文件与打开文件之间发生。
+            if path.stat().st_mtime < cutoff_epoch:
                 continue
-            except OSError as exc:
-                raise LogsUnavailableError("log file is unavailable") from exc
+            with path.open(
+                "r",
+                encoding="utf-8",
+                errors="replace",
+                newline="",
+            ) as handle:
+                for line in handle:
+                    timestamp_match = _LOG_TIMESTAMP_PATTERN.match(line)
+                    if timestamp_match is not None:
+                        include_current_record = (
+                            timestamp_match.group(1) >= cutoff_text
+                        )
+                    if include_current_record:
+                        yield line
+        except FileNotFoundError:
+            # 轮转可能刚好在发现文件与打开文件之间发生。
+            continue
+        except OSError as exc:
+            raise LogsUnavailableError("log file is unavailable") from exc
 
-    @classmethod
-    def iter_archive_chunks(cls, archive: LogExportArchive) -> Iterator[bytes]:
-        try:
-            while chunk := archive.stream.read(_READ_CHUNK_BYTES):
-                yield chunk
-        finally:
-            archive.stream.close()
+
+def _append_source(
+    archive: zipfile.ZipFile,
+    *,
+    source_name: str,
+    paths: list[Path],
+    cutoff_text: str,
+    cutoff_epoch: float,
+    redact_sensitive: bool,
+    filtered_bytes: int,
+) -> int:
+    written_bytes = 0
+    entry: zipfile.ZipExtFile | None = None
+    try:
+        for line in _iter_included_lines(
+            paths,
+            cutoff_text=cutoff_text,
+            cutoff_epoch=cutoff_epoch,
+        ):
+            payload = redact_log_text(line) if redact_sensitive else line
+            encoded = payload.encode("utf-8")
+            if (
+                filtered_bytes + written_bytes + len(encoded)
+                > MAX_FILTERED_CONTENT_BYTES
+            ):
+                raise LogExportTooLargeError("log content exceeds size limit")
+            if entry is None:
+                entry = archive.open(source_name, mode="w", force_zip64=True)
+            entry.write(encoded)
+            written_bytes += len(encoded)
+    finally:
+        if entry is not None:
+            entry.close()
+    return written_bytes
+
+
+def build_archive(
+    *,
+    export_range: LogExportRange,
+    redact_sensitive: bool,
+    now: datetime | None = None,
+) -> LogExportArchive:
+    if not LOG_DIR.is_dir():
+        raise LogsUnavailableError("log directory is unavailable")
+
+    reference_time = (now or runtime_now()).replace(tzinfo=None)
+    cutoff = reference_time - _RANGE_DELTAS[export_range]
+    cutoff_text = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+    cutoff_epoch = cutoff.replace(tzinfo=get_runtime_timezone()).timestamp()
+    files_by_source = {
+        source: _resolve_log_files(source) for source in LOG_SOURCE_NAMES
+    }
+
+    spool = _SeekableSpooledTemporaryFile()
+    try:
+        filtered_bytes = 0
+        with zipfile.ZipFile(
+            spool,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+        ) as archive:
+            for source in LOG_SOURCE_NAMES:
+                filtered_bytes += _append_source(
+                    archive,
+                    source_name=source,
+                    paths=files_by_source[source],
+                    cutoff_text=cutoff_text,
+                    cutoff_epoch=cutoff_epoch,
+                    redact_sensitive=redact_sensitive,
+                    filtered_bytes=filtered_bytes,
+                )
+
+        if filtered_bytes == 0:
+            raise LogEntriesNotFoundError("no log entries in range")
+
+        archive_size = spool.tell()
+        if archive_size > MAX_ARCHIVE_BYTES:
+            raise LogExportTooLargeError("log archive exceeds size limit")
+        spool.seek(0)
+        return LogExportArchive(
+            filename=_archive_filename(export_range, reference_time),
+            stream=spool,
+            size_bytes=archive_size,
+        )
+    except Exception:
+        spool.close()
+        raise
+
+
+def iter_archive_chunks(archive: LogExportArchive) -> Iterator[bytes]:
+    try:
+        while chunk := archive.stream.read(_READ_CHUNK_BYTES):
+            yield chunk
+    finally:
+        archive.stream.close()

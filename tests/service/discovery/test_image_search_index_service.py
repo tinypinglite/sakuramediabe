@@ -15,10 +15,10 @@ from src.model import (
     Movie,
     MoviePlotImage,
 )
+from src.service.discovery import image_search_index_service
 from src.service.discovery.embedding_client import EmbeddingClientError
 from src.service.discovery.image_search_index_service import (
     ImageSearchIndexRebuildRequiredError,
-    ImageSearchIndexService,
 )
 
 
@@ -139,11 +139,11 @@ def test_pending_queries_apply_work_batch_limit(monkeypatch):
     monkeypatch.setattr(MediaThumbnail, "select", lambda *_args: thumbnail_query)
     monkeypatch.setattr(MoviePlotImage, "select", lambda *_args: plot_query)
 
-    assert [item.id for item in ImageSearchIndexService._pending_thumbnails(2)] == [
+    assert [item.id for item in image_search_index_service._pending_thumbnails(2)] == [
         1,
         2,
     ]
-    assert [item.id for item in ImageSearchIndexService._pending_plot_images(2)] == [
+    assert [item.id for item in image_search_index_service._pending_plot_images(2)] == [
         1,
         2,
     ]
@@ -170,11 +170,12 @@ def test_index_task_drains_both_queues_in_bounded_round_robin_batches(
     embedder = _Embedder()
     progress = []
 
-    stats = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=thumbnail_store,
         plot_store=plot_store,
         embedder=embedder,
-    ).index_pending_images(progress_callback=progress.append)
+        progress_callback=progress.append,
+    )
 
     assert stats == {
         "processed_thumbnails": 3,
@@ -234,11 +235,13 @@ def test_reset_task_clears_vectors_then_reindexes_current_space(
     plot_store = _Store("plot", trace)
     progress = []
 
-    stats = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=thumbnail_store,
         plot_store=plot_store,
         embedder=_Embedder(),
-    ).index_pending_images(progress_callback=progress.append, reset=True)
+        progress_callback=progress.append,
+        reset=True,
+    )
 
     assert trace == ["clear-thumbnail", "clear-plot", "thumbnail", "plot"]
     assert thumbnail_store.clear_count == 1
@@ -292,13 +295,11 @@ def test_batch_rejection_falls_back_to_single_images_and_only_fails_bad_image(
                 )
             return [[0.2, 0.3]]
 
-    service = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=_Store("thumbnail"),
         plot_store=_Store("plot"),
         embedder=_RejectingEmbedder(),
     )
-
-    stats = service.index_pending_images()
 
     assert stats["successful_thumbnails"] == 1
     assert stats["failed_thumbnails"] == 1
@@ -320,14 +321,12 @@ def test_qdrant_failure_leaves_batch_pending(test_db, monkeypatch, tmp_path):
         def upsert_records(self, records) -> None:
             raise RuntimeError("qdrant unavailable")
 
-    service = ImageSearchIndexService(
-        store=_FailingStore("thumbnail"),
-        plot_store=_Store("plot"),
-        embedder=_Embedder(),
-    )
-
     with pytest.raises(RuntimeError, match="qdrant unavailable"):
-        service.index_pending_images()
+        image_search_index_service.index_pending_images(
+            store=_FailingStore("thumbnail"),
+            plot_store=_Store("plot"),
+            embedder=_Embedder(),
+        )
 
     assert (
         MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
@@ -344,11 +343,11 @@ def test_index_task_blocks_mismatched_space_before_writing(
     thumbnail_store = _Store("thumbnail")
 
     with pytest.raises(ImageSearchIndexRebuildRequiredError):
-        ImageSearchIndexService(
+        image_search_index_service.index_pending_images(
             store=thumbnail_store,
             plot_store=_Store("plot"),
             embedder=_Embedder(),
-        ).index_pending_images()
+        )
 
     assert thumbnail_store.batches == []
     assert (
@@ -365,11 +364,11 @@ def test_png_images_are_normalized_before_embedding(test_db, monkeypatch, tmp_pa
     _patch_image_files(monkeypatch, paths)
     embedder = _Embedder()
 
-    stats = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=_Store("thumbnail"),
         plot_store=_Store("plot"),
         embedder=embedder,
-    ).index_pending_images()
+    )
 
     assert stats["successful_thumbnails"] == 1
     assert embedder.payloads[0].startswith(b"RIFF")
@@ -381,11 +380,11 @@ def test_invalid_image_is_marked_failed(test_db, monkeypatch, tmp_path):
     paths[thumbnails[0].image.origin].write_bytes(b"not-an-image")
     _patch_image_files(monkeypatch, paths)
 
-    stats = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=_Store("thumbnail"),
         plot_store=_Store("plot"),
         embedder=_Embedder(),
-    ).index_pending_images()
+    )
 
     assert stats["failed_thumbnails"] == 1
     assert (
@@ -414,11 +413,11 @@ def test_broken_png_is_skipped_without_aborting_batch(
         read_image_bytes,
     )
 
-    stats = ImageSearchIndexService(
+    stats = image_search_index_service.index_pending_images(
         store=_Store("thumbnail"),
         plot_store=_Store("plot"),
         embedder=_Embedder(),
-    ).index_pending_images()
+    )
 
     assert stats["processed"] == 2
     assert stats["succeeded"] == 1

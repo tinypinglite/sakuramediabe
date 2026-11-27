@@ -1,6 +1,6 @@
 from src.model import Image, Movie, MoviePlotImage
 from src.service.discovery.image_search_service import (
-    MoviePlotImageSearchService,
+    get_movie_plot_image_search_service,
 )
 from src.service.discovery.qdrant_plot_image_store import PlotImageVectorSearchHit
 
@@ -39,7 +39,7 @@ def test_plot_image_search_returns_dedicated_result_and_paginates(test_db):
     )
     first = _create_plot_image(first_movie, "movies/plot-1.jpg")
     second = _create_plot_image(second_movie, "movies/plot-2.jpg")
-    service = MoviePlotImageSearchService(
+    service = get_movie_plot_image_search_service(
         store=_SearchStore(
             [
                 PlotImageVectorSearchHit(

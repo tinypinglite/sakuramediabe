@@ -10,10 +10,10 @@ from src.schema.system.activity import (
     TaskRunAttentionResource,
     TaskRunResource,
 )
-from src.service.system import (
-    NotificationService,
-    TaskRunService,
+from src.service.system.activity import (
     get_activity_bootstrap,
+    notifications,
+    task_runs,
 )
 
 router = APIRouter(
@@ -48,7 +48,7 @@ def list_notifications(
     category: str | None = Query(default=None),
     is_read: bool | None = Query(default=None),
 ):
-    return NotificationService.list_notifications(
+    return notifications.list_notifications(
         page=page,
         page_size=page_size,
         category=category,
@@ -58,7 +58,7 @@ def list_notifications(
 
 @router.patch("/system/notifications", response_model=NotificationUpdateResponse)
 def update_notifications_read_state(payload: NotificationUpdateRequest):
-    return NotificationService.update_notifications_read_state(
+    return notifications.update_notifications_read_state(
         ids=None if payload.all else payload.ids,
         is_read=payload.is_read,
     )
@@ -66,7 +66,7 @@ def update_notifications_read_state(payload: NotificationUpdateRequest):
 
 @router.get("/system/task-runs/active", response_model=list[TaskRunResource])
 def list_active_task_runs():
-    return TaskRunService.list_active_task_runs()
+    return task_runs.list_active_task_runs()
 
 
 @router.get("/system/task-runs", response_model=PageResponse[TaskRunResource])
@@ -79,7 +79,7 @@ def list_task_runs(
     sort: str | None = Query(default=None),
     scope: str | None = Query(default=None),
 ):
-    return TaskRunService.list_task_runs(
+    return task_runs.list_task_runs(
         page=page,
         page_size=page_size,
         state=state,
@@ -95,9 +95,9 @@ def list_task_runs(
 )
 def list_attention_task_runs(limit: int = Query(default=50, ge=1, le=100)):
     # 静态路径必须声明在 /system/task-runs/{task_run_id} 之前，否则会被当成 id。
-    return TaskRunService.list_attention_task_runs(limit=limit)
+    return task_runs.list_attention_task_runs(limit=limit)
 
 
 @router.get("/system/task-runs/{task_run_id}", response_model=TaskRunResource)
 def get_task_run(task_run_id: int):
-    return TaskRunService.get_task_run(task_run_id)
+    return task_runs.get_task_run(task_run_id)

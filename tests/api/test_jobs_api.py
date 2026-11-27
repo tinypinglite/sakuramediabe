@@ -3,7 +3,7 @@ from pydantic import BaseModel, ConfigDict
 from src.model import BackgroundTaskRun
 from src.scheduler.contracts import JobDefinition
 from src.scheduler.registry import JOB_REGISTRY_BY_KEY
-from src.service.system import TaskRunService
+from src.service.system.activity import task_runs
 
 
 def _login(client, username: str) -> str:
@@ -19,7 +19,7 @@ def _auth_headers(client, username: str) -> dict[str, str]:
 
 
 def _release_task_run(task_run: BackgroundTaskRun) -> None:
-    TaskRunService.fail_task_run(
+    task_runs.fail_task_run(
         task_run.id,
         error_message="test cleanup",
         notify_result=False,

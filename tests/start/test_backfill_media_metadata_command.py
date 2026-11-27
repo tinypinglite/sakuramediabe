@@ -11,18 +11,14 @@ def _patch_database_prepare(monkeypatch):
 
 
 def test_backfill_movie_thin_cover_images_command_outputs_stats(monkeypatch):
-    class FakeMovieThinCoverBackfillService:
-        def backfill_missing_thin_cover_images(self):
-            return {
-                "scanned_movies": 6,
-                "updated_movies": 4,
-                "skipped_movies": 1,
-                "failed_movies": 1,
-            }
-
     monkeypatch.setattr(
-        "src.start.commands.MovieThinCoverBackfillService",
-        FakeMovieThinCoverBackfillService,
+        "src.start.commands.movie_image_service.backfill_missing_thin_cover_images",
+        lambda: {
+            "scanned_movies": 6,
+            "updated_movies": 4,
+            "skipped_movies": 1,
+            "failed_movies": 1,
+        },
     )
 
     runner = CliRunner()

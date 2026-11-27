@@ -11,11 +11,8 @@ from src.model import (
     VideoItem,
 )
 from src.schema.playback.media_tags import MediaTagUpsertRequest
-from src.service.playback.media_tag_service import MediaTagRetagService
-from src.service.playback.media_tag_service import (
-    MediaTagRule,
-    MediaTagService,
-)
+from src.service.playback import media_tag_service
+from src.service.playback.media_tag_service import MediaTagRule
 
 
 def test_media_tag_matching_uses_nfkc_casefold_and_substring():
@@ -28,7 +25,7 @@ def test_media_tag_matching_uses_nfkc_casefold_and_substring():
         ),
     )
 
-    matches = MediaTagService.match_rules(
+    matches = media_tag_service.match_rules(
         rules,
         file_name="ABC-001_中文字幕.mp4",
     )
@@ -47,7 +44,7 @@ def test_media_tag_matching_uses_nfkc_casefold_and_substring():
     )
     assert [
         match.tag_id
-        for match in MediaTagService.match_rules(
+        for match in media_tag_service.match_rules(
             full_width,
             release_title="MOVIE 4k HDR",
         )
@@ -76,7 +73,7 @@ def test_media_tag_matching_prefers_any_exclusion_and_allows_multiple_tags():
         ),
     )
 
-    matches = MediaTagService.match_rules(
+    matches = media_tag_service.match_rules(
         rules,
         file_name="MOVIE-1080p.mkv",
         release_title="Classic release",
@@ -86,7 +83,7 @@ def test_media_tag_matching_prefers_any_exclusion_and_allows_multiple_tags():
     assert [match.tag_id for match in matches] == [1, 2]
     assert [
         match.tag_id
-        for match in MediaTagService.match_rules(
+        for match in media_tag_service.match_rules(
             rules,
             file_name="MOVIE-1080p-SAMPLE.mkv",
         )
@@ -94,7 +91,7 @@ def test_media_tag_matching_prefers_any_exclusion_and_allows_multiple_tags():
 
 
 def test_media_tag_terms_are_trimmed_and_casefold_deduplicated(test_db):
-    tag = MediaTagService.create_tag(
+    tag = media_tag_service.create_tag(
         MediaTagUpsertRequest(
             name="dedupe",
             include_terms=["4K", " 4k ", "４Ｋ"],
@@ -121,7 +118,7 @@ def test_load_active_rules_excludes_disabled_tags(test_db):
         enabled=False,
     )
 
-    rules = MediaTagService.load_active_rules()
+    rules = media_tag_service.load_active_rules()
 
     assert [rule.name for rule in rules] == ["enabled"]
 
@@ -151,7 +148,7 @@ def test_manual_assignment_accepts_disabled_tags_and_skips_auto_rules(test_db):
         enabled=True,
     )
 
-    assignment = MediaTagService.set_manual_assignment(media.id, [manual_tag.id])
+    assignment = media_tag_service.set_manual_assignment(media.id, [manual_tag.id])
 
     assert assignment.is_media_tags_manually_managed is True
     assert [tag.id for tag in assignment.tags] == [manual_tag.id]
@@ -161,7 +158,7 @@ def test_manual_assignment_accepts_disabled_tags_and_skips_auto_rules(test_db):
         .tuples()
     ) == {(manual_tag.id,)}
 
-    reset = MediaTagService.reset_media_assignment_to_auto(media.id)
+    reset = media_tag_service.reset_media_assignment_to_auto(media.id)
 
     assert reset.is_media_tags_manually_managed is False
     assert [tag.id for tag in reset.tags] == [auto_tag.id]
@@ -192,9 +189,9 @@ def test_manual_assignment_survives_auto_retag(test_db):
         enabled=True,
     )
 
-    MediaTagService.set_manual_assignment(media.id, [manual_tag.id])
+    media_tag_service.set_manual_assignment(media.id, [manual_tag.id])
 
-    stats = MediaTagRetagService.retag_all_jav_media(
+    stats = media_tag_service.retag_all_jav_media(
         reporter=SimpleNamespace(emit=lambda **payload: None)
     )
 
@@ -253,8 +250,8 @@ def test_media_tag_media_count_only_counts_valid_jav_media(test_db):
         MediaMediaTag.create(media=media, tag=tag)
     MediaMediaTag.create(media=invalid_media, tag=invalid_only_tag)
 
-    listed = MediaTagService.list_tags()
-    updated = MediaTagService.update_tag(
+    listed = media_tag_service.list_tags()
+    updated = media_tag_service.update_tag(
         tag.id,
         MediaTagUpsertRequest(
             name="counted",

@@ -27,24 +27,21 @@ from src.schema.transfers.downloads import (
     DownloadTaskResource,
     DownloadTasksQuery,
 )
-from src.service.transfers.downloads.client_config_service import DownloadClientService
-from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.downloads.search_service import DownloadSearchService
-from src.service.transfers.downloads.selection_policy_service import (
-    DownloadSelectionPolicyService,
+from src.service.transfers.downloads import (
+    client_config_service,
+    request_service,
+    search_service,
+    selection_policy_service,
+    task_service,
 )
 from src.service.transfers.downloads.source_resolver import MAX_TORRENT_BYTES
-from src.service.transfers.downloads.task_service import (
-    DownloadResourceBlacklistService,
-    DownloadTaskService,
-)
 
 router = APIRouter(tags=["downloads"], dependencies=[Depends(db_deps)])
 
 
 @router.get("/download-clients", response_model=list[DownloadClientResource])
 def list_download_clients(current_user=Depends(get_current_user)):
-    return DownloadClientService.list_clients()
+    return client_config_service.list_clients()
 
 
 @router.post(
@@ -56,7 +53,7 @@ def create_download_client(
     payload: DownloadClientCreateRequest,
     current_user=Depends(get_current_user),
 ):
-    return DownloadClientService.create_client(payload)
+    return client_config_service.create_client(payload)
 
 
 @router.post(
@@ -67,7 +64,7 @@ def test_download_client(
     payload: DownloadClientTestRequest,
     current_user=Depends(get_current_user),
 ):
-    return DownloadClientService.test_client(payload)
+    return client_config_service.test_client(payload)
 
 
 @router.patch("/download-clients/{client_id}", response_model=DownloadClientResource)
@@ -76,12 +73,12 @@ def update_download_client(
     payload: DownloadClientUpdateRequest,
     current_user=Depends(get_current_user),
 ):
-    return DownloadClientService.update_client(client_id, payload)
+    return client_config_service.update_client(client_id, payload)
 
 
 @router.delete("/download-clients/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_download_client(client_id: int, current_user=Depends(get_current_user)):
-    DownloadClientService.delete_client(client_id)
+    client_config_service.delete_client(client_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -90,11 +87,11 @@ def list_download_candidates(
     query: DownloadCandidatesQuery = Depends(),
     current_user=Depends(get_current_user),
 ):
-    candidates = DownloadSearchService().search_candidates(
+    candidates = search_service.search_candidates(
         movie_number=query.movie_number,
         indexer_kind=query.indexer_kind,
     )
-    return DownloadSelectionPolicyService.evaluate_for_manual(candidates)
+    return selection_policy_service.evaluate_for_manual(candidates)
 
 
 @router.get(
@@ -105,7 +102,7 @@ def list_download_resource_blacklist(
     query: DownloadResourceBlacklistQuery = Depends(),
     current_user=Depends(get_current_user),
 ):
-    return DownloadResourceBlacklistService.list_items(query)
+    return task_service.list_blacklist_items(query)
 
 
 @router.post("/download-requests", response_model=DownloadRequestCreateResponse)
@@ -113,7 +110,7 @@ def create_download_request(
     payload: DownloadRequestCreateRequest,
     current_user=Depends(get_current_user),
 ):
-    result = DownloadRequestService().create_request(payload)
+    result = request_service.create_request(payload)
     status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
     return JSONResponse(status_code=status_code, content=jsonable_encoder(result))
 
@@ -126,7 +123,7 @@ def create_manual_download_request(
     payload: DownloadManualRequest,
     current_user=Depends(get_current_user),
 ):
-    result = DownloadRequestService().create_manual_request(
+    result = request_service.create_manual_request(
         client_id=payload.client_id,
         media_kind=payload.media_kind,
         source_uri=payload.source_uri,
@@ -155,7 +152,7 @@ async def create_manual_torrent_download_request(
     current_user=Depends(get_current_user),
 ):
     payload_bytes = await file.read(MAX_TORRENT_BYTES + 1)
-    result = DownloadRequestService().create_manual_request(
+    result = request_service.create_manual_request(
         client_id=client_id,
         media_kind=media_kind,
         torrent_bytes=payload_bytes,
@@ -174,7 +171,7 @@ def list_download_tasks(
     state: list[str] | None = Query(default=None),
     current_user=Depends(get_current_user),
 ):
-    return DownloadTaskService.list_tasks(
+    return task_service.list_tasks(
         page=query.page,
         page_size=query.page_size,
         client_id=query.client_id,
@@ -198,7 +195,7 @@ def delete_download_task(
             "Deleting downloaded files requires explicit confirmation",
             {"task_id": task_id},
         )
-    DownloadTaskService.delete_task(task_id, delete_files=delete_files)
+    task_service.delete_task(task_id, delete_files=delete_files)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -210,7 +207,7 @@ def list_download_task_files(
     task_id: int,
     current_user=Depends(get_current_user),
 ):
-    return DownloadTaskService.list_task_files(task_id)
+    return task_service.list_task_files(task_id)
 
 
 @router.post(
@@ -222,7 +219,7 @@ def trigger_download_task_batch_import(
     payload: DownloadTaskBatchImportRequest,
     current_user=Depends(get_current_user),
 ):
-    return DownloadTaskService.trigger_import_batch(payload.task_ids)
+    return task_service.trigger_import_batch(payload.task_ids)
 
 
 @router.post(
@@ -234,4 +231,4 @@ def trigger_download_task_import(
     task_id: int,
     current_user=Depends(get_current_user),
 ):
-    return DownloadTaskService.trigger_import(task_id)
+    return task_service.trigger_import(task_id)

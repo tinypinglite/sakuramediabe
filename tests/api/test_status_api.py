@@ -30,8 +30,8 @@ from src.schema.system.announcements import (
     StatusAnnouncementsResource,
 )
 from src.service.discovery.embedding_client import EmbeddingClientError
+from src.service.system import status_service
 from src.service.system.announcement_service import announcement_service
-from src.service.system.status_service import StatusService
 
 
 def _login(client, username="account", password="password123"):
@@ -69,7 +69,7 @@ def test_status_endpoints_require_authentication(client, method, path):
 
 
 def test_status_endpoint_returns_zero_summary_when_library_is_empty(client, account_user, monkeypatch):
-    monkeypatch.setenv(StatusService.BACKEND_VERSION_ENV_KEY, "v9.9.9")
+    monkeypatch.setenv(status_service.BACKEND_VERSION_ENV_KEY, "v9.9.9")
     token = _login(client, username=account_user.username)
 
     response = client.get("/status", headers={"Authorization": f"Bearer {token}"})
@@ -132,7 +132,7 @@ def test_announcements_endpoint_returns_service_items(
 
 
 def test_status_endpoint_returns_aggregated_summary(client, account_user, monkeypatch):
-    monkeypatch.setenv(StatusService.BACKEND_VERSION_ENV_KEY, "v9.9.9")
+    monkeypatch.setenv(status_service.BACKEND_VERSION_ENV_KEY, "v9.9.9")
     token = _login(client, username=account_user.username)
 
     Actor.create(name="actor-1", gender=1, is_subscribed=True)

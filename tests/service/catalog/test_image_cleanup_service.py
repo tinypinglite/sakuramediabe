@@ -7,8 +7,8 @@ from src.common.media_paths import (
 )
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie, MoviePlotImage
-from src.service.catalog.image_cleanup_service import ImageCleanupService
-from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
+from src.service.catalog import image_cleanup_service
+from src.service.playback import media_thumbnail_storage
 
 
 def _prepare_packed_media(tmp_path, monkeypatch):
@@ -19,7 +19,7 @@ def _prepare_packed_media(tmp_path, monkeypatch):
     )
     movie = Movie.create(movie_number="CLEAN-001", title="cleanup")
     media = Media.create(movie=movie, library=library, file_name="cleanup.mp4")
-    thumbnails_dir = ThumbnailArtifactService.thumbnail_directory(media)
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
     thumbnails_dir.mkdir(parents=True)
     origins: list[str] = []
     images: list[Image] = []
@@ -53,7 +53,7 @@ def test_cleanup_removes_pack_when_all_images_unreferenced(
     for image in images:
         image.delete_instance()
 
-    ImageCleanupService.delete_obsolete_image_files(set(origins))
+    image_cleanup_service.delete_obsolete_image_files(set(origins))
 
     assert not pack_path.exists()
 
@@ -68,7 +68,7 @@ def test_cleanup_rebuilds_pack_keeping_referenced_entries(
     thumbnails[1].delete_instance()
     images[1].delete_instance()
 
-    ImageCleanupService.delete_obsolete_image_files({origins[1]})
+    image_cleanup_service.delete_obsolete_image_files({origins[1]})
 
     assert pack_path.is_file()
     with zipfile.ZipFile(pack_path) as archive:
@@ -84,7 +84,7 @@ def test_cleanup_unlinks_plain_files_without_pack(test_db, monkeypatch, tmp_path
     target.parent.mkdir(parents=True)
     target.write_bytes(b"cover-bytes")
 
-    ImageCleanupService.delete_obsolete_image_files({relative_path})
+    image_cleanup_service.delete_obsolete_image_files({relative_path})
 
     assert not target.exists()
 
@@ -122,7 +122,7 @@ def test_cleanup_removes_movie_pack_when_all_images_unreferenced(
     for image in images:
         image.delete_instance()
 
-    ImageCleanupService.delete_obsolete_image_files(set(origins))
+    image_cleanup_service.delete_obsolete_image_files(set(origins))
 
     assert not pack_path.exists()
 
@@ -135,7 +135,7 @@ def test_cleanup_rebuilds_movie_pack_keeping_referenced_entries(
     MoviePlotImage.delete().execute()
     images[1].delete_instance()
 
-    ImageCleanupService.delete_obsolete_image_files({origins[1]})
+    image_cleanup_service.delete_obsolete_image_files({origins[1]})
 
     assert pack_path.is_file()
     with zipfile.ZipFile(pack_path) as archive:

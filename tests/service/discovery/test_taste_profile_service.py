@@ -14,7 +14,7 @@ from src.model import (
     PlaylistMovie,
     Tag,
 )
-from src.service.discovery.taste_profile_service import TasteProfileService
+from src.service.discovery import taste_profile_service
 
 
 def _create_movie(movie_number: str, **kwargs) -> Movie:
@@ -106,7 +106,7 @@ def test_taste_profile_weights_signals_and_filters_technical_tags(test_db):
     _tag(play_and_custom, "只出现一次")
     _tag(blacklisted, "被屏蔽的标签")
 
-    profile = TasteProfileService.get_profile()
+    profile = taste_profile_service.get_profile()
 
     # 播放 + 自定义片单 + 收藏 + 时刻，排除黑名单和合集后共 4 部。
     assert profile.sample_movie_count == 4
@@ -134,7 +134,7 @@ def test_taste_profile_weights_signals_and_filters_technical_tags(test_db):
 
 
 def test_taste_profile_returns_empty_lists_without_signals(test_db):
-    profile = TasteProfileService.get_profile()
+    profile = taste_profile_service.get_profile()
 
     assert profile.sample_movie_count == 0
     assert profile.actresses == []

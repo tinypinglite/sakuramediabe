@@ -5,7 +5,12 @@ from datetime import datetime
 
 from pydantic import Field, field_validator
 
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import (
+    NonBlankStr,
+    SchemaModel,
+    StrippedStr,
+    UniquePositiveIntList,
+)
 from src.schema.common.media_tags import MediaTagBriefResource
 
 
@@ -41,15 +46,10 @@ class MediaTagResource(MediaTagBriefResource):
 
 
 class MediaTagUpsertRequest(SchemaModel):
-    name: str = Field(min_length=1, max_length=64)
+    name: NonBlankStr = Field(max_length=64)
     include_terms: list[str] = Field(min_length=1, max_length=50)
     exclude_terms: list[str] = Field(default_factory=list, max_length=50)
     enabled: bool = True
-
-    @field_validator("name", mode="before")
-    @classmethod
-    def normalize_name(cls, value):
-        return value.strip() if isinstance(value, str) else value
 
     @field_validator("include_terms", "exclude_terms", mode="before")
     @classmethod
@@ -58,19 +58,9 @@ class MediaTagUpsertRequest(SchemaModel):
 
 
 class MediaTagPreviewRequest(SchemaModel):
-    file_name: str = Field(min_length=1, max_length=1024)
-    release_title: str | None = None
-    release_description: str | None = None
-
-    @field_validator(
-        "file_name",
-        "release_title",
-        "release_description",
-        mode="before",
-    )
-    @classmethod
-    def normalize_text(cls, value):
-        return value.strip() if isinstance(value, str) else value
+    file_name: NonBlankStr = Field(max_length=1024)
+    release_title: StrippedStr | None = None
+    release_description: StrippedStr | None = None
 
 
 class MediaTagPreviewMatchResource(SchemaModel):
@@ -84,25 +74,7 @@ class MediaTagPreviewResponse(SchemaModel):
 
 
 class MediaTagAssignmentRequest(SchemaModel):
-    tag_ids: list[int] = Field(default_factory=list)
-
-    @field_validator("tag_ids", mode="before")
-    @classmethod
-    def reject_boolean_tag_ids(cls, value):
-        if isinstance(value, (list, tuple)) and any(
-            isinstance(item, bool) for item in value
-        ):
-            raise ValueError("tag_ids 必须全部为正整数")
-        return value
-
-    @field_validator("tag_ids")
-    @classmethod
-    def validate_tag_ids(cls, value: list[int]) -> list[int]:
-        if any(item <= 0 for item in value):
-            raise ValueError("tag_ids 必须全部为正整数")
-        if len(set(value)) != len(value):
-            raise ValueError("tag_ids 不可重复")
-        return value
+    tag_ids: UniquePositiveIntList = Field(default_factory=list)
 
 
 class MediaTagAssignmentResource(SchemaModel):

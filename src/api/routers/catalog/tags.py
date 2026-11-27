@@ -13,7 +13,7 @@ from src.schema.catalog.movies import (
     TagListItemResource,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.catalog import TagService
+from src.service.catalog import tag_service
 
 router = APIRouter(
     prefix="/tags",
@@ -27,12 +27,12 @@ def list_tags(
     query: str | None = Query(default=None),
     sort: str | None = Query(default=None),
 ):
-    return TagService.list_tags(query=query, sort=sort)
+    return tag_service.list_tags(query=query, sort=sort)
 
 
 @router.get("/{tag_id}", response_model=TagListItemResource, response_model_by_alias=False)
 def get_tag(tag_id: int):
-    return TagService.get_tag(tag_id)
+    return tag_service.get_tag(tag_id)
 
 
 @router.get("/{tag_id}/movies", response_model=PageResponse[MovieListItemResource])
@@ -49,7 +49,7 @@ def list_tag_movies(
     page: int = 1,
     page_size: int = 20,
 ):
-    return TagService.list_tag_movies(
+    return tag_service.list_tag_movies(
         tag_id=tag_id,
         years=parse_csv_positive_ints(year, "year", error_code="invalid_movie_filter"),
         status=status,

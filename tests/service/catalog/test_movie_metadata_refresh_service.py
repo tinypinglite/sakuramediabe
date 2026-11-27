@@ -14,10 +14,7 @@ from src.plugins.extensions.metadata import (
     PluginMetadataActor,
     PluginMovieMetadata,
 )
-from src.service.catalog.actor_resolution_service import ActorResolutionService
-from src.service.catalog.movie_metadata_service import (
-    MovieMetadataRefreshService,
-)
+from src.service.catalog import actor_resolution_service, movie_metadata_service
 from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceService,
@@ -75,9 +72,9 @@ def refresh_env(test_db, tmp_path, monkeypatch):
         settings.media, "import_image_root_path", str(image_root)
     )
     monkeypatch.setattr(
-        ActorResolutionService,
+        actor_resolution_service,
         "ensure_avatar",
-        classmethod(lambda *_args, **_kwargs: None),
+        lambda *_args, **_kwargs: None,
     )
     movie = Movie.create(
         movie_number="ABC-001",
@@ -109,7 +106,7 @@ def test_refresh_updates_managed_metadata_and_cleans_old_images(refresh_env):
     MovieTag.create(movie=movie, tag=old_tag)
 
     source = {"plugin_id": "new-source", "display_name": "New source"}
-    refreshed = MovieMetadataRefreshService._refresh_records(
+    refreshed = movie_metadata_service._refresh_movie_records(
         movie,
         _detail(tmp_path, actors=["新演员"], tags=["新标签"], plots=2),
         source,
@@ -149,7 +146,7 @@ def test_refresh_preserves_empty_optional_values_and_relations(refresh_env):
     old_tag = Tag.create(name="旧标签")
     MovieTag.create(movie=movie, tag=old_tag)
 
-    refreshed = MovieMetadataRefreshService._refresh_records(
+    refreshed = movie_metadata_service._refresh_movie_records(
         movie,
         _detail(
             tmp_path,
@@ -184,7 +181,7 @@ def test_refresh_preserves_empty_optional_values_and_relations(refresh_env):
 def test_refresh_normalizes_tag_names_to_current_language(refresh_env):
     movie, _image_root, tmp_path = refresh_env
 
-    refreshed = MovieMetadataRefreshService._refresh_records(
+    refreshed = movie_metadata_service._refresh_movie_records(
         movie,
         _detail(tmp_path, tags=["Big tits"]),
         {"plugin_id": "new-source"},
@@ -212,7 +209,7 @@ def test_refresh_respects_manual_and_plugin_owned_fields_and_images(refresh_env)
     }
     movie.save(only=[Movie.cover_image, Movie.field_owners])
 
-    refreshed = MovieMetadataRefreshService._refresh_records(
+    refreshed = movie_metadata_service._refresh_movie_records(
         movie,
         _detail(tmp_path, actors=["新演员"], tags=["新标签"], plots=1),
         {"plugin_id": "new-source"},
@@ -242,7 +239,7 @@ def test_refresh_rejects_when_no_metadata_source_is_enabled(
     )
 
     with pytest.raises(ApiError) as exc_info:
-        MovieMetadataRefreshService.refresh_movie_metadata("ABC-001")
+        movie_metadata_service.refresh_movie_metadata("ABC-001")
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.code == "metadata_source_unavailable"
@@ -267,7 +264,7 @@ def test_refresh_maps_not_found_and_source_failures(refresh_env, monkeypatch):
         classmethod(lambda _cls, _movie_number: missing(movie.movie_number)),
     )
     with pytest.raises(ApiError) as not_found:
-        MovieMetadataRefreshService.refresh_movie_metadata(movie.movie_number)
+        movie_metadata_service.refresh_movie_metadata(movie.movie_number)
     assert not_found.value.status_code == 404
     assert not_found.value.code == "movie_metadata_not_found"
 
@@ -282,6 +279,6 @@ def test_refresh_maps_not_found_and_source_failures(refresh_env, monkeypatch):
         classmethod(lambda _cls, _movie_number: broken(movie.movie_number)),
     )
     with pytest.raises(ApiError) as failure:
-        MovieMetadataRefreshService.refresh_movie_metadata(movie.movie_number)
+        movie_metadata_service.refresh_movie_metadata(movie.movie_number)
     assert failure.value.status_code == 502
     assert failure.value.code == "movie_metadata_refresh_failed"

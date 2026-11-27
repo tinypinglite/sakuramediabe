@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from src.model import Media, MediaLibrary, MediaMediaTag, MediaTag, Movie
-from src.service.playback.media_tag_service import MediaTagRetagService
+from src.service.playback import media_tag_service
 
 
 def test_media_tag_retag_is_idempotent_uses_snapshot_and_clears_disabled_tags(test_db):
@@ -40,7 +40,7 @@ def test_media_tag_retag_is_idempotent_uses_snapshot_and_clears_disabled_tags(te
     events = []
     reporter = SimpleNamespace(emit=lambda **payload: events.append(payload))
 
-    first = MediaTagRetagService.retag_all_jav_media(reporter=reporter)
+    first = media_tag_service.retag_all_jav_media(reporter=reporter)
 
     assert first == {
         "total_media": 1,
@@ -58,12 +58,12 @@ def test_media_tag_retag_is_idempotent_uses_snapshot_and_clears_disabled_tags(te
     assert events[-1]["current"] == 1
     assert events[-1]["total"] == 1
 
-    second = MediaTagRetagService.retag_all_jav_media(reporter=reporter)
+    second = media_tag_service.retag_all_jav_media(reporter=reporter)
     assert second["updated_media"] == 0
     assert second["tagged_media"] == 1
 
     MediaTag.update(enabled=False).execute()
-    cleared = MediaTagRetagService.retag_all_jav_media(reporter=reporter)
+    cleared = media_tag_service.retag_all_jav_media(reporter=reporter)
     assert cleared == {
         "total_media": 1,
         "tagged_media": 0,
@@ -91,7 +91,7 @@ def test_media_tag_retag_only_processes_jav_media(test_db):
     )
     events = []
 
-    stats = MediaTagRetagService.retag_all_jav_media(
+    stats = media_tag_service.retag_all_jav_media(
         reporter=SimpleNamespace(emit=lambda **payload: events.append(payload))
     )
 
@@ -140,7 +140,7 @@ def test_media_tag_retag_skips_manually_managed_media(test_db):
     )
     MediaMediaTag.create(media=media, tag=manual_tag)
 
-    stats = MediaTagRetagService.retag_all_jav_media(
+    stats = media_tag_service.retag_all_jav_media(
         reporter=SimpleNamespace(emit=lambda **payload: None)
     )
 

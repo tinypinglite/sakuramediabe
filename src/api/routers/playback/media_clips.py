@@ -16,7 +16,7 @@ from src.schema.playback.clips import (
     MediaClipThumbnailResource,
     MediaClipUpdateRequest,
 )
-from src.service.playback import MediaClipService
+from src.service.playback import media_clip_service
 
 router = APIRouter(
     tags=["media-clips"],
@@ -30,7 +30,7 @@ def create_media_clip(
     payload: MediaClipCreateRequest,
     current_user=Depends(get_current_user),
 ):
-    resource, created = MediaClipService.create_clip(media_id, payload)
+    resource, created = media_clip_service.create_clip(media_id, payload)
     return JSONResponse(
         status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         content=resource.model_dump(mode="json"),
@@ -42,7 +42,7 @@ def list_clips_for_media(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaClipService.list_clips(media_id)
+    return media_clip_service.list_clips(media_id)
 
 
 @router.get("/media-clips", response_model=PageResponse[MediaClipResource])
@@ -57,7 +57,7 @@ def list_media_clips(
     exclude_collection_id: int | None = Query(default=None, ge=1),
     current_user=Depends(get_current_user),
 ):
-    return MediaClipService.list_media_clips(
+    return media_clip_service.list_media_clips(
         page=page,
         page_size=page_size,
         sort=sort,
@@ -72,7 +72,7 @@ def get_media_clip(
     clip_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaClipService.get_clip_detail(clip_id)
+    return media_clip_service.get_clip_detail(clip_id)
 
 
 @router.get("/media-clips/{clip_id}/thumbnails", response_model=list[MediaClipThumbnailResource])
@@ -80,7 +80,7 @@ def list_media_clip_thumbnails(
     clip_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaClipService.list_clip_thumbnails(clip_id)
+    return media_clip_service.list_clip_thumbnails(clip_id)
 
 
 @router.patch("/media-clips/{clip_id}", response_model=MediaClipResource)
@@ -89,7 +89,7 @@ def update_media_clip(
     payload: MediaClipUpdateRequest,
     current_user=Depends(get_current_user),
 ):
-    return MediaClipService.update_clip(clip_id, payload)
+    return media_clip_service.update_clip(clip_id, payload)
 
 
 @router.delete("/media-clips/{clip_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -97,7 +97,7 @@ def delete_media_clip(
     clip_id: int,
     current_user=Depends(get_current_user),
 ):
-    MediaClipService.delete_clip(clip_id)
+    media_clip_service.delete_clip(clip_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -111,7 +111,7 @@ def stream_media_clip(
     require_signed_params(expires, signature)
 
     verify_clip_signature(clip_id, expires, signature)
-    absolute_path = MediaClipService.stream_file_path(clip_id)
+    absolute_path = media_clip_service.stream_file_path(clip_id)
     require_existing_file(absolute_path)
 
     return stream_local_file_response(request, absolute_path, "video/mp4")

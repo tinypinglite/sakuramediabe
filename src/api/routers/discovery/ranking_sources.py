@@ -7,7 +7,7 @@ from src.schema.discovery import (
     RankingBoardResource,
     RankingSourceResource,
 )
-from src.service.discovery import RankingCatalogService
+from src.service.discovery import ranking_service
 
 router = APIRouter(
     prefix="/ranking-sources",
@@ -18,12 +18,12 @@ router = APIRouter(
 
 @router.get("", response_model=list[RankingSourceResource])
 def list_ranking_sources():
-    return RankingCatalogService.list_sources()
+    return ranking_service.list_sources()
 
 
 @router.get("/{source_key}/boards", response_model=list[RankingBoardResource])
 def list_ranking_boards(source_key: str):
-    return RankingCatalogService.list_boards(source_key)
+    return ranking_service.list_boards(source_key)
 
 
 @router.get(
@@ -46,7 +46,7 @@ def list_ranking_board_items(
     heat_min: int | None = Query(default=None, ge=0),
     heat_max: int | None = Query(default=None, ge=0),
 ):
-    return RankingCatalogService.list_board_items(
+    return ranking_service.list_board_items(
         source_key=source_key,
         board_key=board_key,
         period=period,

@@ -11,143 +11,162 @@ from src.schema.collections.clips import (
     ClipCollectionResource,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.collections.ordered_collection_base import OrderedCollectionServiceBase
+from src.service.collections import ordered_collection
+from src.service.collections.ordered_collection import OrderedCollectionSpec
 from src.service.helpers import validate_page
-from src.service.playback.media_clip_service import MediaClipService
+from src.service.playback import media_clip_service
 
 
-class ClipCollectionService(OrderedCollectionServiceBase):
-    COLLECTION_MODEL = ClipCollection
-    ITEM_MODEL = ClipCollectionItem
-    MEMBER_MODEL = MediaClip
-    OWNER_FIELD = ClipCollectionItem.collection
-    MEMBER_FIELD = ClipCollectionItem.clip
-    ENTITY_PREFIX = "clip_collection"
-    COLLECTION_LABEL = "Clip collection"
-    MEMBER_ENTITY_PREFIX = "media_clip"
-    MEMBER_LABEL = "Media clip"
-    MEMBER_DETAILS_KEY = "clip_id"
-
-    @classmethod
-    def collection_counts(cls, collection_ids: list[int]) -> dict[int, int]:
-        """按 SQL GROUP BY 统计各合集内已完成切片数量。"""
-        if not collection_ids:
-            return {}
-        rows = (
-            ClipCollectionItem.select(
-                ClipCollectionItem.collection,
-                fn.COUNT(ClipCollectionItem.id).alias("count"),
-            )
-            .join(MediaClip)
-            .where(
-                ClipCollectionItem.collection.in_(collection_ids),
-                *MediaClipService.completed_clip_conditions(),
-            )
-            .group_by(ClipCollectionItem.collection)
-            .tuples()
+def collection_counts(collection_ids: list[int]) -> dict[int, int]:
+    """按 SQL GROUP BY 统计各合集内已完成切片数量。"""
+    if not collection_ids:
+        return {}
+    rows = (
+        ClipCollectionItem.select(
+            ClipCollectionItem.collection,
+            fn.COUNT(ClipCollectionItem.id).alias("count"),
         )
-        return {int(collection_id): int(count) for collection_id, count in rows}
-
-    @classmethod
-    def _collection_counts(cls, collection_ids: list[int]) -> dict[int, int]:
-        return cls.collection_counts(collection_ids)
-
-    @classmethod
-    def _collection_covers(cls, collection_ids: list[int]) -> dict[int, ImageResource]:
-        """用 PostgreSQL DISTINCT ON 一次取每个合集最前有效切片的封面图。"""
-        if not collection_ids:
-            return {}
-        first_items = list(
-            ClipCollectionItem.select(ClipCollectionItem, MediaClip)
-            .join(MediaClip)
-            .where(
-                ClipCollectionItem.collection.in_(collection_ids),
-                *MediaClipService.completed_clip_conditions(),
-            )
-            .distinct(ClipCollectionItem.collection)
-            .order_by(
-                ClipCollectionItem.collection,
-                ClipCollectionItem.position,
-                ClipCollectionItem.id,
-            )
+        .join(MediaClip)
+        .where(
+            ClipCollectionItem.collection.in_(collection_ids),
+            *media_clip_service.completed_clip_conditions(),
         )
-        if not first_items:
-            return {}
-        cover_map = MediaClipService.load_cover_map([item.clip for item in first_items])
-        covers: dict[int, ImageResource] = {}
-        for item in first_items:
-            cover = cover_map.get((item.clip.media_id, item.clip.start_offset_seconds))
-            if cover is not None:
-                covers[item.collection_id] = cover
-        return covers
+        .group_by(ClipCollectionItem.collection)
+        .tuples()
+    )
+    return {int(collection_id): int(count) for collection_id, count in rows}
 
-    @classmethod
-    def _to_resource(
-        cls,
-        collection: ClipCollection,
-        item_count: int,
-        cover_image: ImageResource | None = None,
-    ) -> ClipCollectionResource:
-        return ClipCollectionResource(
-            id=collection.id,
-            name=collection.name,
-            description=collection.description,
-            clip_count=item_count,
-            cover_image=cover_image if item_count else None,
-            created_at=collection.created_at,
-            updated_at=collection.updated_at,
+
+def _collection_covers(collection_ids: list[int]) -> dict[int, ImageResource]:
+    """用 PostgreSQL DISTINCT ON 一次取每个合集最前有效切片的封面图。"""
+    if not collection_ids:
+        return {}
+    first_items = list(
+        ClipCollectionItem.select(ClipCollectionItem, MediaClip)
+        .join(MediaClip)
+        .where(
+            ClipCollectionItem.collection.in_(collection_ids),
+            *media_clip_service.completed_clip_conditions(),
         )
-
-    @classmethod
-    def list_collection_clips(
-        cls,
-        collection_id: int,
-        page: int = 1,
-        page_size: int = 20,
-    ) -> PageResponse[ClipCollectionClipItemResource]:
-        cls._require_collection(collection_id)
-        validate_page(page, page_size, error_code="invalid_clip_collection_filter")
-        base_query = (
-            ClipCollectionItem.select(ClipCollectionItem, MediaClip)
-            .join(MediaClip)
-            .where(
-                ClipCollectionItem.collection == collection_id,
-                *MediaClipService.completed_clip_conditions(),
-            )
+        .distinct(ClipCollectionItem.collection)
+        .order_by(
+            ClipCollectionItem.collection,
+            ClipCollectionItem.position,
+            ClipCollectionItem.id,
         )
-        total = base_query.count()
-        start = (page - 1) * page_size
-        items = list(
-            base_query.order_by(ClipCollectionItem.position, ClipCollectionItem.id)
-            .offset(start)
-            .limit(page_size)
+    )
+    if not first_items:
+        return {}
+    cover_map = media_clip_service.load_cover_map([item.clip for item in first_items])
+    covers: dict[int, ImageResource] = {}
+    for item in first_items:
+        cover = cover_map.get((item.clip.media_id, item.clip.start_offset_seconds))
+        if cover is not None:
+            covers[item.collection_id] = cover
+    return covers
+
+
+def _to_resource(
+    collection: ClipCollection,
+    item_count: int,
+    cover_image: ImageResource | None = None,
+) -> ClipCollectionResource:
+    return ClipCollectionResource(
+        id=collection.id,
+        name=collection.name,
+        description=collection.description,
+        clip_count=item_count,
+        cover_image=cover_image if item_count else None,
+        created_at=collection.created_at,
+        updated_at=collection.updated_at,
+    )
+
+
+_SPEC = OrderedCollectionSpec(
+    collection_model=ClipCollection,
+    item_model=ClipCollectionItem,
+    member_model=MediaClip,
+    owner_field=ClipCollectionItem.collection,
+    member_field=ClipCollectionItem.clip,
+    entity_prefix="clip_collection",
+    collection_label="Clip collection",
+    member_entity_prefix="media_clip",
+    member_label="Media clip",
+    member_details_key="clip_id",
+    counts_fn=collection_counts,
+    covers_fn=_collection_covers,
+    to_resource_fn=_to_resource,
+)
+
+
+def list_collections() -> list[ClipCollectionResource]:
+    return ordered_collection.list_collections(_SPEC)
+
+
+def create_collection(payload) -> ClipCollectionResource:
+    return ordered_collection.create_collection(_SPEC, payload)
+
+
+def get_collection(collection_id: int) -> ClipCollectionResource:
+    return ordered_collection.get_collection(_SPEC, collection_id)
+
+
+def update_collection(collection_id: int, payload) -> ClipCollectionResource:
+    return ordered_collection.update_collection(_SPEC, collection_id, payload)
+
+
+def delete_collection(collection_id: int) -> None:
+    ordered_collection.delete_collection(_SPEC, collection_id)
+
+
+def list_collection_clips(
+    collection_id: int,
+    page: int = 1,
+    page_size: int = 20,
+) -> PageResponse[ClipCollectionClipItemResource]:
+    ordered_collection.require_collection(_SPEC, collection_id)
+    validate_page(page, page_size, error_code="invalid_clip_collection_filter")
+    base_query = (
+        ClipCollectionItem.select(ClipCollectionItem, MediaClip)
+        .join(MediaClip)
+        .where(
+            ClipCollectionItem.collection == collection_id,
+            *media_clip_service.completed_clip_conditions(),
         )
-        cover_map = MediaClipService.load_cover_map([item.clip for item in items])
-        resources = [
-            ClipCollectionClipItemResource(
-                **MediaClipService.clip_resource_fields(
-                    item.clip,
-                    cover_map.get((item.clip.media_id, item.clip.start_offset_seconds)),
-                ),
-                position=item.position,
-            )
-            for item in items
-        ]
-        return PageResponse[ClipCollectionClipItemResource](
-            items=resources,
-            page=page,
-            page_size=page_size,
-            total=total,
+    )
+    total = base_query.count()
+    start = (page - 1) * page_size
+    items = list(
+        base_query.order_by(ClipCollectionItem.position, ClipCollectionItem.id)
+        .offset(start)
+        .limit(page_size)
+    )
+    cover_map = media_clip_service.load_cover_map([item.clip for item in items])
+    resources = [
+        ClipCollectionClipItemResource(
+            **media_clip_service.clip_resource_fields(
+                item.clip,
+                cover_map.get((item.clip.media_id, item.clip.start_offset_seconds)),
+            ),
+            position=item.position,
         )
+        for item in items
+    ]
+    return PageResponse[ClipCollectionClipItemResource](
+        items=resources,
+        page=page,
+        page_size=page_size,
+        total=total,
+    )
 
-    @classmethod
-    def add_clip(cls, collection_id: int, clip_id: int) -> None:
-        cls._add_member(collection_id, clip_id)
 
-    @classmethod
-    def remove_clip(cls, collection_id: int, clip_id: int) -> None:
-        cls._remove_members(collection_id, [clip_id])
+def add_clip(collection_id: int, clip_id: int) -> None:
+    ordered_collection.add_member(_SPEC, collection_id, clip_id)
 
-    @classmethod
-    def set_clips(cls, collection_id: int, clip_ids: list[int]) -> None:
-        cls._replace_members(collection_id, clip_ids)
+
+def remove_clip(collection_id: int, clip_id: int) -> None:
+    ordered_collection.remove_members(_SPEC, collection_id, [clip_id])
+
+
+def set_clips(collection_id: int, clip_ids: list[int]) -> None:
+    ordered_collection.replace_members(_SPEC, collection_id, clip_ids)

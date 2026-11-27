@@ -178,9 +178,9 @@ def test_video_import_allows_small_file_and_generates_cover_after_finalizing(mon
         lambda: SimpleNamespace(atomic=nullcontext),
     )
     monkeypatch.setattr(import_service.VideoItem, "create", lambda **_kwargs: video)
-    monkeypatch.setattr(MediaImportService, "_create_media", staticmethod(create_media))
+    monkeypatch.setattr(import_service, "_create_media", create_media)
     monkeypatch.setattr(import_service, "media_handle_for", lambda _value: "media-handle")
-    monkeypatch.setattr(import_service.VideoCoverService, "generate_cover", generate_cover)
+    monkeypatch.setattr(import_service.video_item_service, "generate_cover", generate_cover)
 
     result = MediaImportService(
         provider=Storage(), catalog_import_service=object()
@@ -232,7 +232,7 @@ def test_import_sidecar_subtitles_matches_same_directory_and_movie_number(monkey
             deleted.append(receipt)
 
     monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.MovieSubtitleService.import_subtitle_content",
+        "src.service.catalog.movie_subtitle_service.import_subtitle_content",
         lambda movie_number, content, filename: SubtitleImportResult(
             status=SubtitleImportStatus.IMPORTED,
             subtitle_id=1,
@@ -260,7 +260,7 @@ def test_import_sidecar_subtitles_matches_same_directory_and_movie_number(monkey
         subtitle_sources=(matching, other_directory, other_movie),
         failure_items=[],
     )
-    failures = MediaImportService._import_sidecar_subtitles(
+    failures = import_service._import_sidecar_subtitles(
         ctx,
         video_source=video,
         movie_number="ABC-001",

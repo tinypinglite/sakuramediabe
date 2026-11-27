@@ -18,9 +18,8 @@ from src.model import (
 )
 from src.plugins.provider_protocol import ProviderOperationError, RemoteDownloadTask
 from src.schema.transfers.downloads import DownloadRequestCreateRequest
+from src.service.transfers.downloads import request_service, task_service
 from src.service.transfers.downloads import source_resolver as resource_hash
-from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.downloads.task_service import DownloadTaskService
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 OTHER_HASH = "abcdef0123456789abcdef0123456789abcdef01"
@@ -143,9 +142,7 @@ def downloads(test_db, monkeypatch):
         ),
         delete_task=Mock(),
     )
-    monkeypatch.setattr(
-        DownloadRequestService, "_resolve_client", staticmethod(lambda payload: client)
-    )
+    monkeypatch.setattr(request_service, "_resolve_client", lambda payload: client)
     monkeypatch.setattr(
         "src.service.transfers.downloads.request_service.download_provider",
         lambda client: provider,
@@ -191,7 +188,7 @@ def test_only_failed_and_skipped_deletions_blacklist_old_tasks(
 ):
     client, provider = downloads
     task = _task(client, status, HASH.upper())
-    DownloadTaskService.delete_task(task.id, delete_files=delete_files)
+    task_service.delete_task(task.id, delete_files=delete_files)
     assert DownloadTask.get_or_none(task.id) is None
     assert DownloadResourceBlacklist.select().exists() is blocked
     if blocked:
@@ -205,7 +202,7 @@ def test_running_import_cannot_be_deleted(downloads):
     client, provider = downloads
     task = _task(client, "running")
     with pytest.raises(ApiError) as error:
-        DownloadTaskService.delete_task(task.id, delete_files=True)
+        task_service.delete_task(task.id, delete_files=True)
     assert error.value.status_code == 409
     provider.delete_task.assert_not_called()
     assert DownloadTask.get_or_none(task.id) is not None
@@ -226,10 +223,10 @@ def test_remote_delete_errors(downloads, code, deleted):
         retryable=False,
     )
     if deleted:
-        DownloadTaskService.delete_task(task.id, delete_files=True)
+        task_service.delete_task(task.id, delete_files=True)
     else:
         with pytest.raises(ApiError):
-            DownloadTaskService.delete_task(task.id, delete_files=True)
+            task_service.delete_task(task.id, delete_files=True)
     assert (DownloadTask.get_or_none(task.id) is None) is deleted
     assert DownloadResourceBlacklist.select().exists() is deleted
 
@@ -241,7 +238,7 @@ def test_blacklist_insert_and_local_delete_are_atomic(downloads, monkeypatch):
         DownloadTask, "delete_instance", Mock(side_effect=RuntimeError("db error"))
     )
     with pytest.raises(RuntimeError):
-        DownloadTaskService.delete_task(task.id, delete_files=True)
+        task_service.delete_task(task.id, delete_files=True)
     provider.delete_task.assert_called_once()
     assert DownloadTask.get_or_none(task.id) is not None
     assert not DownloadResourceBlacklist.select().exists()
@@ -251,13 +248,13 @@ def test_repeated_hash_deletion_is_idempotent(downloads):
     client, _provider = downloads
     for _ in range(2):
         task = _task(client, "skipped")
-        DownloadTaskService.delete_task(task.id, delete_files=True)
+        task_service.delete_task(task.id, delete_files=True)
     assert DownloadResourceBlacklist.select().count() == 1
 
 
 def test_submit_delete_and_cross_client_resubmit_cycle(downloads, monkeypatch):
     client, provider = downloads
-    response = DownloadRequestService().create_request(_payload())
+    response = request_service.create_request(_payload())
     record = DownloadSubmissionRecord.get()
     assert (record.info_hash, record.state, record.remote_id, record.task_id) == (
         HASH,
@@ -269,7 +266,7 @@ def test_submit_delete_and_cross_client_resubmit_cycle(downloads, monkeypatch):
     task = DownloadTask.get_by_id(response.task.id)
     task.import_status = "failed"
     task.save()
-    DownloadTaskService.delete_task(task.id, delete_files=True)
+    task_service.delete_task(task.id, delete_files=True)
     client.delete_instance()
     assert DownloadSubmissionRecord.select().count() == 1
     # 删除不再打墓碑标记：提交历史只增不改，记录保持 submitted。
@@ -282,12 +279,12 @@ def test_submit_delete_and_cross_client_resubmit_cycle(downloads, monkeypatch):
         name="115", library=library, provider_config={}
     )
     monkeypatch.setattr(
-        DownloadRequestService,
+        request_service,
         "_resolve_client",
-        staticmethod(lambda payload: other_client),
+        lambda payload: other_client,
     )
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_request(_payload(BASE32_HASH))
+        request_service.create_request(_payload(BASE32_HASH))
     assert error.value.code == "download_source_blacklisted"
     assert provider.submit.call_count == 1
     assert DownloadSubmissionRecord.select().count() == 1
@@ -298,13 +295,13 @@ def test_submit_delete_and_cross_client_resubmit_cycle(downloads, monkeypatch):
         progress=0,
         completed_source_ref=None,
     )
-    assert DownloadRequestService().create_request(_payload(OTHER_HASH)).created
+    assert request_service.create_request(_payload(OTHER_HASH)).created
     assert provider.submit.call_count == 2
 
 
 def test_each_submission_is_recorded_when_provider_returns_existing_task(downloads):
-    first = DownloadRequestService().create_request(_payload())
-    second = DownloadRequestService().create_request(_payload())
+    first = request_service.create_request(_payload())
+    second = request_service.create_request(_payload())
     assert first.created and not second.created
     assert first.task.id == second.task.id
     assert DownloadSubmissionRecord.select().count() == 2
@@ -318,7 +315,7 @@ def test_submission_uses_movie_number_and_hash_prefix_as_download_folder_name(do
     payload = _payload()
     payload.candidate.title = "TEST-001 1080p uncensored very long indexer description"
 
-    DownloadRequestService().create_request(payload)
+    request_service.create_request(payload)
 
     submission = provider.submit.call_args.kwargs["submission"]
     assert submission.display_name == f"TEST-001-{HASH[:6]}"
@@ -330,7 +327,7 @@ def test_submission_accepts_title_longer_than_legacy_varchar_limit(downloads):
     payload = _payload()
     payload.candidate.title = "TEST-001 " + "x" * 400
 
-    DownloadRequestService().create_request(payload)
+    request_service.create_request(payload)
 
     assert provider.submit.call_count == 1
     assert DownloadSubmissionRecord.get().title == payload.candidate.title
@@ -346,7 +343,7 @@ def test_submission_failure_is_recorded(downloads):
         retryable=True,
     )
     with pytest.raises(ApiError):
-        DownloadRequestService().create_request(_payload())
+        request_service.create_request(_payload())
     record = DownloadSubmissionRecord.get()
     assert record.state == "failed"
     assert record.error_code == "unavailable"
@@ -363,7 +360,7 @@ def test_successful_submission_clears_media_replacement_pending(downloads):
         media_replacement_pending=True,
     )
 
-    DownloadRequestService().create_request(_payload())
+    request_service.create_request(_payload())
 
     assert Movie.get(Movie.movie_number == "TEST-001").media_replacement_pending is False
 
@@ -385,7 +382,7 @@ def test_failed_submission_keeps_media_replacement_pending(downloads):
     )
 
     with pytest.raises(ApiError):
-        DownloadRequestService().create_request(_payload())
+        request_service.create_request(_payload())
 
     assert Movie.get_by_id(movie.id).media_replacement_pending is True
 
@@ -397,12 +394,11 @@ def test_reused_submission_keeps_media_replacement_pending(downloads):
         is_subscribed=True,
         media_replacement_pending=True,
     )
-    service = DownloadRequestService()
-    service.create_request(_payload())
+    request_service.create_request(_payload())
     # 复用已有远端任务既不会重新下载也不会重跑导入，补库标记必须留着。
     Movie.update(media_replacement_pending=True).where(Movie.id == movie.id).execute()
 
-    reused = service.create_request(_payload())
+    reused = request_service.create_request(_payload())
 
     assert reused.created is False
     assert Movie.get_by_id(movie.id).media_replacement_pending is True
@@ -411,7 +407,7 @@ def test_reused_submission_keeps_media_replacement_pending(downloads):
 def test_unparseable_source_never_reaches_provider(downloads):
     _client, provider = downloads
     with pytest.raises(ApiError):
-        DownloadRequestService().create_request(_payload("invalid"))
+        request_service.create_request(_payload("invalid"))
     provider.submit.assert_not_called()
     assert not DownloadSubmissionRecord.select().exists()
 
@@ -462,7 +458,7 @@ def test_network_timeout_never_reaches_provider(downloads, monkeypatch):
     payload = _payload()
     payload.candidate.source_uri = "https://indexer.test/file?apikey=private"
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_request(payload)
+        request_service.create_request(payload)
     assert error.value.status_code == 503
     assert "private" not in str(error.value)
     provider.submit.assert_not_called()
@@ -475,7 +471,7 @@ def test_blacklisted_torrent_url_never_reaches_provider(downloads, monkeypatch):
     payload = _payload()
     payload.candidate.source_uri = "https://another-indexer.test/new-url"
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_request(payload)
+        request_service.create_request(payload)
     assert error.value.code == "download_source_blacklisted"
     provider.submit.assert_not_called()
 
@@ -489,11 +485,11 @@ def test_delete_uses_recorded_hash_instead_of_opaque_remote_id(downloads):
         progress=0,
         completed_source_ref=None,
     )
-    response = DownloadRequestService().create_request(_payload())
+    response = request_service.create_request(_payload())
     task = DownloadTask.get_by_id(response.task.id)
     task.import_status = "skipped"
     task.save()
-    DownloadTaskService.delete_task(task.id, delete_files=True)
+    task_service.delete_task(task.id, delete_files=True)
     assert DownloadResourceBlacklist.get().info_hash == HASH
     assert DownloadSubmissionRecord.get().remote_id == "opaque-id"
 
@@ -502,7 +498,7 @@ def test_unknown_legacy_hash_is_rejected_before_remote_deletion(downloads):
     client, provider = downloads
     task = _task(client, "failed", "not-a-hash")
     with pytest.raises(ApiError) as error:
-        DownloadTaskService.delete_task(task.id, delete_files=True)
+        task_service.delete_task(task.id, delete_files=True)
     assert error.value.code == "invalid_download_resource_hash"
     provider.delete_task.assert_not_called()
     assert DownloadTask.get_or_none(task.id) is not None
@@ -512,7 +508,7 @@ def test_unexpected_submit_failure_keeps_history(downloads):
     _client, provider = downloads
     provider.submit.side_effect = RuntimeError("provider failed")
     with pytest.raises(RuntimeError):
-        DownloadRequestService().create_request(_payload())
+        request_service.create_request(_payload())
     record = DownloadSubmissionRecord.get()
     assert record.state == "failed"
     assert record.error_code == "RuntimeError"

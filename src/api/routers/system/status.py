@@ -11,9 +11,9 @@ from src.schema.system.status import (
     StatusWatchTrendRange,
     StatusWatchTrendResource,
 )
-from src.service.discovery.image_search_index_service import ImageSearchResetService
+from src.service.discovery import image_search_index_service
+from src.service.system import status_service
 from src.service.system.announcement_service import announcement_service
-from src.service.system.status_service import StatusService
 
 router = APIRouter(
     tags=["status"],
@@ -28,7 +28,7 @@ def get_capabilities():
 
 @router.get("/status", response_model=StatusResource)
 def get_status():
-    return StatusService.get_status()
+    return status_service.get_status()
 
 
 @router.get("/status/announcements", response_model=StatusAnnouncementsResource)
@@ -38,19 +38,19 @@ def get_announcements():
 
 @router.get("/status/insights", response_model=StatusInsightsResource)
 def get_status_insights():
-    return StatusService.get_insights()
+    return status_service.get_insights()
 
 
 @router.get("/status/watch-trend", response_model=StatusWatchTrendResource)
 def get_status_watch_trend(
     range: StatusWatchTrendRange = Query(default=StatusWatchTrendRange.LAST_30_DAYS),
 ):
-    return StatusService.get_watch_trend(range)
+    return status_service.get_watch_trend(range)
 
 
 @router.get("/status/image-search", response_model=StatusImageSearchResource)
 def get_image_search_status():
-    return StatusService.get_image_search_status()
+    return status_service.get_image_search_status()
 
 
 @router.post(
@@ -59,4 +59,4 @@ def get_image_search_status():
     status_code=status.HTTP_202_ACCEPTED,
 )
 def reset_image_search():
-    return ImageSearchResetService.reset()
+    return image_search_index_service.reset_image_search()

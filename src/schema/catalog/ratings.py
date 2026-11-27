@@ -1,9 +1,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import NonBlankStr, SchemaModel
 
 
 class RatingDimensionResource(SchemaModel):
@@ -16,19 +16,11 @@ class RatingDimensionResource(SchemaModel):
 
 
 class RatingDimensionUpsertRequest(SchemaModel):
-    name: str = Field(min_length=1, max_length=64)
+    name: NonBlankStr = Field(max_length=64)
     # 只能选择固定档位；min_value 始终为 1。更新时省略表示保留当前范围。
     max_value: Literal[5, 10, 100] | None = None
     # 前端暂不开放权重编辑；更新时省略表示保留原值，创建时默认 1.0。
     weight: float | None = Field(default=None, gt=0)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("name cannot be blank")
-        return normalized
 
 
 class MovieRatingValueResource(SchemaModel):

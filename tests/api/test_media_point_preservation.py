@@ -19,9 +19,7 @@ from src.model import (
     VideoItem,
 )
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
-from src.service.discovery.moment_recommendation_service import (
-    MomentRecommendationService,
-)
+from src.service.discovery import moment_recommendation_service
 from src.service.playback import media_service
 
 
@@ -120,7 +118,7 @@ def test_deleted_source_preserves_points_images_collections_and_clips(
     assert not (image_root / '10.webp').exists()
     assert not (image_root / '20.webp').exists()
     assert not (image_root / '30.webp').exists()
-    assert MomentRecommendationService._load_seeds() == []
+    assert moment_recommendation_service._load_seeds() == []
     if kind == 'jav':
         refreshed = client.get(detail_path, headers=headers).json()
         target_detail = next(

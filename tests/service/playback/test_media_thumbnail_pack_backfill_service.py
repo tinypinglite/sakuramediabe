@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie
+from src.service.playback import media_thumbnail_storage
 from src.service.playback.media_maintenance_service import (
-    MediaThumbnailPackBackfillService,
+    backfill_media_thumbnail_packs,
 )
-from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 
 
 def _reporter():
@@ -28,7 +28,7 @@ def _prepare_media(
     )
     movie = Movie.create(movie_number="PACK-001", title="pack")
     media = Media.create(movie=movie, library=library, file_name="pack.mp4")
-    thumbnails_dir = ThumbnailArtifactService.thumbnail_directory(media)
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
     thumbnails_dir.mkdir(parents=True)
     origins = []
     for offset in offsets:
@@ -49,7 +49,7 @@ def test_backfill_packs_legacy_thumbnails_and_is_idempotent(
     _, thumbnails_dir, _ = _prepare_media(tmp_path, monkeypatch)
     reporter, events = _reporter()
 
-    stats = MediaThumbnailPackBackfillService.backfill(reporter=reporter)
+    stats = backfill_media_thumbnail_packs(reporter=reporter)
 
     assert stats["candidate_media"] == 1
     assert stats["packed_media"] == 1
@@ -63,7 +63,7 @@ def test_backfill_packs_legacy_thumbnails_and_is_idempotent(
     assert events[-1]["current"] == events[-1]["total"] == 1
     assert events[-1]["summary_patch"] == stats
 
-    second = MediaThumbnailPackBackfillService.backfill(reporter=reporter)
+    second = backfill_media_thumbnail_packs(reporter=reporter)
     assert second["packed_media"] == 0
     assert second["already_packed_media"] == 1
 
@@ -72,7 +72,7 @@ def test_backfill_skips_media_with_missing_legacy_file(test_db, monkeypatch, tmp
     _, thumbnails_dir, _ = _prepare_media(tmp_path, monkeypatch, with_files=(10,))
     reporter, _ = _reporter()
 
-    stats = MediaThumbnailPackBackfillService.backfill(reporter=reporter)
+    stats = backfill_media_thumbnail_packs(reporter=reporter)
 
     assert stats["skipped_missing_files"] == 1
     assert stats["packed_media"] == 0
@@ -90,7 +90,7 @@ def test_backfill_cleans_residue_when_pack_already_covers_rows(
             archive.writestr(f"{offset}.webp", f"thumb-{offset}".encode())
     reporter, _ = _reporter()
 
-    stats = MediaThumbnailPackBackfillService.backfill(reporter=reporter)
+    stats = backfill_media_thumbnail_packs(reporter=reporter)
 
     assert stats["cleaned_media"] == 1
     assert stats["packed_media"] == 0
@@ -107,7 +107,7 @@ def test_backfill_keeps_legacy_files_when_pack_incomplete(
         archive.writestr("10.webp", b"thumb-10")
     reporter, _ = _reporter()
 
-    stats = MediaThumbnailPackBackfillService.backfill(reporter=reporter)
+    stats = backfill_media_thumbnail_packs(reporter=reporter)
 
     assert stats["incomplete_media"] == 1
     assert (thumbnails_dir / "10.webp").is_file()

@@ -27,12 +27,12 @@ from src.schema.playback.media_tags import (
     MediaTagAssignmentResource,
 )
 from src.service.playback import (
-    MediaPlaybackService,
-    MediaPointService,
-    MediaService,
-    MediaThumbnailService,
+    media_playback_service,
+    media_point_service,
+    media_service,
+    media_tag_service,
+    media_thumbnail_service,
 )
-from src.service.playback.media_tag_service import MediaTagService
 
 router = APIRouter(
     prefix="/media",
@@ -53,7 +53,7 @@ def list_media(
     page_size: int = 20,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_media(
+    return media_service.list_media(
         kind=kind,
         library_id=library_id,
         actor_ids=parse_csv_positive_ints(actor_ids, "actor_ids", error_code="invalid_media_filter"),
@@ -74,9 +74,9 @@ def reset_media_thumbnails(
     current_user=Depends(get_current_user),
 ):
     reset_count = (
-        MediaThumbnailService.force_reset_media_thumbnails(payload.media_ids)
+        media_thumbnail_service.force_reset_media_thumbnails(payload.media_ids)
         if payload.force
-        else MediaThumbnailService.reset_terminal_media(payload.media_ids)
+        else media_thumbnail_service.reset_terminal_media(payload.media_ids)
     )
     return MediaThumbnailResetResponse(reset_count=reset_count)
 
@@ -88,7 +88,7 @@ def list_invalid_media(
     search: str | None = None,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_invalid_media(page=page, page_size=page_size, search=search)
+    return media_service.list_invalid_media(page=page, page_size=page_size, search=search)
 
 
 @router.get("/duplicates", response_model=PageResponse[DuplicateMediaGroupResource])
@@ -98,7 +98,7 @@ def list_duplicate_media_groups(
     page_size: int = 20,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_duplicate_media_groups(
+    return media_service.list_duplicate_media_groups(
         kind=kind,
         page=page,
         page_size=page_size,
@@ -114,7 +114,7 @@ def list_multi_version_movies(
     include_processed: bool = Query(False, description="包含已处理的多版本影片"),
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_multi_version_movies(
+    return media_service.list_multi_version_movies(
         page=page,
         page_size=page_size,
         include_vr=include_vr,
@@ -132,7 +132,7 @@ def mark_multi_version_processed(
     payload: MultiVersionProcessedRequest,
     current_user=Depends(get_current_user),
 ):
-    MediaService.mark_multi_version_processed(movie_number, payload.media_ids)
+    media_service.mark_multi_version_processed(movie_number, payload.media_ids)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -144,7 +144,7 @@ def clear_multi_version_processed(
     movie_number: str,
     current_user=Depends(get_current_user),
 ):
-    MediaService.clear_multi_version_processed(movie_number)
+    media_service.clear_multi_version_processed(movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -169,7 +169,7 @@ async def get_playback_attempt_mode(
     current_user=Depends(get_current_user),
 ):
     return MediaPlaybackModeResource(
-        mode=MediaPlaybackService.get_playback_attempt_mode(attempt_id)
+        mode=media_playback_service.get_playback_attempt_mode(attempt_id)
     )
 
 
@@ -178,7 +178,7 @@ def list_media_points_for_media(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaPointService.list_points(media_id)
+    return media_point_service.list_points(media_id)
 
 
 @router.get("/{media_id}/tags", response_model=MediaTagAssignmentResource)
@@ -186,7 +186,7 @@ def get_media_tag_assignment(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaTagService.get_media_assignment(media_id)
+    return media_tag_service.get_media_assignment(media_id)
 
 
 @router.put("/{media_id}/tags", response_model=MediaTagAssignmentResource)
@@ -195,7 +195,7 @@ def set_media_tag_assignment(
     payload: MediaTagAssignmentRequest,
     current_user=Depends(get_current_user),
 ):
-    return MediaTagService.set_manual_assignment(media_id, payload.tag_ids)
+    return media_tag_service.set_manual_assignment(media_id, payload.tag_ids)
 
 
 @router.post("/{media_id}/tags/reset", response_model=MediaTagAssignmentResource)
@@ -203,7 +203,7 @@ def reset_media_tag_assignment(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaTagService.reset_media_assignment_to_auto(media_id)
+    return media_tag_service.reset_media_assignment_to_auto(media_id)
 
 
 @router.get("/{media_id}/play/{resource_path:path}")
@@ -222,7 +222,7 @@ async def play_media(
     ),
 ):
     require_signed_params(expires, signature)
-    return await MediaPlaybackService.play_media(
+    return await media_playback_service.play_media(
         request=request,
         media_id=media_id,
         resource_path=resource_path,
@@ -242,7 +242,7 @@ async def play_merged_media(
     signature: str | None = None,
 ):
     require_signed_params(expires, signature)
-    return await MediaPlaybackService.play_merged_media(
+    return await media_playback_service.play_merged_media(
         request=request,
         resource_path=resource_path,
         ordered_ids=_parse_merged_media_ids(media_ids),
@@ -257,7 +257,7 @@ def update_media_progress(
     payload: MediaProgressUpdateRequest,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.update_progress(media_id, payload)
+    return media_service.update_progress(media_id, payload)
 
 
 @router.get("/{media_id}/thumbnails", response_model=list[MediaThumbnailResource])
@@ -265,7 +265,7 @@ def list_media_thumbnails(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    return MediaService.list_thumbnails(media_id)
+    return media_service.list_thumbnails(media_id)
 
 
 @router.delete("/{media_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -273,5 +273,5 @@ def delete_media(
     media_id: int,
     current_user=Depends(get_current_user),
 ):
-    MediaService.delete_media(media_id)
+    media_service.delete_media(media_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

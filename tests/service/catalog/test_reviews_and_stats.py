@@ -6,11 +6,11 @@ from src.config.config import settings
 from src.model import Movie
 from src.plugins.extensions.reviews import PluginMovieReview
 from src.plugins.extensions.stats import PluginMovieStatsSnapshot
+from src.service.catalog import movie_stats_sync_service
 from src.service.catalog.plugin_sources import (
     MovieReviewSourceService,
     MovieReviewsUnavailable,
 )
-from src.service.catalog.movie_stats_sync_service import MovieStatsService
 
 
 def _install_review_sources(monkeypatch, sources):
@@ -110,7 +110,7 @@ def test_review_source_bound_plugin_unavailable_raises(monkeypatch):
 def test_stats_snapshot_replaces_values_and_heat(test_db):
     movie = Movie.create(movie_number="STATS-001", title="stats")
 
-    changed = MovieStatsService.apply_snapshot(
+    changed = movie_stats_sync_service.apply_snapshot(
         movie.id,
         plugin_id="stats_plugin",
         snapshot=PluginMovieStatsSnapshot(
@@ -132,7 +132,7 @@ def test_stats_snapshot_replaces_values_and_heat(test_db):
     assert stored.heat_version == "stats-v1"
     assert stored.stats_updated_at is not None
 
-    changed = MovieStatsService.apply_snapshot(
+    changed = movie_stats_sync_service.apply_snapshot(
         movie.id,
         plugin_id="stats_plugin",
         snapshot=PluginMovieStatsSnapshot(values={"watched_count": 13}, heat=1300),

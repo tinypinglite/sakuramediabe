@@ -20,13 +20,11 @@ from src.plugins.provider_protocol import (
     ThumbnailArtifact,
     ThumbnailGeneration,
 )
-from src.service.playback import media_service
-from src.service.playback.media_service import MediaService
-from src.service.playback.media_thumbnail_service import (
-    MediaThumbnailService,
-    MediaThumbnailTaskService,
+from src.service.playback import (
+    media_service,
+    media_thumbnail_service,
+    media_thumbnail_storage,
 )
-from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
 from src.service.transfers.imports.import_service import MediaImportService
 
 FILE_HASH = "a" * 64
@@ -66,7 +64,7 @@ def _media(
 
 
 def _persist_thumbnails(media: Media, offsets: tuple[int, ...] = (0, 10)) -> None:
-    workspace = ThumbnailArtifactService.thumbnail_directory(media).parent / "workspace"
+    workspace = media_thumbnail_storage.thumbnail_directory(media).parent / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     artifacts = []
     for offset in offsets:
@@ -75,7 +73,7 @@ def _persist_thumbnails(media: Media, offsets: tuple[int, ...] = (0, 10)) -> Non
         artifacts.append(
             (ThumbnailArtifact(offset_seconds=offset, relative_path=source.name), source)
         )
-    ThumbnailArtifactService.persist(media, artifacts)
+    media_thumbnail_storage.persist_thumbnails(media, artifacts)
 
 
 def _patch_image_root(monkeypatch, tmp_path) -> None:
@@ -110,12 +108,12 @@ def test_delete_media_archives_thumbnails_and_keeps_files(
         .order_by(MediaThumbnail.offset)
         .tuples()
     ]
-    pack_path = ThumbnailArtifactService.thumbnail_pack_file(media)
+    pack_path = media_thumbnail_storage.thumbnail_pack_file(media)
     monkeypatch.setattr(
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _DeletingStorage()
     )
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     assert Media.get_or_none(Media.id == media.id) is None
     assert MediaThumbnail.select().where(MediaThumbnail.media == media.id).count() == 0
@@ -145,8 +143,8 @@ def test_delete_media_archive_is_idempotent_for_same_hash(
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _DeletingStorage()
     )
 
-    MediaService.delete_media(first.id)
-    MediaService.delete_media(second.id)
+    media_service.delete_media(first.id)
+    media_service.delete_media(second.id)
 
     archived = list(
         MediaThumbnailArchive.select().where(MediaThumbnailArchive.file_hash == FILE_HASH)
@@ -163,14 +161,14 @@ def test_delete_invalid_media_skips_provider_and_keeps_thumbnails(
     library = _library()
     media = _media(library, movie=_movie("ARCH-003"), valid=False)
     _persist_thumbnails(media)
-    pack_path = ThumbnailArtifactService.thumbnail_pack_file(media)
+    pack_path = media_thumbnail_storage.thumbnail_pack_file(media)
 
     def unavailable(_handle):
         raise ProviderUnavailableError("test")
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     assert Media.get_or_none(Media.id == media.id) is None
     assert MediaThumbnailArchive.select().count() == 2
@@ -183,12 +181,12 @@ def test_delete_media_without_hash_keeps_legacy_delete(test_db, monkeypatch, tmp
     library = _library()
     media = _media(library, movie=_movie("ARCH-004"), file_hash=None)
     _persist_thumbnails(media)
-    pack_path = ThumbnailArtifactService.thumbnail_pack_file(media)
+    pack_path = media_thumbnail_storage.thumbnail_pack_file(media)
     monkeypatch.setattr(
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _DeletingStorage()
     )
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     assert Media.get_or_none(Media.id == media.id) is None
     assert MediaThumbnailArchive.select().count() == 0
@@ -218,7 +216,7 @@ def test_thumbnail_task_adopts_same_hash_sibling_without_provider(
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unexpected)
 
-    outcome = MediaThumbnailTaskService._generate_one_locked(target.id)
+    outcome = media_thumbnail_service._generate_one_locked(target.id)
 
     assert outcome.state == "adopted"
     assert outcome.generated_count == 2
@@ -325,7 +323,7 @@ def test_import_adopts_archived_thumbnails_after_source_deleted(
     monkeypatch.setattr(
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _DeletingStorage()
     )
-    MediaService.delete_media(source.id)
+    media_service.delete_media(source.id)
 
     result = _import_video(library, FILE_HASH)
 
@@ -367,13 +365,13 @@ def test_force_reset_regenerates_instead_of_adopting(test_db, monkeypatch, tmp_p
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: GeneratingStorage()
     )
 
-    reset_count = MediaThumbnailService.force_reset_media_thumbnails([target.id])
+    reset_count = media_thumbnail_service.force_reset_media_thumbnails([target.id])
 
     assert reset_count == 1
     assert Media.get_by_id(target.id).thumbnail_adoption_blocked is True
     assert MediaThumbnail.select().where(MediaThumbnail.media == target).count() == 0
 
-    outcome = MediaThumbnailTaskService._generate_one_locked(target.id)
+    outcome = media_thumbnail_service._generate_one_locked(target.id)
 
     assert outcome.state == "succeeded"
     assert generated_media_ids == [target.id]

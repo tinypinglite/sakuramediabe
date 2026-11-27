@@ -10,10 +10,7 @@ from src.schema.catalog.subscriptions import (
     MovieSubscriptionStatusCountsResource,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.catalog.movie_subscription_service import (
-    MovieSubscriptionSearchStateService,
-    MovieSubscriptionService,
-)
+from src.service.catalog import movie_subscription_service
 
 # 独立顶层资源而非挂在 /movies 下：避免与 /movies/{movie_number} 抢路由，也不用依赖 router
 # 注册顺序来保证匹配优先级。
@@ -32,7 +29,7 @@ def list_movie_subscriptions(
     sort: MovieSubscriptionSort = MovieSubscriptionSort.SUBSCRIBED_AT_DESC,
     search: str | None = Query(default=None),
 ):
-    return MovieSubscriptionService.list_subscriptions(
+    return movie_subscription_service.list_subscriptions(
         page=page,
         page_size=page_size,
         status=status,
@@ -43,7 +40,7 @@ def list_movie_subscriptions(
 
 @router.get("/status-counts", response_model=MovieSubscriptionStatusCountsResource)
 def count_movie_subscriptions_by_status():
-    return MovieSubscriptionService.count_by_status()
+    return movie_subscription_service.count_by_status()
 
 
 @router.post("/search/reset", response_model=MovieSubscriptionSearchResetResponse)
@@ -51,7 +48,7 @@ def reset_movie_subscription_searches(
     payload: MovieSubscriptionSearchResetRequest | None = None,
 ):
     return MovieSubscriptionSearchResetResponse(
-        reset_count=MovieSubscriptionSearchStateService.reset(
+        reset_count=movie_subscription_service.reset_search_state(
             payload.movie_ids if payload is not None else None
         )
     )

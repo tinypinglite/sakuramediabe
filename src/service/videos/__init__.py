@@ -1,7 +1,6 @@
-from .video_collection_service import VideoCollectionService
-from .video_item_service import VideoItemService
+from . import video_collection_service, video_item_service
 
 __all__ = [
-    "VideoCollectionService",
-    "VideoItemService",
+    "video_collection_service",
+    "video_item_service",
 ]

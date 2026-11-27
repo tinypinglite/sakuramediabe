@@ -10,8 +10,8 @@ from src.schema.transfers.media_import import (
     ImportMetadataSearchResponse,
     ImportRequest,
 )
-from src.service.transfers.imports.provider_browse_service import ProviderBrowseService
-from src.service.transfers.imports.task_service import ImportTaskService
+from src.service.transfers.imports import provider_browse_service
+from src.service.transfers.imports import task_service as import_task_service
 
 router = APIRouter(
     tags=["media-import"],
@@ -21,7 +21,7 @@ router = APIRouter(
 
 @router.post("/import-sources/browse", response_model=ImportBrowseResponse)
 def browse_import_sources(payload: ImportBrowseRequest):
-    return ProviderBrowseService.browse(payload)
+    return provider_browse_service.browse(payload)
 
 
 @router.post(
@@ -30,7 +30,7 @@ def browse_import_sources(payload: ImportBrowseRequest):
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_import(payload: ImportRequest):
-    return ImportTaskService.enqueue(payload)
+    return import_task_service.enqueue(payload)
 
 
 @router.get(
@@ -38,7 +38,7 @@ def create_import(payload: ImportRequest):
     response_model=list[ImportFailedItemResource],
 )
 def list_import_failed_items(task_run_id: int):
-    return ImportTaskService.list_failed_items(task_run_id)
+    return import_task_service.list_failed_items(task_run_id)
 
 
 @router.get(
@@ -50,7 +50,7 @@ def list_import_metadata_candidates(
     item_id: str,
     movie_number: str = Query(min_length=1, max_length=255),
 ):
-    return ImportTaskService.search_failed_item(
+    return import_task_service.search_failed_item(
         task_run_id,
         item_id,
         movie_number,
@@ -67,7 +67,7 @@ def retry_import_failed_item(
     item_id: str,
     payload: ImportFailedItemRetryRequest,
 ):
-    return ImportTaskService.enqueue_failed_item_retry(
+    return import_task_service.enqueue_failed_item_retry(
         task_run_id,
         item_id,
         payload.candidate_id,

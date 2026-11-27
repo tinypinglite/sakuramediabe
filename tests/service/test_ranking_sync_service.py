@@ -2,16 +2,16 @@
 
 import pytest
 
-from src.service.helpers import find_movie_by_number
 from src.model import Movie, RankingItem
+from src.service.discovery import ranking_service
 from src.service.discovery.ranking_service import (
     RANKING_SOURCE_OWNERS,
     RANKING_SOURCES,
     RankingBoardDefinition,
     RankingSourceDefinition,
-    RankingSyncService,
     register_plugin_ranking_sources,
 )
+from src.service.helpers import find_movie_by_number
 
 
 @pytest.fixture
@@ -61,12 +61,12 @@ def test_sync_board_period_matches_equivalent_fc2_number(
     movie = Movie.create(movie_number=stored_number, title="fc2")
     _register_probe_source(source_number)
 
-    def fail_import(self, movie_number):
+    def fail_import(movie_number):
         raise AssertionError(f"unexpected import: {movie_number}")
 
-    monkeypatch.setattr(RankingSyncService, "_import_movie_by_number", fail_import)
+    monkeypatch.setattr(ranking_service, "_import_movie_by_number", fail_import)
 
-    result = RankingSyncService().sync_board_period(
+    result = ranking_service.sync_board_period(
         "probe_source",
         "probe_board",
         "daily",

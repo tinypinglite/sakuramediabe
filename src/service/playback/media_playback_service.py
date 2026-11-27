@@ -94,138 +94,102 @@ class PlaybackModeTracker:
 _PLAYBACK_MODE_RESULTS = PlaybackModeTracker()
 
 
-class MediaPlaybackService:
-    """统一承载媒体播放、合并播放预检与网关分发逻辑。"""
+def get_playback_attempt_mode(attempt_id: str) -> Literal["direct", "proxy"] | None:
+    return _PLAYBACK_MODE_RESULTS.get(attempt_id)
 
-    @staticmethod
-    def get_playback_attempt_mode(
-        attempt_id: str,
-    ) -> Literal["direct", "proxy"] | None:
-        return _PLAYBACK_MODE_RESULTS.get(attempt_id)
 
-    @staticmethod
-    def _require_merged_provider(library: MediaLibrary):
-        library_handle = library_handle_for(library)
+def _require_merged_provider(library: MediaLibrary):
+    library_handle = library_handle_for(library)
+    try:
+        bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
+        playback_format = getattr(bundle, "merged_playback_format", None)
+        if playback_format not in _SUPPORTED_MERGED_FORMATS:
+            raise ApiError(422, "merged_playback_unavailable", "媒体提供方不支持合并播放")
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
+    except ProviderUnavailableError as exc:
+        raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+    return playback_format, storage
+
+
+def _preflight_and_build_merged_url(
+    *,
+    library: MediaLibrary,
+    medias: Sequence[Media],
+    playback_format: str,
+) -> MovieMergedPlaybackResource:
+    _format, storage = _require_merged_provider(library)
+    preflight_merged_playback = getattr(storage, "preflight_merged_playback", None)
+    if callable(preflight_merged_playback):
         try:
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
-            playback_format = getattr(bundle, "merged_playback_format", None)
-            if playback_format not in _SUPPORTED_MERGED_FORMATS:
-                raise ApiError(422, "merged_playback_unavailable", "媒体提供方不支持合并播放")
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
+            preflight_merged_playback(
+                medias=tuple(media_handle_for(media) for media in medias)
+            )
         except ProviderUnavailableError as exc:
             raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
         except ProviderOperationError as exc:
             raise provider_error(exc, include_details=False) from exc
-        return playback_format, storage
+    resource_path = "stream.mp4" if playback_format == "mp4" else "index.m3u8"
+    return MovieMergedPlaybackResource(
+        play_url=build_signed_merged_media_url(
+            (media.id for media in medias), resource_path
+        ),
+    )
 
-    @classmethod
-    def _preflight_and_build_merged_url(
-        cls,
-        *,
-        library: MediaLibrary,
-        medias: Sequence[Media],
-        playback_format: str,
-    ) -> MovieMergedPlaybackResource:
-        _format, storage = cls._require_merged_provider(library)
-        preflight_merged_playback = getattr(storage, "preflight_merged_playback", None)
-        if callable(preflight_merged_playback):
-            try:
-                preflight_merged_playback(
-                    medias=tuple(media_handle_for(media) for media in medias)
-                )
-            except ProviderUnavailableError as exc:
-                raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-            except ProviderOperationError as exc:
-                raise provider_error(exc, include_details=False) from exc
-        resource_path = "stream.mp4" if playback_format == "mp4" else "index.m3u8"
-        return MovieMergedPlaybackResource(
-            play_url=build_signed_merged_media_url(
-                (media.id for media in medias), resource_path
-            ),
+
+def merge_playback_groups(movie: Movie) -> list[tuple[MediaLibrary, list[Media], str]]:
+    media_items = list(
+        Media.select(Media, MediaLibrary)
+        .join(MediaLibrary)
+        .where(Media.movie == movie)
+        .order_by(Media.id)
+    )
+    groups: dict[int, tuple[MediaLibrary, list[Media]]] = {}
+    for media in media_items:
+        library = media.library
+        entry = groups.get(library.id)
+        if entry is None:
+            groups[library.id] = (library, [media])
+        else:
+            entry[1].append(media)
+
+    playable_groups: list[tuple[MediaLibrary, list[Media], str]] = []
+    for library_id in sorted(groups):
+        library, medias = groups[library_id]
+        # 合并播放表示同库的完整分段集合；任一段失效时不能悄悄跳过它。
+        if len(medias) < 2 or any(not media.valid for media in medias):
+            continue
+        bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
+        playback_format = getattr(bundle, "merged_playback_format", None)
+        if playback_format not in _SUPPORTED_MERGED_FORMATS:
+            continue
+        playable_groups.append((library, medias, playback_format))
+    return playable_groups
+
+
+def merge_playback_candidates(movie: Movie) -> list[MovieMergePlaybackCandidateResource]:
+    return [
+        MovieMergePlaybackCandidateResource(
+            library_id=library.id,
+            library_name=library.name,
+            provider_key=library.provider_key,
+            segment_count=len(medias),
         )
+        for library, medias, _playback_format in merge_playback_groups(movie)
+    ]
 
-    @staticmethod
-    def merge_playback_groups(
-        movie: Movie,
-    ) -> list[tuple[MediaLibrary, list[Media], str]]:
-        media_items = list(
-            Media.select(Media, MediaLibrary)
-            .join(MediaLibrary)
-            .where(Media.movie == movie)
-            .order_by(Media.id)
-        )
-        groups: dict[int, tuple[MediaLibrary, list[Media]]] = {}
-        for media in media_items:
-            library = media.library
-            entry = groups.get(library.id)
-            if entry is None:
-                groups[library.id] = (library, [media])
-            else:
-                entry[1].append(media)
 
-        playable_groups: list[tuple[MediaLibrary, list[Media], str]] = []
-        for library_id in sorted(groups):
-            library, medias = groups[library_id]
-            # 合并播放表示同库的完整分段集合；任一段失效时不能悄悄跳过它。
-            if len(medias) < 2 or any(not media.valid for media in medias):
-                continue
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library.provider_key)
-            playback_format = getattr(bundle, "merged_playback_format", None)
-            if playback_format not in _SUPPORTED_MERGED_FORMATS:
-                continue
-            playable_groups.append((library, medias, playback_format))
-        return playable_groups
-
-    @classmethod
-    def merge_playback_candidates(
-        cls, movie: Movie
-    ) -> list[MovieMergePlaybackCandidateResource]:
-        return [
-            MovieMergePlaybackCandidateResource(
-                library_id=library.id,
-                library_name=library.name,
-                provider_key=library.provider_key,
-                segment_count=len(medias),
-            )
-            for library, medias, _playback_format in cls.merge_playback_groups(movie)
-        ]
-
-    @classmethod
-    def get_merged_playback(
-        cls,
-        movie: Movie,
-        library_id: int,
-        *,
-        media_ids: list[int] | None = None,
-    ) -> MovieMergedPlaybackResource:
-        if media_ids is not None:
-            return cls._get_selected_merged_playback(
-                movie=movie,
-                library_id=library_id,
-                media_ids=media_ids,
-            )
-        for library, medias, playback_format in cls.merge_playback_groups(movie):
-            if library.id == library_id:
-                return cls._preflight_and_build_merged_url(
-                    library=library,
-                    medias=medias,
-                    playback_format=playback_format,
-                )
-        raise ApiError(422, "merged_playback_unavailable", "该媒体库不支持合并播放")
-
-    @classmethod
-    def _get_selected_merged_playback(
-        cls,
-        *,
-        movie: Movie,
-        library_id: int,
-        media_ids: list[int],
-    ) -> MovieMergedPlaybackResource:
+def get_merged_playback(
+    movie: Movie,
+    library_id: int,
+    *,
+    media_ids: list[int] | None = None,
+) -> MovieMergedPlaybackResource:
+    if media_ids is not None:
         if len(media_ids) < 2:
             raise ApiError(
-                422,
-                "merged_playback_need_at_least_two",
-                "合并播放至少需要 2 个分段",
+                422, "merged_playback_need_at_least_two", "合并播放至少需要 2 个分段"
             )
         if len(set(media_ids)) != len(media_ids):
             raise ApiError(422, "invalid_merged_playback", "合并播放分段不可重复")
@@ -242,124 +206,134 @@ class MediaPlaybackService:
         if any(not media.valid for media in medias):
             raise ApiError(422, "merged_playback_unavailable", "合并分段存在无效媒体")
         if any(media.library_id != library_id for media in medias):
-            raise ApiError(
-                422,
-                "merged_playback_cross_library",
-                "合并分段必须来自同一媒体库",
-            )
+            raise ApiError(422, "merged_playback_cross_library", "合并分段必须来自同一媒体库")
 
         library = medias[0].library
-        playback_format, _storage = cls._require_merged_provider(library)
-        return cls._preflight_and_build_merged_url(
+        playback_format, _storage = _require_merged_provider(library)
+        return _preflight_and_build_merged_url(
             library=library,
             medias=medias,
             playback_format=playback_format,
         )
 
-    @classmethod
-    async def play_media(
-        cls,
-        *,
-        request: Request,
-        media_id: int,
-        resource_path: str,
-        expires: int,
-        signature: str,
-        delivery: PlaybackDelivery | None = None,
-        playback_attempt_id: str | None = None,
-    ):
-        normalized_path = verify_media_signature(media_id, resource_path, expires, signature)
-        media = Media.get_or_none(Media.id == media_id)
-        if media is None:
-            raise ApiError(404, "media_not_found", "媒体不存在")
-        library = media.library
-        if library is None:
-            raise ApiError(404, "media_library_not_found", "媒体库不存在")
-        library_handle = library_handle_for(library)
-        media_handle = media_handle_for(media)
-        try:
-            bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
-            effective_delivery: PlaybackDelivery = delivery or bundle.playback_deliveries[0]
-            if effective_delivery not in bundle.playback_deliveries:
-                raise ApiError(
-                    422,
-                    "provider_playback_delivery_unsupported",
-                    "媒体提供方不支持该播放方式",
-                )
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
-        except ProviderUnavailableError as exc:
-            raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-        except ProviderOperationError as exc:
-            raise provider_error(exc, include_details=False) from exc
+    for library, medias, playback_format in merge_playback_groups(movie):
+        if library.id == library_id:
+            return _preflight_and_build_merged_url(
+                library=library,
+                medias=medias,
+                playback_format=playback_format,
+            )
+    raise ApiError(422, "merged_playback_unavailable", "该媒体库不支持合并播放")
 
-        context = PlaybackContext(
-            request=request,
-            resource_path=normalized_path,
+
+async def play_media(
+    *,
+    request: Request,
+    media_id: int,
+    resource_path: str,
+    expires: int,
+    signature: str,
+    delivery: PlaybackDelivery | None = None,
+    playback_attempt_id: str | None = None,
+):
+    normalized_path = verify_media_signature(media_id, resource_path, expires, signature)
+    media = Media.get_or_none(Media.id == media_id)
+    if media is None:
+        raise ApiError(404, "media_not_found", "媒体不存在")
+    library = media.library
+    if library is None:
+        raise ApiError(404, "media_library_not_found", "媒体库不存在")
+    library_handle = library_handle_for(library)
+    media_handle = media_handle_for(media)
+    try:
+        bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
+        effective_delivery: PlaybackDelivery = delivery or bundle.playback_deliveries[0]
+        if effective_delivery not in bundle.playback_deliveries:
+            raise ApiError(
+                422,
+                "provider_playback_delivery_unsupported",
+                "媒体提供方不支持该播放方式",
+            )
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
+    except ProviderUnavailableError as exc:
+        raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+
+    context = PlaybackContext(
+        request=request,
+        resource_path=normalized_path,
+        delivery=effective_delivery,
+        url_for=lambda path: build_signed_media_url(
+            media.id, path, delivery=effective_delivery
+        ),
+    )
+    try:
+        response = await storage.handle_playback(media=media_handle, context=context)
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+    if playback_attempt_id is not None and not normalized_path:
+        _PLAYBACK_MODE_RESULTS.record(
+            attempt_id=playback_attempt_id,
             delivery=effective_delivery,
-            url_for=lambda path: build_signed_media_url(
-                media.id, path, delivery=effective_delivery
-            ),
         )
-        try:
-            response = await storage.handle_playback(
-                media=media_handle,
-                context=context,
-            )
-        except ProviderOperationError as exc:
-            raise provider_error(exc, include_details=False) from exc
-        if playback_attempt_id is not None and not normalized_path:
-            _PLAYBACK_MODE_RESULTS.record(
-                attempt_id=playback_attempt_id,
-                delivery=effective_delivery,
-            )
-        return response
+    return response
 
-    @classmethod
-    async def play_merged_media(
-        cls,
-        *,
-        request: Request,
-        resource_path: str,
-        ordered_ids: tuple[int, ...],
-        expires: int,
-        signature: str,
-    ):
-        normalized_path = verify_merged_media_signature(
-            ordered_ids, resource_path, expires, signature
-        )
-        media_by_id = {
-            media.id: media
-            for media in Media.select(Media).where(Media.id.in_(ordered_ids))
-        }
-        if len(media_by_id) != len(ordered_ids):
-            raise ApiError(404, "media_not_found", "部分媒体不存在")
-        medias = tuple(media_by_id[media_id] for media_id in ordered_ids)
-        if any(not media.valid for media in medias):
-            raise ApiError(422, "merged_playback_unavailable", "合并分段存在无效媒体")
-        movie_numbers = {media.movie_number for media in medias}
-        if len(movie_numbers) != 1 or None in movie_numbers:
-            raise ApiError(422, "merged_playback_cross_movie", "合并分段必须属于同一部影片")
-        library_ids = {media.library_id for media in medias}
-        if len(library_ids) != 1 or None in library_ids:
-            raise ApiError(422, "merged_playback_cross_library", "合并分段必须来自同一媒体库")
-        library = medias[0].library
-        if library is None:
-            raise ApiError(404, "media_library_not_found", "媒体库不存在")
-        _playback_format, storage = cls._require_merged_provider(library)
 
-        handle_merged_playback = getattr(storage, "handle_merged_playback", None)
-        if not callable(handle_merged_playback):
-            raise ApiError(422, "merged_playback_unavailable", "媒体提供方不支持合并播放")
-        context = PlaybackContext(
-            request=request,
-            resource_path=normalized_path,
-            delivery="proxy",
-            url_for=lambda path: build_signed_merged_media_url(ordered_ids, path),
+async def play_merged_media(
+    *,
+    request: Request,
+    resource_path: str,
+    ordered_ids: tuple[int, ...],
+    expires: int,
+    signature: str,
+):
+    normalized_path = verify_merged_media_signature(
+        ordered_ids, resource_path, expires, signature
+    )
+    media_by_id = {
+        media.id: media for media in Media.select(Media).where(Media.id.in_(ordered_ids))
+    }
+    if len(media_by_id) != len(ordered_ids):
+        raise ApiError(404, "media_not_found", "部分媒体不存在")
+    medias = tuple(media_by_id[media_id] for media_id in ordered_ids)
+    if any(not media.valid for media in medias):
+        raise ApiError(422, "merged_playback_unavailable", "合并分段存在无效媒体")
+    movie_numbers = {media.movie_number for media in medias}
+    if len(movie_numbers) != 1 or None in movie_numbers:
+        raise ApiError(422, "merged_playback_cross_movie", "合并分段必须属于同一部影片")
+    library_ids = {media.library_id for media in medias}
+    if len(library_ids) != 1 or None in library_ids:
+        raise ApiError(422, "merged_playback_cross_library", "合并分段必须来自同一媒体库")
+    library = medias[0].library
+    if library is None:
+        raise ApiError(404, "media_library_not_found", "媒体库不存在")
+    _playback_format, storage = _require_merged_provider(library)
+
+    handle_merged_playback = getattr(storage, "handle_merged_playback", None)
+    if not callable(handle_merged_playback):
+        raise ApiError(422, "merged_playback_unavailable", "媒体提供方不支持合并播放")
+    context = PlaybackContext(
+        request=request,
+        resource_path=normalized_path,
+        delivery="proxy",
+        url_for=lambda path: build_signed_merged_media_url(ordered_ids, path),
+    )
+    try:
+        return await handle_merged_playback(
+            medias=tuple(media_handle_for(media) for media in medias),
+            context=context,
         )
-        try:
-            return await handle_merged_playback(
-                medias=tuple(media_handle_for(media) for media in medias),
-                context=context,
-            )
-        except ProviderOperationError as exc:
-            raise provider_error(exc, include_details=False) from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+
+
+__all__ = [
+    "PlaybackModeTracker",
+    "get_merged_playback",
+    "get_playback_attempt_mode",
+    "merge_playback_candidates",
+    "merge_playback_groups",
+    "play_media",
+    "play_merged_media",
+]

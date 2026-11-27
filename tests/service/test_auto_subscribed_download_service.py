@@ -17,19 +17,17 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionKeywordGroup,
     DownloadSelectionRules,
 )
-from src.service.catalog.movie_subscription_service import (
-    MovieSubscriptionSearchStateService,
-)
+from src.service.catalog import movie_subscription_service
 from src.service.system.activity.task_text import has_failed_summary
-from src.service.transfers.downloads.auto_download_service import (
-    MIN_SIZE_BYTES,
-    SubscribedMovieAutoDownloadService,
+from src.service.transfers.downloads import (
+    auto_download_service,
+    selection_policy_service,
 )
+from src.service.transfers.downloads.auto_download_service import MIN_SIZE_BYTES
 from src.service.transfers.downloads.search_service import (
     DownloadCandidateSearchResult,
 )
 from src.service.transfers.downloads.selection_policy_service import (
-    DownloadSelectionPolicyService,
     legacy_selection_rules,
 )
 
@@ -75,35 +73,40 @@ def _build_service(
         request_service.create_request.side_effect = error
     else:
         request_service.create_request.return_value = response
-    service = SubscribedMovieAutoDownloadService(
-        download_search_service=search_service,
-        download_request_service=request_service,
-    )
     movie = SimpleNamespace(
         id=1,
         movie_number="ABC-001",
         media_replacement_pending=media_replacement_pending,
     )
-    monkeypatch.setattr(service, "_select_candidate_ids", Mock(return_value=[movie.id]))
-    monkeypatch.setattr(service, "_library_import_running", Mock(return_value=False))
-    monkeypatch.setattr(service, "_media_exists", Mock(return_value=False))
+    select_ids_mock = Mock(return_value=[movie.id])
+    service = SimpleNamespace(
+        run=lambda **kwargs: auto_download_service.run(
+            search_candidates_fn=search_service.search_candidates_with_stats,
+            create_request_fn=request_service.create_request,
+            **kwargs,
+        ),
+        _select_candidate_ids=select_ids_mock,
+    )
+    monkeypatch.setattr(auto_download_service, "_select_candidate_ids", select_ids_mock)
+    monkeypatch.setattr(auto_download_service, "_library_import_running", Mock(return_value=False))
+    monkeypatch.setattr(auto_download_service, "_media_exists", Mock(return_value=False))
     monkeypatch.setattr(
-        MovieSubscriptionSearchStateService,
-        "begin_attempt",
+        movie_subscription_service,
+        "begin_search_attempt",
         Mock(return_value=movie),
     )
     monkeypatch.setattr(
-        MovieSubscriptionSearchStateService,
-        "mark_succeeded",
+        movie_subscription_service,
+        "mark_search_succeeded",
         Mock(),
     )
     monkeypatch.setattr(
-        MovieSubscriptionSearchStateService,
-        "mark_failed",
+        movie_subscription_service,
+        "mark_search_failed",
         Mock(),
     )
     monkeypatch.setattr(
-        DownloadSelectionPolicyService,
+        selection_policy_service,
         "get_resource",
         Mock(
             return_value=SimpleNamespace(
@@ -116,8 +119,6 @@ def _build_service(
 
 
 def test_auto_download_records_candidate_conversion_failure_as_process(monkeypatch):
-    from src.service.transfers.downloads import auto_download_service
-
     service, _request_service = _build_service(
         monkeypatch,
         candidates=[_candidate(title="bad", source_uri="provider://bad")],
@@ -271,7 +272,7 @@ def test_auto_download_applies_policy_before_candidate_attempt_limit(monkeypatch
         response=response,
     )
     monkeypatch.setattr(
-        DownloadSelectionPolicyService,
+        selection_policy_service,
         "get_resource",
         Mock(
             return_value=SimpleNamespace(
@@ -393,7 +394,7 @@ def test_auto_selector_allows_replacement_with_completed_history(test_db):
     )
     _task_for_selector(movie, state="completed", import_status="completed")
 
-    assert SubscribedMovieAutoDownloadService._select_candidate_ids() == [movie.id]
+    assert auto_download_service._select_candidate_ids() == [movie.id]
 
 
 def test_auto_selector_keeps_zero_output_import_blocked_without_replacement(test_db):
@@ -404,7 +405,7 @@ def test_auto_selector_keeps_zero_output_import_blocked_without_replacement(test
     )
     _task_for_selector(movie, state="completed", import_status="completed")
 
-    assert SubscribedMovieAutoDownloadService._select_candidate_ids() == []
+    assert auto_download_service._select_candidate_ids() == []
 
 
 def test_auto_selector_keeps_active_task_blocked_during_replacement(test_db):
@@ -416,7 +417,7 @@ def test_auto_selector_keeps_active_task_blocked_during_replacement(test_db):
     )
     _task_for_selector(movie, state="downloading", import_status="pending")
 
-    assert SubscribedMovieAutoDownloadService._select_candidate_ids() == []
+    assert auto_download_service._select_candidate_ids() == []
 
 
 def test_auto_selector_keeps_unfinished_import_blocked_during_replacement(test_db):
@@ -428,7 +429,7 @@ def test_auto_selector_keeps_unfinished_import_blocked_during_replacement(test_d
     )
     _task_for_selector(movie, state="completed", import_status="running")
 
-    assert SubscribedMovieAutoDownloadService._select_candidate_ids() == []
+    assert auto_download_service._select_candidate_ids() == []
 
 
 def test_auto_selector_allows_retry_after_failed_download(test_db):
@@ -440,7 +441,7 @@ def test_auto_selector_allows_retry_after_failed_download(test_db):
     # 下载失败的任务仍带着初始的 import_status=pending，不能当成"导入在途"挡住下一轮搜索。
     _task_for_selector(movie, state="failed", import_status="pending")
 
-    assert SubscribedMovieAutoDownloadService._select_candidate_ids() == [movie.id]
+    assert auto_download_service._select_candidate_ids() == [movie.id]
 
 
 def test_auto_download_exhausts_old_movie_after_configured_no_candidate_budget(
@@ -451,22 +452,24 @@ def test_auto_download_exhausts_old_movie_after_configured_no_candidate_budget(
         title="state",
         is_subscribed=True,
     )
-    service = SubscribedMovieAutoDownloadService(
-        download_search_service=SimpleNamespace(
-            search_candidates_with_stats=Mock(
-                return_value=DownloadCandidateSearchResult(
-                    candidates=[],
-                    raw_candidate_count=0,
-                    system_candidate_count=0,
-                )
+    search_service = SimpleNamespace(
+        search_candidates_with_stats=Mock(
+            return_value=DownloadCandidateSearchResult(
+                candidates=[],
+                raw_candidate_count=0,
+                system_candidate_count=0,
             )
-        ),
-        download_request_service=SimpleNamespace(create_request=Mock()),
+        )
     )
+    request_service = SimpleNamespace(create_request=Mock())
     reporter = SimpleNamespace(emit=Mock())
 
     for _ in range(3):
-        service.run(reporter=reporter)
+        auto_download_service.run(
+            reporter=reporter,
+            search_candidates_fn=search_service.search_candidates_with_stats,
+            create_request_fn=request_service.create_request,
+        )
 
     stored = Movie.get_by_id(movie.id)
     assert stored.subscription_search_state == "exhausted"
@@ -494,20 +497,21 @@ def test_auto_download_policy_filter_does_not_consume_retry_budget(test_db):
         source_uri="magnet:?xt=ordinary",
     )
     request_service = SimpleNamespace(create_request=Mock())
-    service = SubscribedMovieAutoDownloadService(
-        download_search_service=SimpleNamespace(
-            search_candidates_with_stats=Mock(
-                return_value=DownloadCandidateSearchResult(
-                    candidates=[candidate],
-                    raw_candidate_count=1,
-                    system_candidate_count=1,
-                )
+    search_service = SimpleNamespace(
+        search_candidates_with_stats=Mock(
+            return_value=DownloadCandidateSearchResult(
+                candidates=[candidate],
+                raw_candidate_count=1,
+                system_candidate_count=1,
             )
-        ),
-        download_request_service=request_service,
+        )
     )
 
-    summary = service.run(reporter=SimpleNamespace(emit=Mock()))
+    summary = auto_download_service.run(
+        reporter=SimpleNamespace(emit=Mock()),
+        search_candidates_fn=search_service.search_candidates_with_stats,
+        create_request_fn=request_service.create_request,
+    )
 
     stored = Movie.get_by_id(movie.id)
     assert stored.subscription_search_state == "failed_retryable"
@@ -529,7 +533,7 @@ def test_auto_download_skips_when_library_import_running(monkeypatch):
         candidates=[_candidate(title="candidate", source_uri="provider://candidate")],
         response=None,
     )
-    monkeypatch.setattr(service, "_library_import_running", Mock(return_value=True))
+    monkeypatch.setattr(auto_download_service, "_library_import_running", Mock(return_value=True))
 
     summary = service.run(reporter=SimpleNamespace(emit=Mock()))
 
@@ -542,7 +546,7 @@ def test_auto_download_skips_when_library_import_running(monkeypatch):
 
 
 def test_library_import_guard_only_counts_running_state(test_db):
-    assert SubscribedMovieAutoDownloadService._library_import_running() is False
+    assert auto_download_service._library_import_running() is False
 
     BackgroundTaskRun.create(
         task_key="library_import",
@@ -550,7 +554,7 @@ def test_library_import_guard_only_counts_running_state(test_db):
         trigger_type="manual",
         state="pending",
     )
-    assert SubscribedMovieAutoDownloadService._library_import_running() is False
+    assert auto_download_service._library_import_running() is False
 
     BackgroundTaskRun.create(
         task_key="library_import",
@@ -558,7 +562,7 @@ def test_library_import_guard_only_counts_running_state(test_db):
         trigger_type="manual",
         state="running",
     )
-    assert SubscribedMovieAutoDownloadService._library_import_running() is True
+    assert auto_download_service._library_import_running() is True
 
 
 def test_auto_download_skips_submission_when_media_exists(monkeypatch):
@@ -567,7 +571,7 @@ def test_auto_download_skips_submission_when_media_exists(monkeypatch):
         candidates=[_candidate(title="candidate", source_uri="provider://candidate")],
         response=None,
     )
-    monkeypatch.setattr(service, "_media_exists", Mock(return_value=True))
+    monkeypatch.setattr(auto_download_service, "_media_exists", Mock(return_value=True))
 
     summary = service.run(reporter=SimpleNamespace(emit=Mock()))
 
@@ -583,7 +587,7 @@ def test_media_exists_detects_media_row(test_db):
         name="auto-download-media-library", provider_key="test", provider_config={}
     )
     movie = Movie.create(movie_number="MEDIA-001", title="media")
-    assert SubscribedMovieAutoDownloadService._media_exists("MEDIA-001") is False
+    assert auto_download_service._media_exists("MEDIA-001") is False
 
     Media.create(
         library=library,
@@ -591,4 +595,4 @@ def test_media_exists_detects_media_row(test_db):
         file_name="MEDIA-001.mp4",
         file_size_bytes=100,
     )
-    assert SubscribedMovieAutoDownloadService._media_exists("MEDIA-001") is True
+    assert auto_download_service._media_exists("MEDIA-001") is True

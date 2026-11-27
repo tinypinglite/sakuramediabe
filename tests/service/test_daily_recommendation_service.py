@@ -2,10 +2,10 @@ from datetime import date
 
 import pytest
 
+from src.service.discovery import daily_recommendation_service
 from src.service.discovery.daily_recommendation_service import (
     COLD_START_WEIGHTS,
     REGULAR_WEIGHTS,
-    DailyRecommendationService,
 )
 
 
@@ -18,13 +18,13 @@ def test_daily_recommendation_weights_remain_normalized_after_hot_review_removal
 
 def test_generate_latest_snapshot_emits_visible_progress(test_db, monkeypatch):
     monkeypatch.setattr(
-        DailyRecommendationService,
+        daily_recommendation_service,
         "_load_candidate_movies",
-        classmethod(lambda cls: []),
+        list,
     )
     payloads: list[dict] = []
 
-    stats = DailyRecommendationService.generate_latest_snapshot(
+    stats = daily_recommendation_service.generate_latest_snapshot(
         target_date=date(2026, 9, 11),
         progress_callback=payloads.append,
     )

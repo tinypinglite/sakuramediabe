@@ -15,15 +15,14 @@ from src.model import (
 )
 from src.plugins.manager import PluginManager
 from src.plugins.operation_lock import plugin_operation_lock
-from src.service.playback.media_clip_service import MediaClipService
-from src.service.playback.media_library_service import MediaLibraryService
-from src.service.playback.media_maintenance_service import MediaValidityScanService
-from src.service.playback.media_service import MediaService
-from src.service.playback.media_tag_service import (
-    MediaTagRetagService,
-    MediaTagService,
+from src.service.playback import (
+    media_clip_service,
+    media_library_service,
+    media_maintenance_service,
+    media_service,
+    media_tag_service,
+    media_thumbnail_service,
 )
-from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
 from src.service.playback.operation_locks import (
     LIBRARY_LOCK,
     MEDIA_LOCK,
@@ -87,10 +86,10 @@ def test_connection_loss_invalidates_owner_and_releases_lock(test_db):
 def test_delete_clip_and_thumbnail_respect_same_lock(test_db):
     with other_session_lock(MEDIA_LOCK, 123):
         with pytest.raises(MediaOperationBusy):
-            MediaService.delete_media(123)
+            media_service.delete_media(123)
         with pytest.raises(MediaOperationBusy):
-            MediaClipService.create_clip(123, None)
-        assert MediaThumbnailTaskService._generate_one(123).state == "skipped"
+            media_clip_service.create_clip(123, None)
+        assert media_thumbnail_service._generate_one(123).state == "skipped"
 
 
 def test_delete_same_movie_versions_use_movie_lock(test_db):
@@ -105,9 +104,9 @@ def test_delete_same_movie_versions_use_movie_lock(test_db):
 
     with other_session_lock(MOVIE_MEDIA_LOCK, movie.id):
         with pytest.raises(MediaOperationBusy):
-            MediaService.delete_media(first.id)
+            media_service.delete_media(first.id)
         with pytest.raises(MediaOperationBusy):
-            MediaService.delete_media(second.id)
+            media_service.delete_media(second.id)
 
     assert Media.get_or_none(Media.id == first.id) is not None
     assert Media.get_or_none(Media.id == second.id) is not None
@@ -124,7 +123,7 @@ def test_busy_thumbnail_preserves_retry_budget(test_db):
         thumbnail_deferred_count=3,
     )
     with other_session_lock(MEDIA_LOCK, media.id):
-        assert MediaThumbnailTaskService._generate_one(media.id).state == "skipped"
+        assert media_thumbnail_service._generate_one(media.id).state == "skipped"
     refreshed = Media.get_by_id(media.id)
     assert (
         refreshed.thumbnail_attempt_count == 2
@@ -141,13 +140,13 @@ def test_scanner_and_library_mutation_skip_busy_library(test_db, monkeypatch):
     def must_not_read(*args):
         raise AssertionError("must not read inventory for busy library")
 
-    monkeypatch.setattr(MediaValidityScanService, "_managed_ref_keys", must_not_read)
+    monkeypatch.setattr(media_maintenance_service, "_managed_ref_keys", must_not_read)
     with other_session_lock(LIBRARY_LOCK, lib.id):
         with pytest.raises(MediaOperationBusy):
-            MediaLibraryService.update_library(lib.id, None)
+            media_library_service.update_library(lib.id, None)
         with pytest.raises(MediaOperationBusy):
-            MediaLibraryService.delete_library(lib.id)
-        result = MediaValidityScanService.scan_media_validity(
+            media_library_service.delete_library(lib.id)
+        result = media_maintenance_service.scan_media_validity(
             reporter=SimpleNamespace(emit=lambda **kwargs: None)
         )
     assert result["skipped_media"] == 1
@@ -184,8 +183,8 @@ def test_scanner_holds_lock_through_inventory_and_writeback(test_db, monkeypatch
 
         return key, set()
 
-    monkeypatch.setattr(MediaValidityScanService, "_managed_ref_keys", inventory)
-    MediaValidityScanService.scan_media_validity(
+    monkeypatch.setattr(media_maintenance_service, "_managed_ref_keys", inventory)
+    media_maintenance_service.scan_media_validity(
         reporter=SimpleNamespace(emit=lambda **kwargs: None)
     )
     assert not Media.get_by_id(media.id).valid
@@ -206,7 +205,7 @@ def test_scanner_skips_library_deleted_after_enumeration(test_db, monkeypatch):
         delete_before_lock,
     )
 
-    stats = MediaValidityScanService.scan_media_validity(
+    stats = media_maintenance_service.scan_media_validity(
         reporter=SimpleNamespace(emit=lambda **kwargs: None)
     )
 
@@ -221,9 +220,9 @@ def test_media_tag_assignment_respects_media_lock(test_db):
 
     with other_session_lock(MEDIA_LOCK, media.id):
         with pytest.raises(MediaOperationBusy):
-            MediaTagService.set_manual_assignment(media.id, [tag.id])
+            media_tag_service.set_manual_assignment(media.id, [tag.id])
         with pytest.raises(MediaOperationBusy):
-            MediaTagService.reset_media_assignment_to_auto(media.id)
+            media_tag_service.reset_media_assignment_to_auto(media.id)
 
     assert not MediaMediaTag.select().exists()
     assert not Media.get_by_id(media.id).is_media_tags_manually_managed
@@ -236,7 +235,7 @@ def test_media_tag_retag_skips_media_locked_by_another_session(test_db):
     auto_tag = MediaTag.create(name="auto-tag", include_terms=["LOCK-002"], exclude_terms=[])
 
     with other_session_lock(MEDIA_LOCK, media.id):
-        stats = MediaTagRetagService.retag_all_jav_media(
+        stats = media_tag_service.retag_all_jav_media(
             reporter=SimpleNamespace(emit=lambda **kwargs: None)
         )
 
@@ -245,7 +244,7 @@ def test_media_tag_retag_skips_media_locked_by_another_session(test_db):
     assert stats["failed_media"] == 0
     assert not MediaMediaTag.select().exists()
 
-    stats = MediaTagRetagService.retag_all_jav_media(
+    stats = media_tag_service.retag_all_jav_media(
         reporter=SimpleNamespace(emit=lambda **kwargs: None)
     )
     assert stats["manual_skipped"] == 0

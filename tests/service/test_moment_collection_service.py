@@ -1,6 +1,6 @@
 from src.model import Image, Media, MediaLibrary, MediaPoint, MediaThumbnail, Movie
 from src.schema.collections.moments import MomentCollectionCreateRequest
-from src.service.collections.moment_collection_service import MomentCollectionService
+from src.service.collections import moment_collection_service
 
 
 def _create_point(index: int) -> MediaPoint:
@@ -24,22 +24,22 @@ def _create_point(index: int) -> MediaPoint:
 def test_moment_collection_preserves_order_and_reports_memberships(test_db):
     first = _create_point(1)
     second = _create_point(2)
-    collection = MomentCollectionService.create_collection(
+    collection = moment_collection_service.create_collection(
         MomentCollectionCreateRequest(name="旅行片段", description="按时间整理")
     )
 
-    MomentCollectionService.add_point(collection.id, first.id)
-    MomentCollectionService.add_point(collection.id, second.id)
-    MomentCollectionService.set_points(collection.id, [second.id, first.id, second.id])
+    moment_collection_service.add_point(collection.id, first.id)
+    moment_collection_service.add_point(collection.id, second.id)
+    moment_collection_service.set_points(collection.id, [second.id, first.id, second.id])
 
-    first_page = MomentCollectionService.list_collection_points(
+    first_page = moment_collection_service.list_collection_points(
         collection.id, page=1, page_size=1
     )
-    second_page = MomentCollectionService.list_collection_points(
+    second_page = moment_collection_service.list_collection_points(
         collection.id, page=2, page_size=1
     )
-    memberships = MomentCollectionService.list_point_collections(first.id)
-    summary = MomentCollectionService.get_collection(collection.id)
+    memberships = moment_collection_service.list_point_collections(first.id)
+    summary = moment_collection_service.get_collection(collection.id)
 
     assert [item.point_id for item in first_page.items] == [second.id]
     assert [item.point_id for item in second_page.items] == [first.id]

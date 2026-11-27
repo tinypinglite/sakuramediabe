@@ -8,7 +8,7 @@ from src.schema.videos.items import (
     VideoItemListItemResource,
     VideoItemUpdateRequest,
 )
-from src.service.videos import VideoItemService
+from src.service.videos import video_item_service
 
 router = APIRouter(
     prefix="/videos",
@@ -25,7 +25,7 @@ def list_videos(
     page: int = 1,
     page_size: int = 20,
 ):
-    return VideoItemService.list_videos(
+    return video_item_service.list_videos(
         query=query,
         sort=sort,
         uncollected=uncollected,
@@ -36,20 +36,20 @@ def list_videos(
 
 @router.post("", response_model=VideoItemDetailResource, status_code=status.HTTP_201_CREATED)
 def create_video(payload: VideoItemCreateRequest):
-    return VideoItemService.create_video(payload)
+    return video_item_service.create_video(payload)
 
 
 @router.get("/{video_id}", response_model=VideoItemDetailResource)
 def get_video(video_id: int):
-    return VideoItemService.get_video_detail(video_id)
+    return video_item_service.get_video_detail(video_id)
 
 
 @router.patch("/{video_id}", response_model=VideoItemDetailResource)
 def update_video(video_id: int, payload: VideoItemUpdateRequest):
-    return VideoItemService.update_video(video_id, payload)
+    return video_item_service.update_video(video_id, payload)
 
 
 @router.delete("/{video_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_video(video_id: int):
-    VideoItemService.delete_video(video_id)
+    video_item_service.delete_video(video_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

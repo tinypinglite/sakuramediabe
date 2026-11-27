@@ -12,19 +12,19 @@ from src.schema.system.api_key import (
     ApiKeyResource,
     ApiKeySecretResource,
 )
-from src.service.system.auth_service import AccountService, ApiKeyService
+from src.service.system import auth_service
 
 router = APIRouter(prefix="/account", tags=["account"], dependencies=[Depends(db_deps)])
 
 
 @router.get("", response_model=AccountResource)
 def get_account(current_user=Depends(get_current_user)):
-    return AccountService.get_account(current_user)
+    return auth_service.get_account(current_user)
 
 
 @router.patch("", response_model=AccountResource)
 def update_account(payload: AccountUpdateRequest, current_user=Depends(get_current_user)):
-    return AccountService.update_account(current_user, payload)
+    return auth_service.update_account(current_user, payload)
 
 
 @router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
@@ -32,7 +32,7 @@ def change_password(
     payload: AccountPasswordChangeRequest,
     current_user=Depends(get_current_user),
 ):
-    AccountService.change_password(
+    auth_service.change_password(
         current_user,
         current_password=payload.current_password,
         new_password=payload.new_password,
@@ -42,7 +42,7 @@ def change_password(
 
 @router.get("/api-keys", response_model=list[ApiKeyResource])
 def list_api_keys(current_user=Depends(get_current_user)):
-    return ApiKeyService.list_api_keys()
+    return auth_service.list_api_keys()
 
 
 @router.post(
@@ -53,12 +53,12 @@ def list_api_keys(current_user=Depends(get_current_user)):
 def create_api_key(
     payload: ApiKeyCreateRequest, current_user=Depends(get_current_user)
 ):
-    return ApiKeyService.create_api_key(payload.name)
+    return auth_service.create_api_key(payload.name)
 
 
 @router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_api_key(key_id: int, current_user=Depends(get_current_user)):
-    ApiKeyService.delete_api_key(key_id)
+    auth_service.delete_api_key(key_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -73,4 +73,4 @@ def reveal_api_key(
 ):
     # 明文凭据不进任何缓存。
     response.headers["Cache-Control"] = "no-store"
-    return ApiKeyService.get_api_key_secret(key_id)
+    return auth_service.get_api_key_secret(key_id)

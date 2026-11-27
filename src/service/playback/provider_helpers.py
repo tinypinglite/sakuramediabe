@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from copy import deepcopy
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from src.common.errors import ApiError
@@ -169,3 +170,20 @@ def merge_preserved_provider_config(
         ):
             merged[field.key] = previous_config[field.key]
     return merged
+
+
+def safe_relative_subpath(root: Path, relative_path: str) -> Path | None:
+    """将外部提供的相对路径安全解析到 ``root`` 目录内，越界或非法则返回 ``None``。"""
+    normalized = (relative_path or "").strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/"):
+        return None
+    parts = normalized.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    resolved_root = root.resolve()
+    candidate = (resolved_root / PurePosixPath(*parts)).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError:
+        return None
+    return candidate

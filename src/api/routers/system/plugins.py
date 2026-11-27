@@ -19,7 +19,7 @@ from src.schema.system.plugins import (
     PluginTestRequest,
     PluginTestResultResource,
 )
-from src.service.system.plugin_admin_service import PluginAdminService
+from src.service.system import plugin_admin_service
 
 router = APIRouter(
     prefix="/system/plugins",
@@ -30,22 +30,22 @@ router = APIRouter(
 
 @router.get("", response_model=list[PluginSummaryResource])
 def list_plugins():
-    return PluginAdminService.list_plugins()
+    return plugin_admin_service.list_plugins()
 
 
 @router.post("/apply", status_code=202)
 def apply_changes():
-    return PluginAdminService.apply_changes()
+    return plugin_admin_service.apply_changes()
 
 
 @router.get("/bindings", response_model=PluginBindingResource)
 def get_plugin_bindings():
-    return PluginAdminService.get_bindings()
+    return plugin_admin_service.get_bindings()
 
 
 @router.put("/bindings", response_model=PluginBindingUpdateResource)
 def update_plugin_bindings(payload: PluginBindingUpdateRequest):
-    return PluginAdminService.update_bindings(
+    return plugin_admin_service.update_bindings(
         stats_source=payload.stats_source,
         review_source=payload.review_source,
     )
@@ -53,12 +53,12 @@ def update_plugin_bindings(payload: PluginBindingUpdateRequest):
 
 @router.get("/{plugin_id}", response_model=PluginDetailResource)
 def get_plugin(plugin_id: str):
-    return PluginAdminService.get_plugin(plugin_id)
+    return plugin_admin_service.get_plugin(plugin_id)
 
 
 @router.post("/{plugin_id}/test", response_model=PluginTestResultResource)
 def test_plugin(plugin_id: str, payload: PluginTestRequest):
-    return PluginAdminService.test_plugin(plugin_id, payload.capability)
+    return plugin_admin_service.test_plugin(plugin_id, payload.capability)
 
 
 @router.get(
@@ -67,7 +67,7 @@ def test_plugin(plugin_id: str, payload: PluginTestRequest):
     response_model_exclude_none=True,
 )
 def get_plugin_settings(plugin_id: str):
-    return PluginAdminService.get_plugin_settings(plugin_id)
+    return plugin_admin_service.get_plugin_settings(plugin_id)
 
 
 @router.put(
@@ -76,7 +76,7 @@ def get_plugin_settings(plugin_id: str):
     response_model_exclude_none=True,
 )
 def update_plugin_settings(plugin_id: str, payload: dict[str, Any] = Body(...)):
-    return PluginAdminService.update_plugin_settings(plugin_id, payload)
+    return plugin_admin_service.update_plugin_settings(plugin_id, payload)
 
 
 @router.post("", response_model=PluginInstallResponse, status_code=201)
@@ -86,7 +86,7 @@ def install_plugin(
     sha256: str | None = Form(default=None),
     enable: bool = Form(default=True),
 ):
-    return PluginAdminService.install_uploaded_zip(
+    return plugin_admin_service.install_uploaded_zip(
         file.file,
         content_length=request.headers.get("content-length"),
         sha256=sha256,
@@ -101,7 +101,7 @@ def upgrade_plugin(
     file: UploadFile = File(...),
     sha256: str | None = Form(default=None),
 ):
-    return PluginAdminService.upgrade_uploaded_zip(
+    return plugin_admin_service.upgrade_uploaded_zip(
         plugin_id,
         file.file,
         content_length=request.headers.get("content-length"),
@@ -111,9 +111,9 @@ def upgrade_plugin(
 
 @router.patch("/{plugin_id}", response_model=PluginSummaryResource)
 def set_plugin_enabled(plugin_id: str, enabled: bool):
-    return PluginAdminService.set_plugin_enabled(plugin_id, enabled)
+    return plugin_admin_service.set_plugin_enabled(plugin_id, enabled)
 
 
 @router.delete("/{plugin_id}", response_model=PluginInstallResponse)
 def remove_plugin(plugin_id: str):
-    return PluginAdminService.remove_plugin(plugin_id)
+    return plugin_admin_service.remove_plugin(plugin_id)

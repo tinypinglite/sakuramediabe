@@ -16,180 +16,176 @@ from src.model.catalog.actors import (
     split_actor_alias_name,
 )
 from src.schema.catalog.actors import ActorDetailResource
-from src.service.catalog.actor_service import ActorService
+from src.service.catalog import actor_service
 from src.service.catalog.ownership_gateway import (
     MANUAL_ACTOR_FIELD_OWNER,
-    ActorOwnershipGateway,
+    apply_actor_merge_target_update,
 )
 
 
-class ActorMergeService:
-    @classmethod
-    def merge_actors(
-        cls, target_actor_id: int, source_actor_ids: list[int]
-    ) -> ActorDetailResource:
-        source_ids = list(dict.fromkeys(source_actor_ids))
-        with get_database().atomic():
-            target = cls._locked_actor(target_actor_id)
-            if target.merged_into_id is not None:
-                target = cls._locked_actor(target.merged_into_id)
+def merge_actors(
+    target_actor_id: int, source_actor_ids: list[int]
+) -> ActorDetailResource:
+    source_ids = list(dict.fromkeys(source_actor_ids))
+    with get_database().atomic():
+        target = _locked_actor(target_actor_id)
+        if target.merged_into_id is not None:
+            target = _locked_actor(target.merged_into_id)
 
-            active_sources: list[Actor] = []
-            for source_id in source_ids:
-                source = cls._locked_actor(source_id)
-                if source.id == target.id:
-                    raise ApiError(
-                        422,
-                        "invalid_actor_merge",
-                        "不能把演员合并到自身",
-                        {"reason": "merge_self", "actor_id": source.id},
-                    )
-                if source.merged_into_id is None:
-                    active_sources.append(source)
-                    continue
-                if source.merged_into_id == target.id:
-                    continue
+        active_sources: list[Actor] = []
+        for source_id in source_ids:
+            source = _locked_actor(source_id)
+            if source.id == target.id:
                 raise ApiError(
                     422,
                     "invalid_actor_merge",
-                    "来源演员已合并到其他演员",
-                    {"reason": "source_already_merged", "actor_id": source.id},
+                    "不能把演员合并到自身",
+                    {"reason": "merge_self", "actor_id": source.id},
                 )
-
-            if active_sources:
-                cls._apply_merge(target, active_sources)
-
-        return ActorService.get_actor_detail(target.id)
-
-    @staticmethod
-    def _locked_actor(actor_id: int) -> Actor:
-        actor = (
-            Actor.select().where(Actor.id == actor_id).for_update().get_or_none()
-        )
-        if actor is None:
-            raise ApiError(
-                404, "actor_not_found", "演员不存在", {"actor_id": actor_id}
-            )
-        return actor
-
-    @staticmethod
-    def _field_is_empty(actor: Actor, field: str) -> bool:
-        value = getattr(actor, field)
-        if field == "gender":
-            return value in (None, 0)
-        return value is None
-
-    @classmethod
-    def _apply_merge(cls, target: Actor, sources: list[Actor]) -> None:
-        database = get_database()
-        source_ids = [source.id for source in sources]
-        placeholders = ", ".join(["%s"] * len(source_ids))
-
-        # 关联搬运：同一部影片两边都有时按 (movie, actor) 唯一约束去重。
-        database.execute_sql(
-            f"""
-            INSERT INTO movie_actor (movie_id, actor_id)
-            SELECT movie_id, %s FROM movie_actor WHERE actor_id IN ({placeholders})
-            ON CONFLICT (movie_id, actor_id) DO NOTHING
-            """,
-            [target.id, *source_ids],
-        )
-        MovieActor.delete().where(MovieActor.actor.in_(source_ids)).execute()
-
-        alias_names: list[str] = []
-        for source in sources:
-            alias_names.append(source.name)
-            alias_names.extend(split_actor_alias_name(source.alias_name))
-            override = (source.display_name_override or "").strip()
-            if override:
-                alias_names.append(override)
-        merged_alias_name = merge_actor_alias_name(
-            target.name, alias_names, target.alias_name
-        )
-
-        source_subscribed = [source for source in sources if source.is_subscribed]
-        is_subscribed = target.is_subscribed or bool(source_subscribed)
-        subscribed_at = target.subscribed_at
-        subscribed_dates = [
-            actor.subscribed_at
-            for actor in (target, *source_subscribed)
-            if actor.subscribed_at is not None
-        ]
-        if is_subscribed and subscribed_dates:
-            earliest = min(subscribed_dates)
-            if subscribed_at is None or earliest < subscribed_at:
-                subscribed_at = earliest
-        elif is_subscribed and subscribed_at is None:
-            subscribed_at = utc_now_for_db()
-
-        field_updates: dict[str, Any] = {}
-        owner_updates: dict[str, str] = {}
-        for field in sorted(PROTECTED_ACTOR_FIELDS):
-            if not cls._field_is_empty(target, field):
+            if source.merged_into_id is None:
+                active_sources.append(source)
                 continue
-            for source in sources:
-                if cls._field_is_empty(source, field):
-                    continue
-                owners = source.field_owners or {}
-                if owners.get(field) == MANUAL_ACTOR_FIELD_OWNER:
-                    continue
-                field_updates[field] = getattr(source, field)
-                if owners.get(field):
-                    owner_updates[field] = owners[field]
-                break
-
-        profile_image_id = target.profile_image_id
-        profile_image_override_id = target.profile_image_override_id
-        moved_image: tuple[int, str] | None = None
-        if profile_image_id is None and profile_image_override_id is None:
-            for source in sources:
-                if source.profile_image_override_id is not None:
-                    profile_image_override_id = source.profile_image_override_id
-                    moved_image = (source.id, "profile_image_override_id")
-                    break
-            if moved_image is None:
-                for source in sources:
-                    if source.profile_image_id is not None:
-                        profile_image_id = source.profile_image_id
-                        moved_image = (source.id, "profile_image_id")
-                        break
-
-        base_updates: dict[str, Any] = {
-            "alias_name": merged_alias_name,
-            "is_subscribed": is_subscribed,
-            "subscribed_at": subscribed_at,
-        }
-        if profile_image_id != target.profile_image_id:
-            base_updates["profile_image_id"] = profile_image_id
-        if profile_image_override_id != target.profile_image_override_id:
-            base_updates["profile_image_override_id"] = profile_image_override_id
-        ActorOwnershipGateway.apply_merge_target_update(
-            target.id,
-            base_updates=base_updates,
-            field_updates=field_updates,
-            owner_updates=owner_updates,
-        )
-
-        database.execute_sql(
-            f"""
-            UPDATE actor SET is_subscribed = FALSE,
-                subscribed_at = NULL,
-                merged_into_id = %s,
-                updated_at = now()
-            WHERE id IN ({placeholders})
-            """,
-            [target.id, *source_ids],
-        )
-        database.execute_sql(
-            f"""
-            UPDATE actor SET merged_into_id = %s, updated_at = now()
-            WHERE merged_into_id IN ({placeholders})
-            """,
-            [target.id, *source_ids],
-        )
-        if moved_image is not None:
-            moved_source_id, moved_field = moved_image
-            database.execute_sql(
-                f"UPDATE actor SET {moved_field} = NULL, updated_at = now() WHERE id = %s",
-                [moved_source_id],
+            if source.merged_into_id == target.id:
+                continue
+            raise ApiError(
+                422,
+                "invalid_actor_merge",
+                "来源演员已合并到其他演员",
+                {"reason": "source_already_merged", "actor_id": source.id},
             )
+
+        if active_sources:
+            _apply_merge(target, active_sources)
+
+    return actor_service.get_actor_detail(target.id)
+
+
+def _locked_actor(actor_id: int) -> Actor:
+    actor = Actor.select().where(Actor.id == actor_id).for_update().get_or_none()
+    if actor is None:
+        raise ApiError(
+            404, "actor_not_found", "演员不存在", {"actor_id": actor_id}
+        )
+    return actor
+
+
+def _field_is_empty(actor: Actor, field: str) -> bool:
+    value = getattr(actor, field)
+    if field == "gender":
+        return value in (None, 0)
+    return value is None
+
+
+def _apply_merge(target: Actor, sources: list[Actor]) -> None:
+    database = get_database()
+    source_ids = [source.id for source in sources]
+    placeholders = ", ".join(["%s"] * len(source_ids))
+
+    # 关联搬运：同一部影片两边都有时按 (movie, actor) 唯一约束去重。
+    database.execute_sql(
+        f"""
+        INSERT INTO movie_actor (movie_id, actor_id)
+        SELECT movie_id, %s FROM movie_actor WHERE actor_id IN ({placeholders})
+        ON CONFLICT (movie_id, actor_id) DO NOTHING
+        """,
+        [target.id, *source_ids],
+    )
+    MovieActor.delete().where(MovieActor.actor.in_(source_ids)).execute()
+
+    alias_names: list[str] = []
+    for source in sources:
+        alias_names.append(source.name)
+        alias_names.extend(split_actor_alias_name(source.alias_name))
+        override = (source.display_name_override or "").strip()
+        if override:
+            alias_names.append(override)
+    merged_alias_name = merge_actor_alias_name(
+        target.name, alias_names, target.alias_name
+    )
+
+    source_subscribed = [source for source in sources if source.is_subscribed]
+    is_subscribed = target.is_subscribed or bool(source_subscribed)
+    subscribed_at = target.subscribed_at
+    subscribed_dates = [
+        actor.subscribed_at
+        for actor in (target, *source_subscribed)
+        if actor.subscribed_at is not None
+    ]
+    if is_subscribed and subscribed_dates:
+        earliest = min(subscribed_dates)
+        if subscribed_at is None or earliest < subscribed_at:
+            subscribed_at = earliest
+    elif is_subscribed and subscribed_at is None:
+        subscribed_at = utc_now_for_db()
+
+    field_updates: dict[str, Any] = {}
+    owner_updates: dict[str, str] = {}
+    for field in sorted(PROTECTED_ACTOR_FIELDS):
+        if not _field_is_empty(target, field):
+            continue
+        for source in sources:
+            if _field_is_empty(source, field):
+                continue
+            owners = source.field_owners or {}
+            if owners.get(field) == MANUAL_ACTOR_FIELD_OWNER:
+                continue
+            field_updates[field] = getattr(source, field)
+            if owners.get(field):
+                owner_updates[field] = owners[field]
+            break
+
+    profile_image_id = target.profile_image_id
+    profile_image_override_id = target.profile_image_override_id
+    moved_image: tuple[int, str] | None = None
+    if profile_image_id is None and profile_image_override_id is None:
+        for source in sources:
+            if source.profile_image_override_id is not None:
+                profile_image_override_id = source.profile_image_override_id
+                moved_image = (source.id, "profile_image_override_id")
+                break
+        if moved_image is None:
+            for source in sources:
+                if source.profile_image_id is not None:
+                    profile_image_id = source.profile_image_id
+                    moved_image = (source.id, "profile_image_id")
+                    break
+
+    base_updates: dict[str, Any] = {
+        "alias_name": merged_alias_name,
+        "is_subscribed": is_subscribed,
+        "subscribed_at": subscribed_at,
+    }
+    if profile_image_id != target.profile_image_id:
+        base_updates["profile_image_id"] = profile_image_id
+    if profile_image_override_id != target.profile_image_override_id:
+        base_updates["profile_image_override_id"] = profile_image_override_id
+    apply_actor_merge_target_update(
+        target.id,
+        base_updates=base_updates,
+        field_updates=field_updates,
+        owner_updates=owner_updates,
+    )
+
+    database.execute_sql(
+        f"""
+        UPDATE actor SET is_subscribed = FALSE,
+            subscribed_at = NULL,
+            merged_into_id = %s,
+            updated_at = now()
+        WHERE id IN ({placeholders})
+        """,
+        [target.id, *source_ids],
+    )
+    database.execute_sql(
+        f"""
+        UPDATE actor SET merged_into_id = %s, updated_at = now()
+        WHERE merged_into_id IN ({placeholders})
+        """,
+        [target.id, *source_ids],
+    )
+    if moved_image is not None:
+        moved_source_id, moved_field = moved_image
+        database.execute_sql(
+            f"UPDATE actor SET {moved_field} = NULL, updated_at = now() WHERE id = %s",
+            [moved_source_id],
+        )

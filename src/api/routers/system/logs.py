@@ -4,9 +4,9 @@ from fastapi.responses import StreamingResponse
 from src.api.exception.errors import ApiError
 from src.api.routers.deps import db_deps, get_current_user
 from src.schema.system.logs import LogExportRange
+from src.service.system import log_export_service
 from src.service.system.log_export_service import (
     LogEntriesNotFoundError,
-    LogExportService,
     LogExportTooLargeError,
     LogsUnavailableError,
 )
@@ -24,7 +24,7 @@ def export_log_archive(
     redact_sensitive: bool = Query(default=True),
 ):
     try:
-        archive = LogExportService.build_archive(
+        archive = log_export_service.build_archive(
             export_range=range,
             redact_sensitive=redact_sensitive,
         )
@@ -48,7 +48,7 @@ def export_log_archive(
         ) from exc
 
     return StreamingResponse(
-        LogExportService.iter_archive_chunks(archive),
+        log_export_service.iter_archive_chunks(archive),
         media_type="application/zip",
         headers={
             "Content-Disposition": (

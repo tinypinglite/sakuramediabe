@@ -23,16 +23,12 @@ from src.model import (
     Tag,
 )
 from src.schema.catalog.movies import MovieListStatus
-from src.service.catalog.movie_query_service import MovieQueryService
-from src.service.catalog.tag_service import TagService
-from src.service.collections.playlist_service import PlaylistService
-from src.service.discovery.daily_recommendation_service import (
-    DailyRecommendationService,
-)
+from src.service.catalog import movie_query_service, tag_service
+from src.service.collections import playlist_service
+from src.service.discovery import daily_recommendation_service
 from src.service.discovery.ranking_service import (
     RANKING_SOURCES,
     RankingBoardDefinition,
-    RankingCatalogService,
     RankingSourceDefinition,
 )
 
@@ -113,26 +109,26 @@ def _assert_media_payload(items, data):
 def test_all_catalog_lists_return_consistent_media(media_movies):
     data = media_movies
     loaders = [
-        MovieQueryService.list_movies,
-        partial(MovieQueryService.list_movies, actor_id=data.actor.id),
-        MovieQueryService.list_latest_movies,
-        MovieQueryService.list_subscribed_actor_latest_movies,
-        partial(MovieQueryService.list_movies_by_series, series_id=data.series.id),
-        partial(TagService.list_tag_movies, tag_id=data.tag.id),
-        partial(PlaylistService.list_playlist_movies, playlist_id=data.playlist.id),
-        DailyRecommendationService.list_items,
+        movie_query_service.list_movies,
+        partial(movie_query_service.list_movies, actor_id=data.actor.id),
+        movie_query_service.list_latest_movies,
+        movie_query_service.list_subscribed_actor_latest_movies,
+        partial(movie_query_service.list_movies_by_series, series_id=data.series.id),
+        partial(tag_service.list_tag_movies, tag_id=data.tag.id),
+        partial(playlist_service.list_playlist_movies, playlist_id=data.playlist.id),
+        daily_recommendation_service.list_items,
     ]
     for load in loaders:
         response = load().model_dump(mode="json")
         _assert_media_payload(response["items"], data)
-        assert response["total"] == (2 if load == MovieQueryService.list_latest_movies else 3)
-    local_search = MovieQueryService.list_movies(query="MEDIA-000")
+        assert response["total"] == (2 if load == movie_query_service.list_latest_movies else 3)
+    local_search = movie_query_service.list_movies(query="MEDIA-000")
     assert local_search.total == 1
     _assert_media_payload(
         [item.model_dump(mode="json") for item in local_search.items],
         data,
     )
-    playable = MovieQueryService.list_movies(status=MovieListStatus.PLAYABLE)
+    playable = movie_query_service.list_movies(status=MovieListStatus.PLAYABLE)
     assert playable.total == 1
     assert playable.items[0].media_count == 2
 
@@ -148,7 +144,7 @@ def test_latest_movies_total_and_items_exclude_blacklisted_movies(test_db):
     Media.create(movie=visible, library=library, file_name="visible.mp4")
     Media.create(movie=hidden, library=library, file_name="hidden.mp4")
 
-    response = MovieQueryService.list_latest_movies()
+    response = movie_query_service.list_latest_movies()
 
     assert response.total == 1
     assert [item.movie_number for item in response.items] == ["LATEST-VISIBLE"]
@@ -185,7 +181,7 @@ def test_subscribed_actor_latest_filters_and_orders_movies(test_db):
     for movie in (older, newer, collection, hidden):
         Media.create(movie=movie, library=library, file_name=f"{movie.movie_number}.mp4")
 
-    response = MovieQueryService.list_subscribed_actor_latest_movies()
+    response = movie_query_service.list_subscribed_actor_latest_movies()
 
     assert response.total == 2
     assert [item.movie_number for item in response.items] == [
@@ -203,8 +199,10 @@ def test_rankings_reuse_media_query(media_movies, monkeypatch):
     )
     for i, movie in enumerate(data.movies):
         RankingItem.create(source_key="test", board_key="all", rank=i + 1, movie=movie, movie_number=movie.movie_number)
+    from src.service.discovery import ranking_service
+
     with count_queries(only_select=True) as queries:
-        response = RankingCatalogService.list_board_items("test", "all", None).model_dump(mode="json")
+        response = ranking_service.list_board_items("test", "all", None).model_dump(mode="json")
     assert queries.count == 7
     _assert_media_payload(response["items"], data)
 
@@ -221,11 +219,11 @@ def test_movie_media_queries_stay_constant_and_preserve_pagination(test_db):
                 Media.create(movie=movie, library=library, file_name=f"{i}-{copy}.mp4")
     # 所有非空列表都有一条批量观看进度查询；list_movies 额外有一条 my_score 查询。
     loaders = [
-        (MovieQueryService.list_movies, 6),
-        (partial(MovieQueryService.list_movies, actor_id=actor.id), 6),
-        (MovieQueryService.list_latest_movies, 5),
-        (MovieQueryService.list_subscribed_actor_latest_movies, 5),
-        (partial(MovieQueryService.list_movies_by_series, series_id=series.id), 5),
+        (movie_query_service.list_movies, 6),
+        (partial(movie_query_service.list_movies, actor_id=actor.id), 6),
+        (movie_query_service.list_latest_movies, 5),
+        (movie_query_service.list_subscribed_actor_latest_movies, 5),
+        (partial(movie_query_service.list_movies_by_series, series_id=series.id), 5),
     ]
     for load, expected_query_count in loaders:
         for page_size in (1, 20, 100):
@@ -246,24 +244,21 @@ def test_movie_media_queries_stay_constant_and_preserve_pagination(test_db):
 
 
 def test_similar_movies_return_media_without_additional_flag_query(media_movies):
-    from src.service.discovery.recommendation_service import MovieRecommendationService
+    from src.service.discovery import recommendation_service
 
     data = media_movies
     store = SimpleNamespace(search_many=lambda ids, limit: {
         ids[0]: [SimpleNamespace(movie_id=movie.id, score=0.9) for movie in data.movies],
     })
-    service = MovieRecommendationService(store=store)
     with count_queries(only_select=True) as queries:
-        items = [item.model_dump(mode="json") for item in service.list_similar_resources("MEDIA-000")]
+        items = [item.model_dump(mode="json") for item in recommendation_service.list_similar_resources("MEDIA-000", store=store)]
     assert queries.count == 5
     _assert_media_payload(items, data)
     assert all(item["similarity_score"] == 0.9 for item in items)
 
 
 def test_moment_recommendations_include_all_media_for_the_movie(media_movies):
-    from src.service.discovery.moment_recommendation_service import (
-        MomentRecommendationService,
-    )
+    from src.service.discovery import moment_recommendation_service
 
     data = media_movies
     image = Image.create(origin="thumb.jpg")
@@ -273,7 +268,7 @@ def test_moment_recommendations_include_all_media_for_the_movie(media_movies):
         offset_seconds=30, rank=1, strategy="test", reason="test",
         generated_at=datetime(2026, 9, 13),
     )
-    response = MomentRecommendationService.list_items().model_dump(mode="json")
+    response = moment_recommendation_service.list_items().model_dump(mode="json")
     assert response["total"] == 1
     _assert_media_payload([item["movie"] for item in response["items"]], data)
 
@@ -302,8 +297,8 @@ def test_movie_and_playlist_resolution_use_highest_valid_media(test_db, resoluti
             Media.create(movie=movie, library=library, file_name=f"{index}-{i}.mp4", resolution=value)
     Media.create(movie="RES-1", library=library, file_name="invalid.mp4", resolution="7680x4320", valid=False)
     for list_movies in [
-        partial(MovieQueryService.list_movies, sort="release_date:asc"),
-        partial(PlaylistService.list_playlist_movies, playlist.id, sort="release_date:asc"),
+        partial(movie_query_service.list_movies, sort="release_date:asc"),
+        partial(playlist_service.list_playlist_movies, playlist.id, sort="release_date:asc"),
     ]:
         result = list_movies(resolution=resolution, page_size=1)
         assert result.total == len(expected)
@@ -311,7 +306,7 @@ def test_movie_and_playlist_resolution_use_highest_valid_media(test_db, resoluti
         for page in range(2, len(expected) + 1):
             numbers.extend(item.movie_number for item in list_movies(resolution=resolution, page=page, page_size=1).items)
         assert sorted(numbers) == expected
-    options = PlaylistService.list_playlist_resolutions(playlist.id)
+    options = playlist_service.list_playlist_resolutions(playlist.id)
     assert {option.resolution: option.count for option in options} == {"4K": 2, "1080P": 1, "8K": 1}
 
 
@@ -341,8 +336,8 @@ def test_resolution_width_tiers_match_filters_and_playlist_options(test_db, valu
         Media.create(movie=movie, library=library, file_name=f"{index}.mp4", resolution=value)
     Media.create(movie=movie, library=library, file_name="invalid.mp4", resolution="15360x8640", valid=False)
     for resolution in ["8K", "4K", "2K", "1080P", "720P", "480P", "360P"]:
-        for list_movies in [MovieQueryService.list_movies, partial(PlaylistService.list_playlist_movies, playlist.id)]:
+        for list_movies in [movie_query_service.list_movies, partial(playlist_service.list_playlist_movies, playlist.id)]:
             result = list_movies(resolution=resolution)
             assert [item.movie_number for item in result.items] == (["WIDTH-1"] if resolution == expected else [])
-    options = PlaylistService.list_playlist_resolutions(playlist.id)
+    options = playlist_service.list_playlist_resolutions(playlist.id)
     assert {option.resolution: option.count for option in options} == ({expected: 1} if expected else {})

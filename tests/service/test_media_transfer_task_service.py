@@ -26,9 +26,7 @@ from src.schema.transfers.media_transfer import (
     MediaStorageTransferCandidatesRequest,
     MediaStorageTransferRequest,
 )
-from src.service.transfers.media_transfer_service import (
-    MediaTransferTaskService as Service,
-)
+from src.service.transfers import media_transfer_service as Service
 
 TRANSFER_MD5 = "49be0b0bc9c65a0f105a4d14bf812e5d"
 TRANSFER_SHA1 = "1a6d82802710806673c06581472421b5d88b09bd"
@@ -701,7 +699,7 @@ def test_configuration_changed_while_pending_prevents_stage(move):
 
 def test_legacy_receipts_are_never_replayed_or_silently_ignored(move):
     old = BackgroundTaskRun.create(
-        task_key=Service.TASK_KEY,
+        task_key=Service.MEDIA_TRANSFER_TASK_KEY,
         task_name="old-copy",
         trigger_type="manual",
         state="failed",

@@ -2,35 +2,33 @@ from types import SimpleNamespace
 
 from src.model import Actor
 from src.plugins.extensions.metadata import PluginMetadataActor
-from src.service.catalog.actor_resolution_service import (
-    ActorLookupIndex,
-    ActorResolutionService,
-)
+from src.service.catalog import actor_resolution_service
+from src.service.catalog.actor_resolution_service import ActorLookupIndex
 
 
 def test_find_existing_prefers_primary_name_then_lowest_id(test_db):
     Actor.create(name="別名俳優", alias_name="鬼头桃菜")
     primary = Actor.create(name="鬼头桃菜")
 
-    assert ActorResolutionService.find_existing(["鬼头桃菜"]).id == primary.id
+    assert actor_resolution_service.find_existing(["鬼头桃菜"]).id == primary.id
 
     duplicate = Actor.create(name="另一个别名", alias_name="鬼头桃菜")
-    assert ActorResolutionService.find_existing(["鬼头桃菜"]).id == primary.id
-    assert ActorResolutionService.find_existing(["另一个别名"]).id == duplicate.id
+    assert actor_resolution_service.find_existing(["鬼头桃菜"]).id == primary.id
+    assert actor_resolution_service.find_existing(["另一个别名"]).id == duplicate.id
 
     second_alias = Actor.create(name="第二别名", alias_name="重叠别名")
     first_alias = Actor.create(name="第一别名", alias_name="重叠别名")
-    assert ActorResolutionService.find_existing(["重叠别名"]).id == min(
+    assert actor_resolution_service.find_existing(["重叠别名"]).id == min(
         first_alias.id, second_alias.id
     )
 
 
 def test_resolve_movie_actors_creates_local_actor_and_aliases(test_db, monkeypatch):
     monkeypatch.setattr(
-        ActorResolutionService, "ensure_avatar", classmethod(lambda *_args, **_kwargs: None)
+        actor_resolution_service, "ensure_avatar", lambda *_args, **_kwargs: None
     )
 
-    actors = ActorResolutionService.resolve_movie_actors(
+    actors = actor_resolution_service.resolve_movie_actors(
         [PluginMetadataActor(name="新演员", alias_names=["别名A", "别名B"])]
     )
 
@@ -45,7 +43,7 @@ def test_resolve_movie_actors_applies_gender_without_overwriting_manual(
     test_db, monkeypatch
 ):
     monkeypatch.setattr(
-        ActorResolutionService, "ensure_avatar", classmethod(lambda *_args, **_kwargs: None)
+        actor_resolution_service, "ensure_avatar", lambda *_args, **_kwargs: None
     )
     unknown = Actor.create(name="未知演员", gender=0)
     manual = Actor.create(
@@ -55,7 +53,7 @@ def test_resolve_movie_actors_applies_gender_without_overwriting_manual(
     )
     known = Actor.create(name="已知演员", gender=2)
 
-    ActorResolutionService.resolve_movie_actors(
+    actor_resolution_service.resolve_movie_actors(
         [
             PluginMetadataActor(name="未知演员", gender=1),
             PluginMetadataActor(name="人工演员", gender=1),
@@ -77,7 +75,7 @@ def test_actor_lookup_index_is_loaded_once_and_tracks_new_actors(
     test_db, monkeypatch
 ):
     monkeypatch.setattr(
-        ActorResolutionService, "ensure_avatar", classmethod(lambda *_args, **_kwargs: None)
+        actor_resolution_service, "ensure_avatar", lambda *_args, **_kwargs: None
     )
     load_count = 0
     original = ActorLookupIndex._ensure_loaded_locked
@@ -93,11 +91,11 @@ def test_actor_lookup_index_is_loaded_once_and_tracks_new_actors(
     )
     lookup = ActorLookupIndex()
 
-    ActorResolutionService.resolve_movie_actors(
+    actor_resolution_service.resolve_movie_actors(
         [PluginMetadataActor(name="缓存演员")],
         lookup=lookup,
     )
-    ActorResolutionService.resolve_movie_actors(
+    actor_resolution_service.resolve_movie_actors(
         [PluginMetadataActor(name="缓存演员")],
         lookup=lookup,
     )
@@ -141,10 +139,10 @@ def test_import_gfriends_candidate_reuses_existing_actor(test_db, monkeypatch):
             return candidate
 
     monkeypatch.setattr(
-        ActorResolutionService, "ensure_avatar", classmethod(lambda *_args, **_kwargs: None)
+        actor_resolution_service, "ensure_avatar", lambda *_args, **_kwargs: None
     )
 
-    actor = ActorResolutionService.import_gfriends_candidate(
+    actor = actor_resolution_service.import_gfriends_candidate(
         "candidate-1", directory=Directory()
     )
 

@@ -1,8 +1,8 @@
 import pytest
 
+from src.service.catalog import movie_image_service
 from src.service.catalog.movie_image_service import (
     ImagePersistTask,
-    MovieImageService,
     PreparedImageFile,
     should_skip_thin_cover_crop,
 )
@@ -65,16 +65,15 @@ def _prepared_cover(tmp_path) -> tuple[ImagePersistTask, PreparedImageFile]:
 
 
 def test_prepared_resolution_skips_split_for_hit_number(tmp_path, monkeypatch):
-    service = MovieImageService()
     split_calls = []
     monkeypatch.setattr(
-        service,
-        "_split_image",
+        movie_image_service,
+        "split_cover_image",
         lambda *args, **kwargs: (split_calls.append(args), False)[1],
     )
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
-    resolution = service.resolve_thin_cover_from_prepared_images(
+    resolution = movie_image_service.resolve_thin_cover_from_prepared_images(
         "FC2-4811064", cover_task, [], [prepared_cover]
     )
 
@@ -84,16 +83,15 @@ def test_prepared_resolution_skips_split_for_hit_number(tmp_path, monkeypatch):
 
 
 def test_prepared_resolution_still_runs_split_for_other_numbers(tmp_path, monkeypatch):
-    service = MovieImageService()
     split_calls = []
     monkeypatch.setattr(
-        service,
-        "_split_image",
+        movie_image_service,
+        "split_cover_image",
         lambda *args, **kwargs: (split_calls.append(args), False)[1],
     )
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
-    service.resolve_thin_cover_from_prepared_images(
+    movie_image_service.resolve_thin_cover_from_prepared_images(
         "SSIS-001", cover_task, [], [prepared_cover]
     )
 
@@ -101,16 +99,15 @@ def test_prepared_resolution_still_runs_split_for_other_numbers(tmp_path, monkey
 
 
 def test_hit_number_keeps_portrait_plot_fallback(tmp_path, monkeypatch):
-    service = MovieImageService()
     monkeypatch.setattr(
-        service,
-        "_split_image",
+        movie_image_service,
+        "split_cover_image",
         lambda *args, **kwargs: pytest.fail("命中规则的番号不应尝试裁切"),
     )
-    monkeypatch.setattr(service, "_select_portrait_plot_index", lambda items: 0)
+    monkeypatch.setattr(movie_image_service, "_select_portrait_plot_index", lambda items: 0)
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
-    resolution = service.resolve_thin_cover_from_prepared_images(
+    resolution = movie_image_service.resolve_thin_cover_from_prepared_images(
         "FC2-4811064", cover_task, [], [prepared_cover]
     )
 

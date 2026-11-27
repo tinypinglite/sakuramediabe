@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, model_validator
 
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import SchemaModel, UniquePositiveIntList
 from src.schema.common.batch import MAX_BATCH_ITEMS
 
 
@@ -40,27 +40,9 @@ class BatchOperationRequest(SchemaModel):
     operation: BatchOperationType
     # 各操作的 ids 语义：媒体/切片/时刻/视频/下载任务的单实体 id；
     # 合集成员操作统一为成员实体 id：clip_id / point_id / video_item_id（add 与 remove 同键）。
-    ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
+    ids: UniquePositiveIntList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
     target_collection_id: int | None = Field(default=None, gt=0)
     delete_files: bool = False
-
-    @field_validator("ids", mode="before")
-    @classmethod
-    def reject_boolean_ids(cls, value):
-        if isinstance(value, (list, tuple)) and any(
-            isinstance(item, bool) for item in value
-        ):
-            raise ValueError("ids 必须全部为正整数")
-        return value
-
-    @field_validator("ids")
-    @classmethod
-    def validate_ids(cls, value: list[int]) -> list[int]:
-        if any(item <= 0 for item in value):
-            raise ValueError("ids 必须全部为正整数")
-        if len(set(value)) != len(value):
-            raise ValueError("ids 不可重复")
-        return value
 
     @model_validator(mode="after")
     def validate_operation_params(self):

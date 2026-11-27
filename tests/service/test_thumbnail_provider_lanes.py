@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
+from src.service.playback import media_thumbnail_service
 from src.service.playback.media_thumbnail_service import (
-    MediaThumbnailTaskService,
     ThumbnailGenerationOutcome,
 )
 
@@ -10,7 +10,7 @@ def test_thumbnail_backend_failure_pauses_only_its_library(monkeypatch):
     calls = []
     events = []
     monkeypatch.setattr(
-        MediaThumbnailTaskService,
+        media_thumbnail_service,
         "_candidate_entries",
         lambda: [(1, ("cloud115", 1)), (2, ("cloud115", 1)), (3, ("local", 2))],
     )
@@ -23,9 +23,9 @@ def test_thumbnail_backend_failure_pauses_only_its_library(monkeypatch):
             )
         return ThumbnailGenerationOutcome("succeeded", generated_count=2)
 
-    monkeypatch.setattr(MediaThumbnailTaskService, "_generate_one", generate)
+    monkeypatch.setattr(media_thumbnail_service, "_generate_one", generate)
 
-    result = MediaThumbnailTaskService.generate_pending_thumbnails(
+    result = media_thumbnail_service.generate_pending_thumbnails(
         reporter=SimpleNamespace(emit=lambda **kwargs: events.append(kwargs))
     )
 

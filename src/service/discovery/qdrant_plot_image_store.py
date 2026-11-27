@@ -10,7 +10,12 @@ from pydantic import BaseModel
 
 from src.config.config import register_settings_reload_hook
 
-from .qdrant_base import QdrantDenseVectorStoreBase, qdrant_models
+from .qdrant_base import (
+    QdrantDenseVectorStore,
+    normalize_cosine_score,
+    prepare_vector,
+    qdrant_models,
+)
 
 
 class PlotImageVectorRecord(BaseModel):
@@ -25,7 +30,7 @@ class PlotImageVectorSearchHit(BaseModel):
     score: float
 
 
-class QdrantPlotImageStore(QdrantDenseVectorStoreBase[PlotImageVectorSearchHit]):
+class QdrantPlotImageStore(QdrantDenseVectorStore):
     COLLECTION_NAME = "movie_plot_image_vectors_siglip2_v1"
     PAYLOAD_INDEX_FIELDS = ("movie_id",)
 
@@ -36,12 +41,12 @@ class QdrantPlotImageStore(QdrantDenseVectorStoreBase[PlotImageVectorSearchHit])
         points = [
             models.PointStruct(
                 id=int(item.plot_image_id),
-                vector=self._prepare_vector(item.vector),
+                vector=prepare_vector(item.vector),
                 payload={"movie_id": int(item.movie_id)},
             )
             for item in records
         ]
-        self._upsert_points(points, collection_name=self.collection_name)
+        self._conn.upsert_points(points, collection_name=self.collection_name)
 
     def delete_by_plot_image_ids(self, plot_image_ids: Sequence[int]) -> None:
         self.delete_by_ids(plot_image_ids)
@@ -51,7 +56,7 @@ class QdrantPlotImageStore(QdrantDenseVectorStoreBase[PlotImageVectorSearchHit])
         return PlotImageVectorSearchHit(
             plot_image_id=int(point.id),
             movie_id=int(payload["movie_id"]),
-            score=self._normalize_cosine_score(point.score),
+            score=normalize_cosine_score(point.score),
         )
 
 

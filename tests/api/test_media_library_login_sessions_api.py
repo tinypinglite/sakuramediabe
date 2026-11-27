@@ -13,9 +13,6 @@ from src.plugins.provider_protocol import (
     WebLoginCookieCapture,
 )
 from src.service.playback import media_library_login_service
-from src.service.playback.media_library_login_service import (
-    MediaLibraryLoginService,
-)
 
 
 def _auth_headers(client, account_user):
@@ -85,9 +82,9 @@ def _bundle(provider_key: str = "demo"):
 
 @pytest.fixture(autouse=True)
 def _clear_login_sessions():
-    MediaLibraryLoginService._sessions.clear()
+    media_library_login_service._SESSIONS.clear()
     yield
-    MediaLibraryLoginService._sessions.clear()
+    media_library_login_service._SESSIONS.clear()
 
 
 def test_provider_catalog_exposes_library_login(
@@ -188,7 +185,7 @@ def test_provider_login_session_rejects_provider_mismatch(
     ).json()
 
     with pytest.raises(ApiError) as error:
-        MediaLibraryLoginService.get_session(
+        media_library_login_service.get_login_session(
             session["id"],
             provider_key="other",
         )
@@ -340,7 +337,7 @@ def test_update_library_replaces_managed_credentials_with_login_session(
     assert stored.provider_config["session"] == "new"
     assert stored.provider_config["path"] == "/new"
     with pytest.raises(ApiError) as missing:
-        MediaLibraryLoginService.get_session(session["id"], provider_key="demo")
+        media_library_login_service.get_login_session(session["id"], provider_key="demo")
     assert (
         missing.value.code
         == "media_library_provider_login_session_not_found"

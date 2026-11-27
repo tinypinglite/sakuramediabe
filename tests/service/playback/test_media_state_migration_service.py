@@ -14,11 +14,7 @@ from src.model import (
     Movie,
 )
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
-from src.service.playback import media_service
-from src.service.playback.media_service import MediaService
-from src.service.playback.media_state_migration_service import (
-    MediaStateMigrationService,
-)
+from src.service.playback import media_service, media_state_migration_service
 
 
 def _movie(number: str = "STATE-001") -> Movie:
@@ -109,9 +105,9 @@ def test_resolve_target_prefers_bitrate_then_resolution_size_and_local(
         valid=False,
     )
 
-    assert MediaStateMigrationService.resolve_target_media(source).id == expected.id
+    assert media_state_migration_service.resolve_target_media(source).id == expected.id
     assert (
-        MediaStateMigrationService.resolve_target_media(
+        media_state_migration_service.resolve_target_media(
             source,
             excluded_media_ids=frozenset({expected.id}),
         ).file_name
@@ -141,7 +137,7 @@ def test_resolve_target_estimates_missing_bitrate_from_size_and_duration(
         duration_seconds=10,
     )
 
-    assert MediaStateMigrationService.resolve_target_media(source).id == expected.id
+    assert media_state_migration_service.resolve_target_media(source).id == expected.id
 
 
 def test_migrate_progress_creates_target_progress_and_maps_duration(
@@ -168,7 +164,7 @@ def test_migrate_progress_creates_target_progress_and_maps_duration(
         last_watched_at=watched_at,
     )
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
 
     target_progress = MediaProgress.get(MediaProgress.media == target.id)
     assert result.progress_migrated is True
@@ -197,14 +193,14 @@ def test_migrate_progress_keeps_newer_target_and_updates_older_target(
         last_watched_at=newer,
     )
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
     assert result.progress_migrated is False
     assert MediaProgress.get(MediaProgress.media == target.id).position_seconds == 70
 
     MediaProgress.update(last_watched_at=older - timedelta(hours=1)).where(
         MediaProgress.media == target.id
     ).execute()
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
     assert result.progress_migrated is True
     assert MediaProgress.get(MediaProgress.media == target.id).position_seconds == 40
 
@@ -220,16 +216,16 @@ def test_migrate_progress_ignores_zero_position(test_db):
         last_watched_at=datetime(2026, 1, 1),
     )
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
 
     assert result.progress_migrated is False
     assert MediaProgress.get_or_none(MediaProgress.media == target.id) is None
 
 
 def test_map_progress_position_clamps_to_target_duration():
-    assert MediaStateMigrationService._map_progress_position(100, 100, 50) == 50
-    assert MediaStateMigrationService._map_progress_position(100, 0, 50) == 50
-    assert MediaStateMigrationService._map_progress_position(100, 200, 0) == 100
+    assert media_state_migration_service.map_progress_position(100, 100, 50) == 50
+    assert media_state_migration_service.map_progress_position(100, 0, 50) == 50
+    assert media_state_migration_service.map_progress_position(100, 200, 0) == 100
 
 
 def test_migrate_points_moves_media_and_links_exact_target_thumbnail(
@@ -262,7 +258,7 @@ def test_migrate_points_moves_media_and_links_exact_target_thumbnail(
     collection = MomentCollection.create(name="saved")
     MomentCollectionItem.create(collection=collection, point=point, position=0)
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
 
     migrated = MediaPoint.get_by_id(point.id)
     assert result.points_migrated == 1
@@ -303,7 +299,7 @@ def test_migrate_points_merges_duplicate_offset_and_collection_memberships(
         position=0,
     )
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
 
     assert result.points_migrated == 0
     assert result.points_merged == 1
@@ -338,7 +334,7 @@ def test_migrate_points_keeps_out_of_range_point_on_source(test_db):
         offset_seconds=200,
     )
 
-    result = MediaStateMigrationService.migrate(source, target)
+    result = media_state_migration_service.migrate_media_state(source, target)
 
     assert result.points_migrated == 0
     assert result.points_skipped_out_of_range == 1
@@ -386,7 +382,7 @@ def test_delete_media_migrates_progress_and_points_to_best_remaining_version(
         offset_seconds=10,
     )
 
-    MediaService.delete_media(source.id)
+    media_service.delete_media(source.id)
 
     assert Media.get_or_none(Media.id == source.id) is None
     target_progress = MediaProgress.get(MediaProgress.media == target.id)
@@ -420,7 +416,7 @@ def test_delete_media_excludes_the_whole_batch_from_target_selection(
         last_watched_at=datetime(2026, 1, 3),
     )
 
-    MediaService.delete_media(
+    media_service.delete_media(
         source.id,
         migration_excluded_media_ids=frozenset({source.id, also_deleting.id}),
     )
@@ -454,7 +450,7 @@ def test_delete_media_does_not_migrate_when_every_version_is_in_the_batch(
         offset_seconds=10,
     )
 
-    MediaService.delete_media(
+    media_service.delete_media(
         source.id,
         migration_excluded_media_ids=frozenset({source.id, sibling.id}),
     )

@@ -4,7 +4,6 @@ from src.i18n.locale import LanguageState, reset_language_state, set_language_st
 from src.service.discovery import ranking_service
 from src.service.discovery.ranking_service import (
     RankingBoardDefinition,
-    RankingCatalogService,
     RankingSourceDefinition,
 )
 
@@ -33,12 +32,12 @@ def test_ranking_names_follow_current_language(monkeypatch):
     monkeypatch.setattr(ranking_service, "RANKING_SOURCES", {"demo": source})
 
     with _language("en"):
-        assert RankingCatalogService.list_sources()[0].name == "Demo source"
-        assert RankingCatalogService.list_boards("demo")[0].name == "Popular"
+        assert ranking_service.list_sources()[0].name == "Demo source"
+        assert ranking_service.list_boards("demo")[0].name == "Popular"
 
     with _language("zh-CN"):
-        assert RankingCatalogService.list_sources()[0].name == "演示来源"
-        assert RankingCatalogService.list_boards("demo")[0].name == "热播"
+        assert ranking_service.list_sources()[0].name == "演示来源"
+        assert ranking_service.list_boards("demo")[0].name == "热播"
 
 
 def test_ranking_definition_positional_arguments_keep_old_order():

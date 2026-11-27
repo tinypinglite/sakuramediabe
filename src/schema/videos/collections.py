@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
 from src.schema.catalog.actors import ImageResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import NonBlankStr, SchemaModel
 from src.schema.common.batch import MAX_BATCH_ITEMS
 from src.schema.videos.items import VideoItemListItemResource
 
@@ -44,31 +44,13 @@ class VideoCollectionItemResource(SchemaModel):
 
 
 class VideoCollectionCreateRequest(SchemaModel):
-    name: str = Field(min_length=1)
+    name: NonBlankStr
     description: str = ""
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("name cannot be blank")
-        return normalized
 
 
 class VideoCollectionUpdateRequest(SchemaModel):
-    name: str | None = None
+    name: NonBlankStr | None = None
     description: str | None = None
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("name cannot be blank")
-        return normalized
 
 
 class VideoCollectionSetVideosRequest(SchemaModel):

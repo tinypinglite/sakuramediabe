@@ -15,38 +15,36 @@ from src.service.playback.provider_helpers import (
 )
 
 
-class ProviderBrowseService:
-    @classmethod
-    def browse(cls, payload: ImportBrowseRequest) -> ImportBrowseResponse:
-        library = require_library(payload.library_id)
-        storage = storage_provider(library)
-        try:
-            page = storage.browse(
-                parent_ref=payload.parent_ref,
-                cursor=payload.cursor,
-                limit=payload.limit,
-            )
-        except ProviderOperationError as exc:
-            raise provider_error(exc) from exc
-        except Exception as exc:
-            raise ApiError(502, "provider_browse_failed", "媒体提供方浏览失败") from exc
-        if not isinstance(page, BrowsePage):
-            raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效浏览结果")
-        return ImportBrowseResponse(
-            library_id=library.id,
-            entries=[
-                ImportBrowseEntryResource(
-                    source_ref=entry.source_ref,
-                    name=entry.name,
-                    entry_type=entry.entry_type,
-                    size_bytes=entry.size_bytes,
-                    modified_at=entry.modified_at,
-                    is_video=(
-                        entry.entry_type == "file"
-                        and is_supported_video_file_name(entry.name)
-                    ),
-                )
-                for entry in page.entries
-            ],
-            next_cursor=page.next_cursor,
+def browse(payload: ImportBrowseRequest) -> ImportBrowseResponse:
+    library = require_library(payload.library_id)
+    storage = storage_provider(library)
+    try:
+        page = storage.browse(
+            parent_ref=payload.parent_ref,
+            cursor=payload.cursor,
+            limit=payload.limit,
         )
+    except ProviderOperationError as exc:
+        raise provider_error(exc) from exc
+    except Exception as exc:
+        raise ApiError(502, "provider_browse_failed", "媒体提供方浏览失败") from exc
+    if not isinstance(page, BrowsePage):
+        raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效浏览结果")
+    return ImportBrowseResponse(
+        library_id=library.id,
+        entries=[
+            ImportBrowseEntryResource(
+                source_ref=entry.source_ref,
+                name=entry.name,
+                entry_type=entry.entry_type,
+                size_bytes=entry.size_bytes,
+                modified_at=entry.modified_at,
+                is_video=(
+                    entry.entry_type == "file"
+                    and is_supported_video_file_name(entry.name)
+                ),
+            )
+            for entry in page.entries
+        ],
+        next_cursor=page.next_cursor,
+    )

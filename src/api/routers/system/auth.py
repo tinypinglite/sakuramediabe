@@ -7,7 +7,7 @@ from src.schema.system.auth import (
     TokenRefreshRequest,
     TokenResource,
 )
-from src.service.system.auth_service import AuthService
+from src.service.system import auth_service
 
 router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(db_deps)])
 
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(db_deps)
     status_code=status.HTTP_201_CREATED,
 )
 def create_access_token(payload: TokenCreateRequest, request: Request):
-    return AuthService.create_token_pair(
+    return auth_service.create_token_pair(
         username=payload.username,
         password=payload.password,
         client_ip=request.client.host if request.client else None,
@@ -36,7 +36,7 @@ def refresh_access_token(
     request: Request,
     current_user=Depends(get_current_user),
 ):
-    return AuthService.refresh_token_pair(
+    return auth_service.refresh_token_pair(
         refresh_token=payload.refresh_token,
         client_ip=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
@@ -45,7 +45,7 @@ def refresh_access_token(
 
 @router.post("/docs-token", include_in_schema=False)
 def docs_login(form_data: OAuth2PasswordRequestForm = Depends()):
-    token_resource = AuthService.create_token_pair(
+    token_resource = auth_service.create_token_pair(
         username=form_data.username,
         password=form_data.password,
     )

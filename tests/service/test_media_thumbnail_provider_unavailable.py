@@ -6,7 +6,7 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
     ProviderUnavailableError,
 )
-from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
+from src.service.playback import media_thumbnail_service
 
 
 def test_uninstalled_media_provider_defers_without_consuming_failure_attempt(
@@ -32,7 +32,7 @@ def test_uninstalled_media_provider_defers_without_consuming_failure_attempt(
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
     reporter = SimpleNamespace(emit=lambda **_kwargs: None)
 
-    result = MediaThumbnailTaskService.generate_pending_thumbnails(reporter=reporter)
+    result = media_thumbnail_service.generate_pending_thumbnails(reporter=reporter)
     media = Media.get_by_id(media.id)
 
     assert result["deferred_media"] == 1
@@ -71,7 +71,7 @@ def test_retryable_provider_unavailable_defers_without_consuming_failure_attempt
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
     reporter = SimpleNamespace(emit=lambda **_kwargs: None)
 
-    result = MediaThumbnailTaskService.generate_pending_thumbnails(reporter=reporter)
+    result = media_thumbnail_service.generate_pending_thumbnails(reporter=reporter)
     media = Media.get_by_id(media.id)
 
     assert result["deferred_media"] == 1

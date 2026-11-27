@@ -7,7 +7,6 @@ from src.plugins.provider_protocol import (
 )
 from src.schema.transfers.media_import import ImportBrowseRequest
 from src.service.transfers.imports import provider_browse_service
-from src.service.transfers.imports.provider_browse_service import ProviderBrowseService
 
 
 def test_browse_uses_host_video_extension_whitelist(monkeypatch) -> None:
@@ -32,6 +31,6 @@ def test_browse_uses_host_video_extension_whitelist(monkeypatch) -> None:
         lambda _library: storage,
     )
 
-    result = ProviderBrowseService.browse(ImportBrowseRequest(library_id=library.id))
+    result = provider_browse_service.browse(ImportBrowseRequest(library_id=library.id))
 
     assert [entry.is_video for entry in result.entries] == [True, False]

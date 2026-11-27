@@ -2,6 +2,7 @@ import pytest
 from qdrant_client import models
 from qdrant_client.http.exceptions import ResponseHandlingException
 
+from src.service.discovery import qdrant_base
 from src.service.discovery.qdrant_movie_similarity_store import (
     QdrantMovieSimilarityStore,
 )
@@ -72,12 +73,12 @@ def test_clear_uses_extended_timeout_for_real_qdrant_client(monkeypatch):
         requested_timeouts.append(timeout_seconds)
         return client
 
-    monkeypatch.setattr(store, "_create_client", _create_client)
+    monkeypatch.setattr(store._conn, "create_client", _create_client)
 
     store.clear()
 
-    assert requested_timeouts == [store.CLEAR_TIMEOUT_SECONDS]
-    assert client.deleted == [(store.collection_name, store.CLEAR_TIMEOUT_SECONDS)]
+    assert requested_timeouts == [qdrant_base.CLEAR_TIMEOUT_SECONDS]
+    assert client.deleted == [(store.collection_name, qdrant_base.CLEAR_TIMEOUT_SECONDS)]
     assert client.closed is True
 
 
@@ -87,7 +88,7 @@ def test_upsert_retries_response_handling_failure_with_fresh_client(monkeypatch)
     second_client = _RetryClient(fail=False)
     clients = iter((first_client, second_client))
     sleeps = []
-    monkeypatch.setattr(store, "_create_client", lambda _timeout: next(clients))
+    monkeypatch.setattr(store._conn, "create_client", lambda _timeout: next(clients))
     monkeypatch.setattr(
         "src.service.discovery.qdrant_base.time.sleep", sleeps.append
     )
@@ -104,11 +105,11 @@ def test_upsert_reraises_after_response_handling_retries_are_exhausted(monkeypat
     store = QdrantThumbnailStore()
     clients = [
         _RetryClient(fail=True)
-        for _ in range(len(store.UPSERT_RETRY_DELAYS_SECONDS) + 1)
+        for _ in range(len(qdrant_base.UPSERT_RETRY_DELAYS_SECONDS) + 1)
     ]
     client_iterator = iter(clients)
     sleeps = []
-    monkeypatch.setattr(store, "_create_client", lambda _timeout: next(client_iterator))
+    monkeypatch.setattr(store._conn, "create_client", lambda _timeout: next(client_iterator))
     monkeypatch.setattr(
         "src.service.discovery.qdrant_base.time.sleep", sleeps.append
     )
@@ -157,7 +158,7 @@ def test_similarity_store_upsert_retries_response_handling_failure(monkeypatch):
     second_client = _RetryClient(fail=False)
     clients = iter((first_client, second_client))
     sleeps = []
-    monkeypatch.setattr(store, "_create_client", lambda _timeout: next(clients))
+    monkeypatch.setattr(store._conn, "create_client", lambda _timeout: next(clients))
     monkeypatch.setattr("src.service.discovery.qdrant_base.time.sleep", sleeps.append)
 
     store.upsert_sparse_points("movie_metadata_similarity_v1_test", [(1, [2], [0.5])])

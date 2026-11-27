@@ -1,10 +1,10 @@
-"""Qdrant 向量存储公共基类：延迟导入依赖、客户端生命周期、写重试与稠密集合通用操作。"""
+"""Qdrant 向量存储公共组件：延迟导入依赖、连接生命周期、写重试与稠密集合操作。"""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
-from typing import Any, Generic, TypeVar
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from loguru import logger
 
@@ -15,7 +15,9 @@ QdrantClient: Any = None
 models: Any = None
 ResponseHandlingException: Any = ()
 
-HitT = TypeVar("HitT")
+CLIENT_TIMEOUT_SECONDS = 30
+CLEAR_TIMEOUT_SECONDS = 300
+UPSERT_RETRY_DELAYS_SECONDS = (3, 10, 20, 60, 60)
 
 
 def load_qdrant_module() -> None:
@@ -42,12 +44,8 @@ def qdrant_models() -> Any:
     return models
 
 
-class QdrantStoreBase:
-    """共享 Qdrant 客户端连接管理与 transient 断连重试。"""
-
-    CLIENT_TIMEOUT_SECONDS = 30
-    UPSERT_RETRY_DELAYS_SECONDS = (3, 10, 20, 60, 60)
-    _dependency_error_cls: type[Exception] = RuntimeError
+class QdrantConnection:
+    """管理 Qdrant 客户端连接生命周期与瞬时断连重试。"""
 
     def __init__(
         self,
@@ -55,26 +53,31 @@ class QdrantStoreBase:
         url: str | None = None,
         api_key: str | None = None,
         client: Any | None = None,
+        dependency_error_cls: type[Exception] = RuntimeError,
+        enabled_check: Callable[[], None] | None = None,
     ) -> None:
         load_qdrant_module()
         self.url = (url or settings.qdrant.url).rstrip("/")
         self.api_key = api_key if api_key is not None else settings.qdrant.api_key
         self._client = client
         self._client_was_injected = client is not None
+        self._dependency_error_cls = dependency_error_cls
+        self._enabled_check = enabled_check
 
-    def _ensure_enabled(self) -> None:
-        return None
+    @property
+    def client_was_injected(self) -> bool:
+        return self._client_was_injected
 
-    @classmethod
-    def _ensure_dependency(cls) -> None:
+    def ensure_dependency(self) -> None:
         if QdrantClient is None or models is None:
-            raise cls._dependency_error_cls(
+            raise self._dependency_error_cls(
                 "qdrant-client is not installed. Please run `uv sync` first."
             )
 
-    def _create_client(self, timeout_seconds: int):
-        self._ensure_enabled()
-        self._ensure_dependency()
+    def create_client(self, timeout_seconds: int):
+        if self._enabled_check is not None:
+            self._enabled_check()
+        self.ensure_dependency()
         return QdrantClient(
             url=self.url,
             api_key=(self.api_key or None),
@@ -82,75 +85,80 @@ class QdrantStoreBase:
             trust_env=False,
         )
 
-    def _get_client(self):
+    def get_client(self):
         if self._client is None:
-            self._client = self._create_client(self.CLIENT_TIMEOUT_SECONDS)
+            self._client = self.create_client(CLIENT_TIMEOUT_SECONDS)
         return self._client
 
-    def _discard_client(self) -> None:
+    def discard_client(self) -> None:
         if self._client_was_injected:
             return
         client, self._client = self._client, None
         if client is not None:
             client.close()
 
-    def _upsert_points(
+    def upsert_points(
         self,
         points: Sequence[Any],
         *,
         collection_name: str,
     ) -> None:
-        for retry_index in range(len(self.UPSERT_RETRY_DELAYS_SECONDS) + 1):
+        for retry_index in range(len(UPSERT_RETRY_DELAYS_SECONDS) + 1):
             try:
-                self._get_client().upsert(
+                self.get_client().upsert(
                     collection_name=collection_name,
                     points=points,
                     wait=True,
                 )
                 return
             except ResponseHandlingException as exc:
-                self._discard_client()
-                if retry_index == len(self.UPSERT_RETRY_DELAYS_SECONDS):
+                self.discard_client()
+                if retry_index == len(UPSERT_RETRY_DELAYS_SECONDS):
                     raise
-                delay_seconds = self.UPSERT_RETRY_DELAYS_SECONDS[retry_index]
+                delay_seconds = UPSERT_RETRY_DELAYS_SECONDS[retry_index]
                 logger.warning(
                     "Retrying Qdrant upsert after connection failure collection={} retry={}/{} delay_seconds={} detail={}",
                     collection_name,
                     retry_index + 1,
-                    len(self.UPSERT_RETRY_DELAYS_SECONDS),
+                    len(UPSERT_RETRY_DELAYS_SECONDS),
                     delay_seconds,
                     exc,
                 )
                 time.sleep(delay_seconds)
 
-    def _collection_exists(
+    def collection_exists(
         self,
         collection_name: str,
         client: Any | None = None,
     ) -> bool:
-        client = client if client is not None else self._get_client()
-        collection_exists = getattr(client, "collection_exists", None)
-        if callable(collection_exists):
-            return bool(collection_exists(collection_name))
-        try:
-            client.get_collection(collection_name)
-            return True
-        except Exception:
-            return False
-
-    @staticmethod
-    def _enum_value(value: Any) -> str | None:
-        if value is None:
-            return None
-        return str(getattr(value, "value", value))
+        target = client if client is not None else self.get_client()
+        return bool(target.collection_exists(collection_name))
 
 
-class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
+def _ensure_image_search_enabled() -> None:
+    if not image_search_enabled():
+        raise RuntimeError("图片与文字搜图未启用")
+
+
+def prepare_vector(vector: Sequence[float]) -> list[float]:
+    return [float(item) for item in vector]
+
+
+def normalize_cosine_score(raw_score: Any) -> float:
+    return max(0.0, min(1.0, (float(raw_score or 0.0) + 1.0) / 2.0))
+
+
+def _enum_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
+
+
+class QdrantDenseVectorStore:
     """图搜稠密向量集合基类（缩略图 / 剧情图共享建表、配置升级、索引与检索）。"""
 
     COLLECTION_NAME: str = ""
     PAYLOAD_INDEX_FIELDS: tuple[str, ...] = ()
-    CLEAR_TIMEOUT_SECONDS = 300
     HNSW_M = 16
     HNSW_EF_CONSTRUCT = 128
     HNSW_EF_SEARCH = 128
@@ -167,21 +175,24 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
         api_key: str | None = None,
         client: Any | None = None,
     ) -> None:
-        super().__init__(url=url, api_key=api_key, client=client)
+        self._conn = QdrantConnection(
+            url=url,
+            api_key=api_key,
+            client=client,
+            enabled_check=_ensure_image_search_enabled,
+        )
+        self.url = self._conn.url
+        self.api_key = self._conn.api_key
         self.collection_name = self.COLLECTION_NAME
 
-    def _ensure_enabled(self) -> None:
-        if not image_search_enabled():
-            raise RuntimeError("图片与文字搜图未启用")
-
     def _has_collection(self, client: Any | None = None) -> bool:
-        return self._collection_exists(self.collection_name, client=client)
+        return self._conn.collection_exists(self.collection_name, client=client)
 
     def ensure_table(self, vector_size: int) -> None:
         if vector_size <= 0:
             raise ValueError("vector_size must be positive")
-        self._ensure_dependency()
-        client = self._get_client()
+        self._conn.ensure_dependency()
+        client = self._conn.get_client()
         if self._has_collection():
             self._validate_collection(vector_size)
             # 历史部署可能没设线程/阈值参数，走升级路径把配置对齐到当前期望值。
@@ -210,7 +221,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
         )
 
     def _validate_collection(self, expected_size: int) -> None:
-        info = self._get_client().get_collection(self.collection_name)
+        info = self._conn.get_client().get_collection(self.collection_name)
         vector_params = self._get_vector_params(info)
         if vector_params is None:
             return
@@ -235,7 +246,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
 
     def _apply_runtime_config(self) -> None:
         """把现有集合的 optimizer / hnsw 关键参数对齐到当前期望值（仅影响未来 rebuild）。"""
-        client = self._get_client()
+        client = self._conn.get_client()
         try:
             info = client.get_collection(self.collection_name)
         except Exception as exc:
@@ -303,7 +314,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
     def ensure_scalar_indices(self) -> None:
         if not self._has_collection():
             return
-        client = self._get_client()
+        client = self._conn.get_client()
         for field_name in self.PAYLOAD_INDEX_FIELDS:
             try:
                 client.create_payload_index(
@@ -337,7 +348,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
         try:
             if not self._has_collection():
                 return status
-            info = self._get_client().get_collection(self.collection_name)
+            info = self._conn.get_client().get_collection(self.collection_name)
             vector_params = self._get_vector_params(info)
             status.update(
                 {
@@ -349,11 +360,11 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
                         else None
                     ),
                     "vector_dtype": (
-                        self._enum_value(getattr(vector_params, "datatype", None))
+                        _enum_value(getattr(vector_params, "datatype", None))
                         if vector_params
                         else None
                     ),
-                    "collection_status": self._enum_value(getattr(info, "status", None)),
+                    "collection_status": _enum_value(getattr(info, "status", None)),
                 }
             )
             return status
@@ -362,37 +373,29 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
             status["error"] = str(exc)
             return status
 
-    @staticmethod
-    def _prepare_vector(vector: Sequence[float]) -> list[float]:
-        return [float(item) for item in vector]
-
-    @staticmethod
-    def _normalize_cosine_score(raw_score: Any) -> float:
-        return max(0.0, min(1.0, (float(raw_score or 0.0) + 1.0) / 2.0))
-
     def delete_by_ids(self, record_ids: Sequence[int]) -> None:
         if not record_ids or not self._has_collection():
             return
         unique_ids = [int(item) for item in dict.fromkeys(record_ids)]
-        self._get_client().delete(
+        self._conn.get_client().delete(
             collection_name=self.collection_name,
             points_selector=models.PointIdsList(points=unique_ids),
             wait=True,
         )
 
     def clear(self) -> None:
-        if self._client_was_injected:
-            client = self._get_client()
+        if self._conn.client_was_injected:
+            client = self._conn.get_client()
             if self._has_collection(client):
                 client.delete_collection(collection_name=self.collection_name)
             return
 
-        client = self._create_client(self.CLEAR_TIMEOUT_SECONDS)
+        client = self._conn.create_client(CLEAR_TIMEOUT_SECONDS)
         try:
             if self._has_collection(client):
                 client.delete_collection(
                     collection_name=self.collection_name,
-                    timeout=self.CLEAR_TIMEOUT_SECONDS,
+                    timeout=CLEAR_TIMEOUT_SECONDS,
                 )
         finally:
             client.close()
@@ -416,7 +419,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
             return None
         return models.Filter(must=must or None, must_not=must_not or None)
 
-    def _parse_hit(self, point: Any) -> HitT:
+    def _parse_hit(self, point: Any):
         raise NotImplementedError
 
     def search(
@@ -426,7 +429,7 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
         offset: int = 0,
         movie_ids: Sequence[int] | None = None,
         exclude_movie_ids: Sequence[int] | None = None,
-    ) -> list[HitT]:
+    ) -> list:
         if limit <= 0:
             raise ValueError("limit must be positive")
         if offset < 0:
@@ -434,9 +437,9 @@ class QdrantDenseVectorStoreBase(QdrantStoreBase, Generic[HitT]):
         try:
             if not self._has_collection():
                 return []
-            result = self._get_client().query_points(
+            result = self._conn.get_client().query_points(
                 collection_name=self.collection_name,
-                query=self._prepare_vector(query_vector),
+                query=prepare_vector(query_vector),
                 limit=int(limit),
                 offset=int(offset),
                 query_filter=self._build_filter(

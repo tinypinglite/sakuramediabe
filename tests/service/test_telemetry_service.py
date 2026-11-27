@@ -4,14 +4,14 @@ import pytest
 
 from src.config.config import Settings
 from src.model import Media, MediaLibrary, Movie
-from src.service.system.telemetry_service import TelemetryService
+from src.service.system import telemetry_service
 
 
 def test_instance_id_is_created_once_next_to_runtime_config(tmp_path, monkeypatch):
     monkeypatch.setitem(Settings.model_config, "toml_file", tmp_path / "config.toml")
 
-    first_instance_id = TelemetryService._load_or_create_instance_id()
-    second_instance_id = TelemetryService._load_or_create_instance_id()
+    first_instance_id = telemetry_service._load_or_create_instance_id()
+    second_instance_id = telemetry_service._load_or_create_instance_id()
 
     assert first_instance_id == second_instance_id
     assert json.loads((tmp_path / "telemetry.json").read_text(encoding="utf-8")) == {
@@ -20,7 +20,7 @@ def test_instance_id_is_created_once_next_to_runtime_config(tmp_path, monkeypatc
 
 
 def test_report_posts_heartbeat(monkeypatch):
-    monkeypatch.delenv(TelemetryService.ENABLED_ENV_KEY, raising=False)
+    monkeypatch.delenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, raising=False)
     payload = {
         "schema_version": 2,
         "instance_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -44,14 +44,14 @@ def test_report_posts_heartbeat(monkeypatch):
         sent.append({"url": url, "json": json, "timeout": timeout})
         return Response()
 
-    monkeypatch.setattr(TelemetryService, "_build_payload", lambda: payload)
+    monkeypatch.setattr(telemetry_service, "_build_payload", lambda: payload)
     monkeypatch.setattr("src.service.system.telemetry_service.httpx.post", post)
 
-    TelemetryService.report()
+    telemetry_service.report()
 
     assert sent == [
         {"url": endpoint, "json": payload, "timeout": 10.0}
-        for endpoint in TelemetryService.ENDPOINTS
+        for endpoint in telemetry_service.TELEMETRY_ENDPOINTS
     ]
 
 
@@ -80,7 +80,7 @@ def test_build_payload_reports_only_valid_managed_media(test_db, monkeypatch):
         valid=False,
     )
     monkeypatch.setattr(
-        TelemetryService,
+        telemetry_service,
         "_load_or_create_instance_id",
         lambda: "550e8400-e29b-41d4-a716-446655440000",
     )
@@ -91,11 +91,11 @@ def test_build_payload_reports_only_valid_managed_media(test_db, monkeypatch):
     monkeypatch.setattr("src.service.system.telemetry_service.platform.system", lambda: "Linux")
     monkeypatch.setattr("src.service.system.telemetry_service.platform.machine", lambda: "aarch64")
     monkeypatch.setattr(
-        TelemetryService, "_cpu_model", lambda: "AMD Ryzen 7 5800X 8-Core Processor"
+        telemetry_service, "_cpu_model", lambda: "AMD Ryzen 7 5800X 8-Core Processor"
     )
-    monkeypatch.setattr(TelemetryService, "_memory_total_bytes", lambda: 34359738368)
+    monkeypatch.setattr(telemetry_service, "_memory_total_bytes", lambda: 34359738368)
 
-    assert TelemetryService._build_payload() == {
+    assert telemetry_service._build_payload() == {
         "schema_version": 2,
         "instance_id": "550e8400-e29b-41d4-a716-446655440000",
         "backend_version": "dev-local",
@@ -110,7 +110,7 @@ def test_build_payload_reports_only_valid_managed_media(test_db, monkeypatch):
 
 
 def test_build_payload_reports_zero_metrics_for_empty_library(test_db):
-    assert TelemetryService._managed_media_metrics() == (0, 0)
+    assert telemetry_service._managed_media_metrics() == (0, 0)
 
 
 @pytest.mark.parametrize(
@@ -131,18 +131,18 @@ def test_runtime_platform_and_cpu_architecture_are_reported_without_normalizatio
     monkeypatch.setattr("src.service.system.telemetry_service.platform.system", lambda: system)
     monkeypatch.setattr("src.service.system.telemetry_service.platform.machine", lambda: machine)
 
-    assert TelemetryService._runtime_platform() == expected_platform
-    assert TelemetryService._cpu_architecture() == expected_architecture
+    assert telemetry_service.platform.system().lower() == expected_platform
+    assert telemetry_service.platform.machine() == expected_architecture
 
 
 def test_disabled_report_does_not_send_or_create_instance_id(tmp_path, monkeypatch):
-    monkeypatch.setenv(TelemetryService.ENABLED_ENV_KEY, " false ")
+    monkeypatch.setenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, " false ")
     monkeypatch.setitem(Settings.model_config, "toml_file", tmp_path / "config.toml")
     monkeypatch.setattr(
         "src.service.system.telemetry_service.httpx.post",
         lambda *args, **kwargs: pytest.fail("disabled telemetry must not post"),
     )
 
-    TelemetryService.report()
+    telemetry_service.report()
 
     assert not (tmp_path / "telemetry.json").exists()

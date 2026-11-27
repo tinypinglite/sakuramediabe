@@ -9,8 +9,8 @@ from src.plugins.extensions.stats import (
     PluginMovieStatsSource,
     validate_stats_snapshot,
 )
+from src.service.catalog import movie_stats_sync_service
 from src.service.catalog.movie_stats_source_service import MovieStatsSourceService
-from src.service.catalog.movie_stats_sync_service import MovieStatsSyncService
 
 
 class _Reporter:
@@ -90,7 +90,7 @@ def test_stats_sync_writes_bound_source_snapshot(test_db, monkeypatch):
     )
     reporter = _Reporter()
 
-    result = MovieStatsSyncService.run(reporter=reporter)
+    result = movie_stats_sync_service.run(reporter=reporter)
 
     assert result["status"] == "ok"
     assert result["candidate_movies"] == 1
@@ -119,7 +119,7 @@ def test_stats_sync_rechecks_rows_with_stale_heat_version(test_db, monkeypatch):
         result=PluginMovieStatsSnapshot(values={"score": 4.8}, heat=4567),
     )
 
-    result = MovieStatsSyncService.run(reporter=_Reporter())
+    result = movie_stats_sync_service.run(reporter=_Reporter())
 
     assert result["candidate_movies"] == 1
     stored = Movie.get_by_id(movie.id)
@@ -139,7 +139,7 @@ def test_stats_sync_initializes_unsynced_old_movies(test_db, monkeypatch):
         result=PluginMovieStatsSnapshot(values={"score": 4.8}, heat=4567),
     )
 
-    result = MovieStatsSyncService.run(reporter=_Reporter())
+    result = movie_stats_sync_service.run(reporter=_Reporter())
 
     assert result["candidate_movies"] == 1
     stored = Movie.get_by_id(movie.id)
@@ -163,7 +163,7 @@ def test_stats_sync_refreshes_old_movies_periodically(test_db, monkeypatch):
         result=PluginMovieStatsSnapshot(values={"score": 4.8}, heat=4567),
     )
 
-    result = MovieStatsSyncService.run(reporter=_Reporter())
+    result = movie_stats_sync_service.run(reporter=_Reporter())
 
     assert result["candidate_movies"] == 1
     stored = Movie.get_by_id(movie.id)
@@ -174,7 +174,7 @@ def test_stats_sync_refreshes_old_movies_periodically(test_db, monkeypatch):
 def test_stats_sync_skips_when_no_source_bound(test_db, monkeypatch):
     monkeypatch.setattr(settings.plugins, "stats_source", None)
 
-    result = MovieStatsSyncService.run(reporter=_Reporter())
+    result = movie_stats_sync_service.run(reporter=_Reporter())
 
     assert result["status"] == "skipped"
     assert result["reason"] == "stats_source_unavailable"

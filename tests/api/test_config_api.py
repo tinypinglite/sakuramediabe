@@ -10,7 +10,7 @@ from src.config.config import (
     settings,
     update_settings,
 )
-from src.service.system.config_service import ConfigService
+from src.service.system import config_service
 
 
 def _login(client, username: str, password: str) -> str:
@@ -60,10 +60,10 @@ def test_config_updates_merge_from_disk_and_survive_plugin_updates(tmp_path, mon
     monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
 
     try:
-        ConfigService.update_config(
+        config_service.update_config(
             {"media": {"allowed_min_video_file_size": 1}}
         )
-        ConfigService.update_config(
+        config_service.update_config(
             {
                 "scheduler": {
                     "movie_stats_sync_cron": "0 6 * * *",
@@ -85,7 +85,7 @@ def test_config_updates_merge_from_disk_and_survive_plugin_updates(tmp_path, mon
         assert persisted["scheduler"]["movie_stats_sync_cron"] == "0 6 * * *"
         assert persisted["plugins"]["settings"] == {"demo_plugin": {"enabled": True}}
 
-        ConfigService.update_config({"media": {"allowed_min_video_file_size": 2}})
+        config_service.update_config({"media": {"allowed_min_video_file_size": 2}})
         persisted = toml.load(config_path)
         assert persisted["media"]["allowed_min_video_file_size"] == 2
         assert persisted["plugins"]["settings"] == {"demo_plugin": {"enabled": True}}

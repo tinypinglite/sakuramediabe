@@ -24,7 +24,7 @@ def test_thumbnail_store_disables_environment_proxy(monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", True)
     monkeypatch.setattr(settings.image_search, "enabled", True)
 
-    client = store._create_client(7)
+    client = store._conn.create_client(7)
 
     assert client.kwargs == {
         "url": "http://qdrant:6333",
@@ -45,11 +45,11 @@ def test_movie_similarity_store_disables_environment_proxy(monkeypatch):
         _CapturingQdrantClient,
     )
 
-    client = store._get_client()
+    client = store._conn.get_client()
 
     assert client.kwargs == {
         "url": "http://qdrant:6333",
         "api_key": "secret",
-        "timeout": store.CLIENT_TIMEOUT_SECONDS,
+        "timeout": qdrant_base.CLIENT_TIMEOUT_SECONDS,
         "trust_env": False,
     }

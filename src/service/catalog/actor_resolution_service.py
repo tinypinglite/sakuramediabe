@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from contextlib import nullcontext
 from threading import RLock
 
 from loguru import logger
@@ -16,7 +17,7 @@ from src.model.catalog.actors import (
 )
 from src.plugins.extensions.metadata import PluginMetadataActor
 from src.service.catalog.movie_image_service import MovieImageService
-from src.service.catalog.ownership_gateway import ActorOwnershipGateway
+from src.service.catalog.ownership_gateway import update_actor_host_source
 
 
 def _normalize_actor_name(value: str) -> str:
@@ -131,113 +132,111 @@ class ActorLookupIndex:
         bucket[:] = [actor for actor in bucket if actor.id != actor_id]
 
 
-class ActorResolutionService:
-    @classmethod
-    def resolve_movie_actors(
-        cls,
-        actors: list[PluginMetadataActor],
-        *,
-        image_service: MovieImageService | None = None,
-        lookup: ActorLookupIndex | None = None,
-    ) -> list[Actor]:
-        resolved: list[Actor] = []
-        seen_ids: set[int] = set()
-        owns_service = image_service is None
-        service = image_service or MovieImageService()
-        lookup = lookup or ActorLookupIndex.load()
-        try:
-            for plugin_actor in actors:
-                names = [plugin_actor.name, *plugin_actor.alias_names]
-                with lookup.lock:
-                    actor = lookup.find_existing(names)
-                    if actor is None:
-                        actor = Actor.create(
-                            name=plugin_actor.name,
-                            alias_name=merge_actor_alias_name(
-                                plugin_actor.name,
-                                plugin_actor.alias_names,
-                                "",
-                            ),
-                            gender=plugin_actor.gender,
-                        )
-                    else:
-                        cls._merge_aliases(
-                            actor, plugin_actor.name, plugin_actor.alias_names
-                        )
-                        cls._fill_unknown_gender(actor, plugin_actor.gender)
-                    lookup.add_or_refresh(actor)
-                cls.ensure_avatar(actor, names, image_service=service)
-                if actor.id not in seen_ids:
-                    seen_ids.add(actor.id)
-                    resolved.append(actor)
-        finally:
-            if owns_service:
-                service.close()
-        return resolved
+def resolve_movie_actors(
+    actors: list[PluginMetadataActor],
+    *,
+    image_service: MovieImageService | None = None,
+    lookup: ActorLookupIndex | None = None,
+) -> list[Actor]:
+    resolved: list[Actor] = []
+    seen_ids: set[int] = set()
+    lookup = lookup or ActorLookupIndex.load()
+    service_ctx = (
+        nullcontext(image_service)
+        if image_service is not None
+        else MovieImageService()
+    )
+    with service_ctx as service:
+        for plugin_actor in actors:
+            names = [plugin_actor.name, *plugin_actor.alias_names]
+            with lookup.lock:
+                actor = lookup.find_existing(names)
+                if actor is None:
+                    actor = Actor.create(
+                        name=plugin_actor.name,
+                        alias_name=merge_actor_alias_name(
+                            plugin_actor.name,
+                            plugin_actor.alias_names,
+                            "",
+                        ),
+                        gender=plugin_actor.gender,
+                    )
+                else:
+                    _merge_aliases(
+                        actor, plugin_actor.name, plugin_actor.alias_names
+                    )
+                    _fill_unknown_gender(actor, plugin_actor.gender)
+                lookup.add_or_refresh(actor)
+            ensure_avatar(actor, names, image_service=service)
+            if actor.id not in seen_ids:
+                seen_ids.add(actor.id)
+                resolved.append(actor)
+    return resolved
 
-    @staticmethod
-    def _fill_unknown_gender(actor: Actor, gender: int) -> None:
-        """只补齐未知性别；人工归属由受控写入层保护，已有性别不覆盖。"""
-        if actor.gender != 0 or gender not in {1, 2}:
-            return
-        if ActorOwnershipGateway.update_host_source(actor.id, {"gender": gender}):
-            actor.gender = gender
 
-    @classmethod
-    def import_gfriends_candidate(
-        cls,
-        candidate_id: str,
-        *,
-        directory: GfriendsActorImageResolver | None = None,
-        image_service: MovieImageService | None = None,
-    ) -> Actor:
-        directory = directory or get_gfriends_directory()
-        candidate = directory.candidate(candidate_id)
-        if candidate is None:
-            raise ValueError("GFriends 候选无效或已过期")
-        names = [candidate.name, *candidate.alias_names]
-        actor = cls.find_existing(names)
-        if actor is None:
-            actor = Actor.create(
-                name=candidate.name,
-                alias_name=merge_actor_alias_name(
-                    candidate.name,
-                    list(candidate.alias_names),
-                    "",
-                ),
-                gender=1,
-            )
-        else:
-            cls._merge_aliases(actor, candidate.name, list(candidate.alias_names))
-        cls.ensure_avatar(actor, names, image_service=image_service)
-        return Actor.get_by_id(actor.id)
+def _fill_unknown_gender(actor: Actor, gender: int) -> None:
+    """只补齐未知性别；人工归属由受控写入层保护，已有性别不覆盖。"""
+    if actor.gender != 0 or gender not in {1, 2}:
+        return
+    if update_actor_host_source(actor.id, {"gender": gender}):
+        actor.gender = gender
 
-    @classmethod
-    def find_existing(
-        cls,
-        names: list[str],
-        *,
-        lookup: ActorLookupIndex | None = None,
-    ) -> Actor | None:
-        index = lookup or ActorLookupIndex.load()
-        return index.find_existing(names)
 
-    @classmethod
-    def ensure_avatar(
-        cls,
-        actor: Actor,
-        names: list[str],
-        *,
-        image_service: MovieImageService | None = None,
-    ) -> None:
-        if actor.profile_image_id is not None or actor.profile_image_override_id is not None:
-            return
-        avatar_url = get_gfriends_directory().resolve(names)
-        if not avatar_url:
-            return
-        service = image_service or MovieImageService()
-        owns_service = image_service is None
-        try:
+def import_gfriends_candidate(
+    candidate_id: str,
+    *,
+    directory: GfriendsActorImageResolver | None = None,
+    image_service: MovieImageService | None = None,
+) -> Actor:
+    directory = directory or get_gfriends_directory()
+    candidate = directory.candidate(candidate_id)
+    if candidate is None:
+        raise ValueError("GFriends 候选无效或已过期")
+    names = [candidate.name, *candidate.alias_names]
+    actor = find_existing(names)
+    if actor is None:
+        actor = Actor.create(
+            name=candidate.name,
+            alias_name=merge_actor_alias_name(
+                candidate.name,
+                list(candidate.alias_names),
+                "",
+            ),
+            gender=1,
+        )
+    else:
+        _merge_aliases(actor, candidate.name, list(candidate.alias_names))
+    ensure_avatar(actor, names, image_service=image_service)
+    return Actor.get_by_id(actor.id)
+
+
+def find_existing(
+    names: list[str],
+    *,
+    lookup: ActorLookupIndex | None = None,
+) -> Actor | None:
+    index = lookup or ActorLookupIndex.load()
+    return index.find_existing(names)
+
+
+def ensure_avatar(
+    actor: Actor,
+    names: list[str],
+    *,
+    image_service: MovieImageService | None = None,
+) -> None:
+    if actor.profile_image_id is not None or actor.profile_image_override_id is not None:
+        return
+    avatar_url = get_gfriends_directory().resolve(names)
+    if not avatar_url:
+        return
+    service_ctx = (
+        nullcontext(image_service)
+        if image_service is not None
+        else MovieImageService()
+    )
+    try:
+        with service_ctx as service:
             image = service.persist_image(
                 owner_type="actor",
                 owner_key=str(actor.id),
@@ -247,34 +246,26 @@ class ActorResolutionService:
                 return
             actor.profile_image = image
             actor.save(only=[Actor.profile_image])
-        except Exception as exc:
-            logger.warning(
-                "GFriends actor avatar download failed actor_id={} detail={}",
-                actor.id,
-                exc,
-            )
-        finally:
-            if owns_service:
-                service.close()
-
-    @classmethod
-    def _merge_aliases(
-        cls,
-        actor: Actor,
-        primary_name: str,
-        alias_names: list[str],
-    ) -> None:
-        if (actor.field_owners or {}).get("alias_name") == "host:manual":
-            return
-        merged = merge_actor_alias_name(
-            actor.name,
-            [primary_name, *alias_names],
-            actor.alias_name,
+    except Exception as exc:
+        logger.warning(
+            "GFriends actor avatar download failed actor_id={} detail={}",
+            actor.id,
+            exc,
         )
-        if merged != actor.alias_name:
-            actor.alias_name = merged
-            actor.save(only=[Actor.alias_name])
 
-    @staticmethod
-    def _normalize_name(value: str) -> str:
-        return _normalize_actor_name(value)
+
+def _merge_aliases(
+    actor: Actor,
+    primary_name: str,
+    alias_names: list[str],
+) -> None:
+    if (actor.field_owners or {}).get("alias_name") == "host:manual":
+        return
+    merged = merge_actor_alias_name(
+        actor.name,
+        [primary_name, *alias_names],
+        actor.alias_name,
+    )
+    if merged != actor.alias_name:
+        actor.alias_name = merged
+        actor.save(only=[Actor.alias_name])

@@ -17,7 +17,7 @@ from src.schema.catalog.actors import (
 )
 from src.schema.catalog.movies import TagListItemResource
 from src.schema.common.pagination import PageResponse
-from src.service.catalog import ActorMergeService, ActorService
+from src.service.catalog import actor_merge_service, actor_service
 
 router = APIRouter(
     prefix="/actors",
@@ -54,7 +54,7 @@ def list_actors(
     page: int = 1,
     page_size: int = 20,
 ):
-    return ActorService.list_actors(
+    return actor_service.list_actors(
         gender=gender,
         subscription_status=subscription_status,
         age_min=age_min,
@@ -78,7 +78,7 @@ def list_actors(
 )
 def create_local_actor(payload: ActorCreateRequest):
     """创建本地女优。"""
-    return ActorService.create_local_actor(payload)
+    return actor_service.create_local_actor(payload)
 
 
 @router.get(
@@ -90,7 +90,7 @@ def get_actor_filter_options(
     gender: ActorListGender = ActorListGender.ALL,
     subscription_status: ActorListSubscriptionStatus = ActorListSubscriptionStatus.ALL,
 ):
-    return ActorService.get_filter_options(
+    return actor_service.get_filter_options(
         gender=gender, subscription_status=subscription_status
     )
 
@@ -103,7 +103,7 @@ def search_gfriends_actors(
     query: str = Query(min_length=1, max_length=255),
     limit: int = Query(default=20, ge=1, le=50),
 ):
-    return ActorService.search_gfriends(query, limit=limit)
+    return actor_service.search_gfriends(query, limit=limit)
 
 
 @router.post(
@@ -112,20 +112,20 @@ def search_gfriends_actors(
     response_model_by_alias=False,
 )
 def import_gfriends_actor(payload: GfriendsActorImportRequest):
-    return ActorService.import_gfriends_candidate(payload)
+    return actor_service.import_gfriends_candidate(payload)
 
 
 @router.get(
     "/{actor_id}", response_model=ActorDetailResource, response_model_by_alias=False
 )
 def get_actor(actor_id: int):
-    return ActorService.get_actor_detail(actor_id)
+    return actor_service.get_actor_detail(actor_id)
 
 
 @router.delete("/{actor_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_local_actor(actor_id: int):
     """删除用户自建女优；仍被影片引用或作为合并目标时拒绝。"""
-    ActorService.delete_local_actor(actor_id)
+    actor_service.delete_local_actor(actor_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -133,7 +133,7 @@ def delete_local_actor(actor_id: int):
     "/{actor_id}", response_model=ActorDetailResource, response_model_by_alias=False
 )
 def update_actor(actor_id: int, payload: ActorUpdateRequest):
-    return ActorService.update_profile(actor_id, payload)
+    return actor_service.update_profile(actor_id, payload)
 
 
 @router.post(
@@ -142,7 +142,7 @@ def update_actor(actor_id: int, payload: ActorUpdateRequest):
     response_model_by_alias=False,
 )
 def merge_actor(actor_id: int, payload: ActorMergeRequest):
-    return ActorMergeService.merge_actors(actor_id, payload.source_actor_ids)
+    return actor_merge_service.merge_actors(actor_id, payload.source_actor_ids)
 
 
 @router.put(
@@ -155,7 +155,7 @@ async def upload_actor_profile_image(
     file: UploadFile = File(...),
 ):
     content = await file.read()
-    return ActorService.upload_profile_image(
+    return actor_service.upload_profile_image(
         actor_id,
         content=content,
         content_type=file.content_type,
@@ -168,18 +168,18 @@ async def upload_actor_profile_image(
     response_model_by_alias=False,
 )
 def clear_actor_profile_image(actor_id: int):
-    return ActorService.clear_profile_image(actor_id)
+    return actor_service.clear_profile_image(actor_id)
 
 
 @router.put("/{actor_id}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def subscribe_actor(actor_id: int):
-    ActorService.set_subscription(actor_id, True)
+    actor_service.set_subscription(actor_id, True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/{actor_id}/subscription", status_code=status.HTTP_204_NO_CONTENT)
 def unsubscribe_actor(actor_id: int):
-    ActorService.set_subscription(actor_id, False)
+    actor_service.set_subscription(actor_id, False)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -187,7 +187,7 @@ def unsubscribe_actor(actor_id: int):
     "/{actor_id}/movie-ids", response_model=list[int], response_model_by_alias=False
 )
 def get_actor_movie_ids(actor_id: int):
-    return ActorService.get_actor_movie_ids(actor_id)
+    return actor_service.get_actor_movie_ids(actor_id)
 
 
 @router.get(
@@ -196,7 +196,7 @@ def get_actor_movie_ids(actor_id: int):
     response_model_by_alias=False,
 )
 def get_actor_tags(actor_id: int):
-    return ActorService.get_actor_tags(actor_id)
+    return actor_service.get_actor_tags(actor_id)
 
 
 @router.get(
@@ -205,4 +205,4 @@ def get_actor_tags(actor_id: int):
     response_model_by_alias=False,
 )
 def get_actor_years(actor_id: int):
-    return ActorService.get_actor_years(actor_id)
+    return actor_service.get_actor_years(actor_id)

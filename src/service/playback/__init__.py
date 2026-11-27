@@ -1,30 +1,48 @@
-from .media_clip_service import MediaClipService
-from .media_library_service import MediaLibraryService
-from .media_maintenance_service import (
-    MediaFileHashBackfillService,
-    MediaThumbnailPackBackfillService,
-    MediaValidityScanService,
-    MediaVideoInfoBackfillService,
+"""播放与媒体库域公开导出（按需懒加载，避免包级循环导入）。"""
+
+from importlib import import_module
+
+_SUBMODULES = frozenset(
+    {
+        "media_clip_service",
+        "media_library_login_service",
+        "media_library_service",
+        "media_maintenance_service",
+        "media_metadata_probe_service",
+        "media_playback_service",
+        "media_point_service",
+        "media_read_service",
+        "media_service",
+        "media_state_migration_service",
+        "media_tag_service",
+        "media_thumbnail_service",
+        "media_thumbnail_storage",
+        "operation_locks",
+        "provider_helpers",
+        "search_filters",
+    }
 )
-from .media_metadata_probe_service import MediaMetadataProbeService
-from .media_playback_service import MediaPlaybackService
-from .media_point_service import MediaPointService
-from .media_service import MediaService
-from .media_tag_service import MediaTagRetagService, MediaTagService
-from .media_thumbnail_service import MediaThumbnailService
 
 __all__ = [
-    "MediaClipService",
-    "MediaFileHashBackfillService",
-    "MediaLibraryService",
-    "MediaMetadataProbeService",
-    "MediaPlaybackService",
-    "MediaPointService",
-    "MediaService",
-    "MediaTagRetagService",
-    "MediaTagService",
-    "MediaThumbnailPackBackfillService",
-    "MediaThumbnailService",
-    "MediaValidityScanService",
-    "MediaVideoInfoBackfillService",
+    "media_clip_service",
+    "media_library_login_service",
+    "media_library_service",
+    "media_maintenance_service",
+    "media_metadata_probe_service",
+    "media_playback_service",
+    "media_point_service",
+    "media_read_service",
+    "media_service",
+    "media_state_migration_service",
+    "media_tag_service",
+    "media_thumbnail_service",
+    "media_thumbnail_storage",
 ]
+
+
+def __getattr__(name: str):
+    if name not in _SUBMODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(f".{name}", __name__)
+    globals()[name] = module
+    return module

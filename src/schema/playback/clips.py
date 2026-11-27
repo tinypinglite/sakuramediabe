@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
 from src.schema.catalog.actors import ImageResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import SchemaModel, StrippedStr
 from src.schema.common.clip_collections import ClipCollectionSummary
 
 
@@ -11,21 +11,11 @@ class MediaClipCreateRequest(SchemaModel):
     # 用户从同一媒体资源选两张缩略图圈出区间，首尾顺序不限，service 内部取 min/max。
     start_thumbnail_id: int = Field(gt=0)
     end_thumbnail_id: int = Field(gt=0)
-    title: str = ""
-
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        return value.strip()
+    title: StrippedStr = ""
 
 
 class MediaClipUpdateRequest(SchemaModel):
-    title: str
-
-    @field_validator("title")
-    @classmethod
-    def normalize_title(cls, value: str) -> str:
-        return value.strip()
+    title: StrippedStr
 
 
 class MediaClipResource(SchemaModel):

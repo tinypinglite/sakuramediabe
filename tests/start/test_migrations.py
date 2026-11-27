@@ -1509,7 +1509,7 @@ def test_detach_user_asset_images_migration(clean_db, monkeypatch, tmp_path):
         MediaThumbnail,
         VideoItem,
     )
-    from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
+    from src.service.playback import media_thumbnail_storage
 
     clean_db.create_tables(TEST_MODELS)
     image_root = tmp_path / "assets"
@@ -1518,9 +1518,9 @@ def test_detach_user_asset_images_migration(clean_db, monkeypatch, tmp_path):
     library = MediaLibrary.create(name="detach", provider_key="demo", provider_config={})
     movie = Movie.create(movie_number="DETACH-001", title="detach")
     media = Media.create(movie=movie, library=library, file_name="detach.mp4")
-    thumbnails_dir = ThumbnailArtifactService.thumbnail_directory(media)
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
     thumbnails_dir.mkdir(parents=True)
-    pack_path = ThumbnailArtifactService.thumbnail_pack_file(media)
+    pack_path = media_thumbnail_storage.thumbnail_pack_file(media)
     with zipfile.ZipFile(pack_path, "w", zipfile.ZIP_STORED) as archive:
         archive.writestr("10.webp", b"thumb-10")
         archive.writestr("20.webp", b"thumb-20")

@@ -4,7 +4,8 @@ from fastapi.security import OAuth2PasswordBearer
 from src.api.exception.errors import ApiError
 from src.i18n.locale import apply_user_language
 from src.model.base import ensure_database_ready
-from src.service.system.auth_service import API_KEY_PREFIX, ApiKeyService, AuthService
+from src.service.system import auth_service
+from src.service.system.auth_service import API_KEY_PREFIX
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/docs-token", auto_error=False)
 
@@ -20,9 +21,9 @@ def get_current_user(
         raise ApiError(401, "unauthorized", "Authentication required")
     # 外部集成的 API key（sk- 前缀）与 JWT 共用 Bearer 头，分支校验。
     if access_token.startswith(API_KEY_PREFIX):
-        user = ApiKeyService.authenticate(access_token)
+        user = auth_service.authenticate_api_key(access_token)
     else:
-        user = AuthService.get_current_user(access_token)
+        user = auth_service.get_current_user(access_token)
     # 请求头优先，用户偏好作为无 header 时的回退；原地修改可变 LanguageState。
     apply_user_language(getattr(user, "language", None))
     return user

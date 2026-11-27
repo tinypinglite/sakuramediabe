@@ -24,158 +24,150 @@ from src.schema.transfers.media_import import (
 )
 from src.service.catalog.plugin_sources import MetadataSourceService
 
+SEARCH_ASSET_DIR = "metadata-search"
+SEARCH_ASSET_MAX_AGE_SECONDS = 24 * 60 * 60
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
 
-class MovieMetadataSearchService:
-    """提供人工重试所需的短期元数据候选和可展示封面。"""
 
-    SEARCH_ASSET_DIR = "metadata-search"
-    SEARCH_ASSET_MAX_AGE_SECONDS = 24 * 60 * 60
-    _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"}
-
-    @classmethod
-    def search_by_number(cls, movie_number: str) -> ImportMetadataSearchResponse:
-        normalized_number = normalize_movie_number(movie_number)
-        if not normalized_number:
-            raise ApiError(422, "invalid_movie_number", "番号不能为空")
-
-        search_id = uuid4().hex
-        search_root = media_image_root_path() / cls.SEARCH_ASSET_DIR / search_id
-        candidates: list[ImportMetadataCandidateResource] = []
-        source_errors: list[ImportMetadataSourceErrorResource] = []
-        for plugin_id, plugin_name, plugin_name_i18n, _source in (
-            MetadataSourceService.enabled_plugin_sources()
-        ):
-            display_name = resolve_text(plugin_name, plugin_name_i18n)
-            try:
-                with MetadataSourceService.fetch_plugin(
-                    plugin_id, normalized_number
-                ) as (detail, source):
-                    candidates.append(
-                        cls._plugin_candidate(
-                            plugin_id, detail, source, search_root, len(candidates)
-                        )
-                    )
-            except MetadataNotFoundError:
-                continue
-            except Exception as exc:
-                source_errors.append(
-                    ImportMetadataSourceErrorResource(
-                        source=plugin_id,
-                        source_name=display_name,
-                        reason="metadata_fetch_failed",
-                        detail=str(exc),
-                    )
-                )
-                logger.warning(
-                    "Manual metadata search plugin failed plugin={} movie_number={} detail={}",
-                    plugin_id,
-                    normalized_number,
-                    exc,
-                )
-
-        if not candidates:
-            shutil.rmtree(search_root, ignore_errors=True)
-        return ImportMetadataSearchResponse(
-            movie_number=normalized_number,
-            candidates=candidates,
-            source_errors=source_errors,
+def _cache_local_cover(image_path: str, search_root: Path, index: int) -> str | None:
+    raw_suffix = Path(image_path or "").suffix.lower()
+    extension = raw_suffix if raw_suffix in _IMAGE_EXTENSIONS else ".jpg"
+    target = search_root / f"{index}{extension}"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(image_path, target)
+        with PillowImage.open(target) as image:
+            image.load()
+        relative_path = target.relative_to(media_image_root_path()).as_posix()
+        return build_signed_image_url(relative_path)
+    except Exception as exc:
+        target.unlink(missing_ok=True)
+        logger.warning(
+            "Manual metadata plugin cover cache failed path={} detail={}",
+            image_path,
+            exc,
         )
+        return None
 
-    @classmethod
-    def _plugin_candidate(
-        cls,
-        plugin_id: str,
-        detail: PluginMovieMetadata,
-        source: dict[str, str | None],
-        search_root: Path,
-        index: int,
-    ) -> ImportMetadataCandidateResource:
-        return ImportMetadataCandidateResource(
-            candidate_id=f"plugin:{plugin_id}:{detail.movie_number}",
-            plugin_id=plugin_id,
-            source_name=str(source.get("display_name") or plugin_id),
-            source_id=detail.source_id,
-            movie_number=detail.movie_number,
-            title=detail.title,
-            cover_url=cls._cache_local_cover(
-                detail.cover_image_path, search_root, index
-            ),
-            release_date=detail.release_date.isoformat(),
-            duration_minutes=detail.duration_minutes,
-        )
 
-    @classmethod
-    def _cache_local_cover(
-        cls, image_path: str, search_root: Path, index: int
-    ) -> str | None:
-        raw_suffix = Path(image_path or "").suffix.lower()
-        extension = raw_suffix if raw_suffix in cls._IMAGE_EXTENSIONS else ".jpg"
-        target = search_root / f"{index}{extension}"
+def _plugin_candidate(
+    plugin_id: str,
+    detail: PluginMovieMetadata,
+    source: dict[str, str | None],
+    search_root: Path,
+    index: int,
+) -> ImportMetadataCandidateResource:
+    return ImportMetadataCandidateResource(
+        candidate_id=f"plugin:{plugin_id}:{detail.movie_number}",
+        plugin_id=plugin_id,
+        source_name=str(source.get("display_name") or plugin_id),
+        source_id=detail.source_id,
+        movie_number=detail.movie_number,
+        title=detail.title,
+        cover_url=_cache_local_cover(detail.cover_image_path, search_root, index),
+        release_date=detail.release_date.isoformat(),
+        duration_minutes=detail.duration_minutes,
+    )
+
+
+def search_by_number(movie_number: str) -> ImportMetadataSearchResponse:
+    """从全部启用元数据插件搜索候选影片与封面预览。"""
+    normalized_number = normalize_movie_number(movie_number)
+    if not normalized_number:
+        raise ApiError(422, "invalid_movie_number", "番号不能为空")
+
+    search_id = uuid4().hex
+    search_root = media_image_root_path() / SEARCH_ASSET_DIR / search_id
+    candidates: list[ImportMetadataCandidateResource] = []
+    source_errors: list[ImportMetadataSourceErrorResource] = []
+    for plugin_id, plugin_name, plugin_name_i18n, _source in (
+        MetadataSourceService.enabled_plugin_sources()
+    ):
+        display_name = resolve_text(plugin_name, plugin_name_i18n)
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(image_path, target)
-            with PillowImage.open(target) as image:
-                image.load()
-            relative_path = target.relative_to(media_image_root_path()).as_posix()
-            return build_signed_image_url(relative_path)
+            with MetadataSourceService.fetch_plugin(
+                plugin_id, normalized_number
+            ) as (detail, source):
+                candidates.append(
+                    _plugin_candidate(
+                        plugin_id, detail, source, search_root, len(candidates)
+                    )
+                )
+        except MetadataNotFoundError:
+            continue
         except Exception as exc:
-            target.unlink(missing_ok=True)
+            source_errors.append(
+                ImportMetadataSourceErrorResource(
+                    source=plugin_id,
+                    source_name=display_name,
+                    reason="metadata_fetch_failed",
+                    detail=str(exc),
+                )
+            )
             logger.warning(
-                "Manual metadata plugin cover cache failed path={} detail={}",
-                image_path,
+                "Manual metadata search plugin failed plugin={} movie_number={} detail={}",
+                plugin_id,
+                normalized_number,
                 exc,
             )
-            return None
 
-    @classmethod
-    def resolve_candidate_reference(cls, candidate_id: str) -> dict[str, str]:
-        parts = (candidate_id or "").strip().split(":")
-        if len(parts) == 3 and parts[0] == "plugin":
-            _, plugin_id, movie_number = parts
-            if (
-                plugin_id
-                and movie_number
-                and MetadataSourceService.is_plugin_enabled(plugin_id)
-            ):
-                return {
-                    "plugin_id": plugin_id,
-                    "movie_number": normalize_movie_number(movie_number),
-                }
-        raise ApiError(422, "invalid_metadata_candidate", "元数据候选无效或已失效")
+    if not candidates:
+        shutil.rmtree(search_root, ignore_errors=True)
+    return ImportMetadataSearchResponse(
+        movie_number=normalized_number,
+        candidates=candidates,
+        source_errors=source_errors,
+    )
 
-    @classmethod
-    @contextmanager
-    def fetch_candidate(cls, candidate_id: str):
-        reference = cls.resolve_candidate_reference(candidate_id)
-        with MetadataSourceService.fetch_plugin(
-            reference["plugin_id"], reference["movie_number"]
-        ) as (detail, source):
-            if normalize_movie_number(detail.movie_number) != normalize_movie_number(
-                reference["movie_number"]
-            ):
-                raise ApiError(422, "metadata_candidate_mismatch", "元数据候选番号不匹配")
-            yield detail, source
 
-    @classmethod
-    def cleanup_search_assets(cls) -> int:
-        root = media_image_root_path() / cls.SEARCH_ASSET_DIR
-        if not root.is_dir() or root.is_symlink():
-            return 0
-        now = time.time()
-        deleted = 0
-        for child in root.iterdir():
-            if not child.is_dir() or child.is_symlink():
-                continue
-            try:
-                stale = now - child.stat().st_mtime > cls.SEARCH_ASSET_MAX_AGE_SECONDS
-            except OSError:
-                continue
-            if not stale:
-                continue
-            shutil.rmtree(child, ignore_errors=True)
-            deleted += 1
+def resolve_candidate_reference(candidate_id: str) -> dict[str, str]:
+    parts = (candidate_id or "").strip().split(":")
+    if len(parts) == 3 and parts[0] == "plugin":
+        _, plugin_id, movie_number = parts
+        if (
+            plugin_id
+            and movie_number
+            and MetadataSourceService.is_plugin_enabled(plugin_id)
+        ):
+            return {
+                "plugin_id": plugin_id,
+                "movie_number": normalize_movie_number(movie_number),
+            }
+    raise ApiError(422, "invalid_metadata_candidate", "元数据候选无效或已失效")
+
+
+@contextmanager
+def fetch_candidate(candidate_id: str):
+    reference = resolve_candidate_reference(candidate_id)
+    with MetadataSourceService.fetch_plugin(
+        reference["plugin_id"], reference["movie_number"]
+    ) as (detail, source):
+        if normalize_movie_number(detail.movie_number) != normalize_movie_number(
+            reference["movie_number"]
+        ):
+            raise ApiError(422, "metadata_candidate_mismatch", "元数据候选番号不匹配")
+        yield detail, source
+
+
+def cleanup_search_assets() -> int:
+    root = media_image_root_path() / SEARCH_ASSET_DIR
+    if not root.is_dir() or root.is_symlink():
+        return 0
+    now = time.time()
+    deleted = 0
+    for child in root.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
         try:
-            root.rmdir()
+            stale = now - child.stat().st_mtime > SEARCH_ASSET_MAX_AGE_SECONDS
         except OSError:
-            pass
-        return deleted
+            continue
+        if not stale:
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+        deleted += 1
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+    return deleted

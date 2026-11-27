@@ -8,7 +8,6 @@ from src.schema.system.logs import LogExportRange
 from src.service.system import log_export_service
 from src.service.system.log_export_service import (
     LogEntriesNotFoundError,
-    LogExportService,
     LogExportTooLargeError,
     LogsUnavailableError,
     redact_log_text,
@@ -60,7 +59,7 @@ def test_build_archive_filters_by_time_and_keeps_traceback_continuations(
     )
     _set_mtime(tmp_path, now)
 
-    archive = LogExportService.build_archive(
+    archive = log_export_service.build_archive(
         export_range=LogExportRange.LAST_24_HOURS,
         redact_sensitive=False,
         now=now,
@@ -105,7 +104,7 @@ def test_build_archive_applies_range_cutoff(
     _set_mtime(tmp_path, now)
 
     if expected:
-        archive = LogExportService.build_archive(
+        archive = log_export_service.build_archive(
             export_range=export_range,
             redact_sensitive=False,
             now=now,
@@ -113,7 +112,7 @@ def test_build_archive_applies_range_cutoff(
         archive.stream.close()
     else:
         with pytest.raises(LogEntriesNotFoundError):
-            LogExportService.build_archive(
+            log_export_service.build_archive(
                 export_range=export_range,
                 redact_sensitive=False,
                 now=now,
@@ -130,7 +129,7 @@ def test_build_archive_rejects_empty_range(tmp_path, monkeypatch):
     _set_mtime(tmp_path, now)
 
     with pytest.raises(LogEntriesNotFoundError):
-        LogExportService.build_archive(
+        log_export_service.build_archive(
             export_range=LogExportRange.LAST_24_HOURS,
             redact_sensitive=False,
             now=now,
@@ -141,7 +140,7 @@ def test_build_archive_rejects_unavailable_log_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path / "missing")
 
     with pytest.raises(LogsUnavailableError):
-        LogExportService.build_archive(
+        log_export_service.build_archive(
             export_range=LogExportRange.LAST_24_HOURS,
             redact_sensitive=False,
         )
@@ -158,7 +157,7 @@ def test_build_archive_enforces_filtered_content_limit(tmp_path, monkeypatch):
     _set_mtime(tmp_path, now)
 
     with pytest.raises(LogExportTooLargeError):
-        LogExportService.build_archive(
+        log_export_service.build_archive(
             export_range=LogExportRange.LAST_24_HOURS,
             redact_sensitive=False,
             now=now,
@@ -176,7 +175,7 @@ def test_build_archive_enforces_archive_size_limit(tmp_path, monkeypatch):
     _set_mtime(tmp_path, now)
 
     with pytest.raises(LogExportTooLargeError):
-        LogExportService.build_archive(
+        log_export_service.build_archive(
             export_range=LogExportRange.LAST_24_HOURS,
             redact_sensitive=False,
             now=now,

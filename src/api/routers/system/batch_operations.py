@@ -5,7 +5,7 @@ from src.schema.system.batch_operations import (
     BatchOperationAcceptedResponse,
     BatchOperationRequest,
 )
-from src.service.system.batch_operation_service import BatchOperationTaskService
+from src.service.system import batch_operation_service
 
 router = APIRouter(
     tags=["batch-operations"],
@@ -19,4 +19,4 @@ router = APIRouter(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_batch_operation(payload: BatchOperationRequest):
-    return BatchOperationTaskService.enqueue(payload)
+    return batch_operation_service.enqueue(payload)

@@ -6,10 +6,8 @@ from src.plugins import (
     PluginActorRef,
     PluginMetadataSource,
 )
+from src.service.catalog import subscribed_actor_movie_sync_service
 from src.service.catalog.plugin_sources import MetadataSourceService
-from src.service.catalog.subscribed_actor_movie_sync_service import (
-    SubscribedActorMovieSyncService,
-)
 
 
 class _Reporter:
@@ -144,7 +142,7 @@ def test_sync_uses_all_capable_sources_and_links_imported_movies(
     import_calls = _install_import(monkeypatch)
     reporter = _Reporter()
 
-    result = SubscribedActorMovieSyncService().run(reporter=reporter)
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=reporter)
 
     assert result["status"] == "ok"
     assert result["discovered_movies"] == 4
@@ -189,7 +187,7 @@ def test_sync_passes_full_mode_and_keeps_source_failures_isolated(
     )
     import_calls = _install_import(monkeypatch)
 
-    result = SubscribedActorMovieSyncService().run(
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(
         reporter=_Reporter(),
         params={"mode": "full"},
     )
@@ -213,7 +211,7 @@ def test_sync_counts_unresolved_and_failed_actors(test_db, monkeypatch):
     )
     _install_sources(monkeypatch, [("source", source)])
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["unresolved_actors"] == 1
     assert result["failed_actors"] == 1
@@ -240,7 +238,7 @@ def test_sync_keeps_partial_page_results_when_cursor_repeats(
     _install_sources(monkeypatch, [("source", source)])
     import_calls = _install_import(monkeypatch)
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["source_failures"] == 1
     assert result["imported_movies"] == 2
@@ -267,7 +265,7 @@ def test_sync_links_existing_movie_but_respects_manual_actor_owner(
     _install_sources(monkeypatch, [("source", source)])
     import_calls = _install_import(monkeypatch)
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["existing_movies"] == 2
     assert result["imported_movies"] == 0
@@ -294,7 +292,7 @@ def test_sync_failed_movie_does_not_block_other_movies(test_db, monkeypatch):
     _install_sources(monkeypatch, [("source", source)])
     _install_import(monkeypatch, failed_numbers={"ABC-040"})
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["failed_movies"] == 1
     assert result["imported_movies"] == 1
@@ -317,7 +315,7 @@ def test_sync_skips_unsubscribed_actors_but_includes_all_genders(
     _install_sources(monkeypatch, [("source", source)])
     _install_import(monkeypatch)
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["total_actors"] == 2
     assert {query.actor.actor_id for query in fake.queries} == {
@@ -330,7 +328,7 @@ def test_sync_skips_when_no_capable_source(test_db, monkeypatch):
     Actor.create(name="演员", is_subscribed=True, gender=1)
     _install_sources(monkeypatch, [("plain", _plain_source())])
 
-    result = SubscribedActorMovieSyncService().run(reporter=_Reporter())
+    result = subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(reporter=_Reporter())
 
     assert result["status"] == "skipped"
     assert result["reason"] == "no_actor_movie_source"

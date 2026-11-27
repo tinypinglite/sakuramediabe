@@ -2,7 +2,7 @@
 
 `/media-clips` 与 `/media-points` 的 `keyword` 共用同一套条件组装：
 每个词在「番号表达式」与调用方给的文本条件上 OR，词与词之间由调用方 AND。
-番号容忍度与影片搜索 `MovieService._number_search_target` 一致（大小写、`-/_`
+番号容忍度与影片搜索 `movie_query_service._number_search_target` 一致（大小写、`-/_`
 分隔、FC2PPV 折叠），但这里只做过滤，不带相关度排序。
 """
 

@@ -4,8 +4,8 @@ import pytest
 
 from src.api.exception.errors import ApiError
 from src.model import Actor, Image, Movie, MovieActor
-from src.service.catalog import ActorMergeService, ActorService, MovieQueryService
-from src.service.system.status_service import StatusService
+from src.service.catalog import actor_merge_service, actor_service, movie_query_service
+from src.service.system import status_service
 
 
 def _create_movie(number: str) -> Movie:
@@ -29,7 +29,7 @@ def test_merge_moves_movie_links_and_dedupes_shared_movies(test_db):
     MovieActor.create(movie=shared, actor=source)
     MovieActor.create(movie=only_source, actor=source)
 
-    detail = ActorMergeService.merge_actors(target.id, [source.id])
+    detail = actor_merge_service.merge_actors(target.id, [source.id])
 
     assert detail.id == target.id
     assert detail.movie_count == 2
@@ -57,7 +57,7 @@ def test_merge_combines_alias_and_subscription(test_db):
         subscribed_at=earlier,
     )
 
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
     merged = Actor.get_by_id(target.id)
     assert merged.is_subscribed is True
@@ -80,7 +80,7 @@ def test_merge_gap_fills_profile_and_skips_manual_source_fields(test_db):
         field_owners={"birthday": "host:manual", "height_cm": "host:metadata"},
     )
 
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
     merged = Actor.get_by_id(target.id)
     assert merged.birthday is None
@@ -97,7 +97,7 @@ def test_merge_copies_gender(test_db):
         gender=1,
     )
 
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
     merged = Actor.get_by_id(target.id)
     assert merged.gender == 1
@@ -111,7 +111,7 @@ def test_merge_takes_over_source_image_only_when_target_has_none(test_db):
     source = Actor.create(
         name="有头像", profile_image_override=source_image
     )
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
     merged = Actor.get_by_id(target.id)
     assert merged.profile_image_override_id == source_image.id
@@ -123,7 +123,7 @@ def test_merge_takes_over_source_image_only_when_target_has_none(test_db):
     source_skip = Actor.create(
         name="来源头像", profile_image_override=source_image
     )
-    ActorMergeService.merge_actors(target_full.id, [source_skip.id])
+    actor_merge_service.merge_actors(target_full.id, [source_skip.id])
 
     assert Actor.get_by_id(target_full.id).profile_image_override_id is None
     assert Actor.get_by_id(source_skip.id).profile_image_override_id == source_image.id
@@ -133,9 +133,9 @@ def test_merge_cascades_existing_tombstones(test_db):
     first = Actor.create(name="第一")
     second = Actor.create(name="第二")
     third = Actor.create(name="第三")
-    ActorMergeService.merge_actors(first.id, [second.id])
+    actor_merge_service.merge_actors(first.id, [second.id])
 
-    ActorMergeService.merge_actors(third.id, [first.id])
+    actor_merge_service.merge_actors(third.id, [first.id])
 
     assert Actor.get_by_id(first.id).merged_into_id == third.id
     assert Actor.get_by_id(second.id).merged_into_id == third.id
@@ -146,21 +146,21 @@ def test_merge_validation_and_idempotency(test_db):
     other = Actor.create(name="来源")
 
     with pytest.raises(ApiError) as self_error:
-        ActorMergeService.merge_actors(target.id, [target.id])
+        actor_merge_service.merge_actors(target.id, [target.id])
     assert self_error.value.code == "invalid_actor_merge"
     assert self_error.value.details["reason"] == "merge_self"
 
     with pytest.raises(ApiError) as missing_error:
-        ActorMergeService.merge_actors(target.id, [999999])
+        actor_merge_service.merge_actors(target.id, [999999])
     assert missing_error.value.status_code == 404
 
-    ActorMergeService.merge_actors(target.id, [other.id])
-    again = ActorMergeService.merge_actors(target.id, [other.id])
+    actor_merge_service.merge_actors(target.id, [other.id])
+    again = actor_merge_service.merge_actors(target.id, [other.id])
     assert again.id == target.id
 
     third = Actor.create(name="另一个保留")
     with pytest.raises(ApiError) as merged_error:
-        ActorMergeService.merge_actors(third.id, [other.id])
+        actor_merge_service.merge_actors(third.id, [other.id])
     assert merged_error.value.details["reason"] == "source_already_merged"
 
 
@@ -170,24 +170,24 @@ def test_tombstone_hidden_and_resolved_across_queries(test_db):
     movie = _create_movie("MERGE-READ-1")
     MovieActor.create(movie=movie, actor=source)
 
-    ActorMergeService.merge_actors(target.id, [source.id])
+    actor_merge_service.merge_actors(target.id, [source.id])
 
-    page = ActorService.list_actors(query="旧名", page=1, page_size=10)
+    page = actor_service.list_actors(query="旧名", page=1, page_size=10)
     assert [(item.id, item.name) for item in page.items] == [(target.id, "新名")]
-    assert ActorService.list_actors().total == 1
-    assert ActorService.get_filter_options().actor_count == 1
+    assert actor_service.list_actors().total == 1
+    assert actor_service.get_filter_options().actor_count == 1
 
-    assert ActorService.get_actor_detail(source.id).id == target.id
-    assert ActorService.get_actor_movie_ids(source.id) == [movie.id]
-    years = ActorService.get_actor_years(source.id)
+    assert actor_service.get_actor_detail(source.id).id == target.id
+    assert actor_service.get_actor_movie_ids(source.id) == [movie.id]
+    years = actor_service.get_actor_years(source.id)
     assert [(item.year, item.movie_count) for item in years] == [(2024, 1)]
 
-    movies = MovieQueryService.list_movies(actor_id=source.id)
+    movies = movie_query_service.list_movies(actor_id=source.id)
     assert [item.id for item in movies.items] == [movie.id]
 
-    ActorService.set_subscription(source.id, True)
+    actor_service.set_subscription(source.id, True)
     assert Actor.get_by_id(target.id).is_subscribed is True
 
-    status = StatusService.get_status()
+    status = status_service.get_status()
     assert status.actors.female_total == 1
     assert status.actors.female_subscribed == 1

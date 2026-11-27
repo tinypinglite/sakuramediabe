@@ -8,10 +8,10 @@ import pytest
 from src.model import DownloadClient, Media, MediaLibrary, Movie
 from src.plugins import HOST_API_VERSION
 from src.plugins.manager import PluginManager
+from src.service.system import plugin_admin_service
 from src.service.system.plugin_admin_service import (
     PluginBindingInUseError,
     PluginInUseError,
-    PluginRemovalService,
 )
 
 
@@ -72,7 +72,7 @@ def test_provider_plugin_removal_preserves_data_when_unused(
     data_file.parent.mkdir(parents=True)
     data_file.write_text('{"cursor": 3}', encoding="utf-8")
 
-    PluginRemovalService.remove("media_provider_plugin")
+    plugin_admin_service.remove_plugin_files("media_provider_plugin")
 
     assert data_file.read_text(encoding="utf-8") == '{"cursor": 3}'
     assert not (root / "media_provider_plugin" / "manifest.json").exists()
@@ -95,7 +95,7 @@ def test_provider_plugin_removal_is_blocked_while_library_is_in_use(
     DownloadClient.create(name="受保护下载器", library=library)
 
     with pytest.raises(PluginInUseError) as error:
-        PluginRemovalService.remove("media_provider_plugin")
+        plugin_admin_service.remove_plugin_files("media_provider_plugin")
 
     assert error.value.details == {
         "plugin_id": "media_provider_plugin",
@@ -120,7 +120,7 @@ def test_plugin_removal_is_blocked_while_bound_as_stats_source(
     )
 
     with pytest.raises(PluginBindingInUseError) as error:
-        PluginRemovalService.remove("media_provider_plugin")
+        plugin_admin_service.remove_plugin_files("media_provider_plugin")
 
     assert error.value.details == {
         "plugin_id": "media_provider_plugin",

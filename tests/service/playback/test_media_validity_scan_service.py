@@ -5,7 +5,7 @@ from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
 )
-from src.service.playback.media_maintenance_service import MediaValidityScanService
+from src.service.playback.media_maintenance_service import scan_media_validity
 
 
 class Reporter:
@@ -59,7 +59,7 @@ def test_scan_reconciles_media_from_one_library_inventory(test_db, monkeypatch):
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage())
     reporter = Reporter()
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=reporter)
+    stats = scan_media_validity(reporter=reporter)
 
     assert stats == {
         "total_media": 3,
@@ -116,7 +116,7 @@ def test_scan_skips_only_a_library_when_its_provider_inventory_fails(test_db, mo
         lambda handle: Storage(handle.provider_key),
     )
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    stats = scan_media_validity(reporter=Reporter())
 
     assert stats["failed_libraries"] == 1
     assert stats["skipped_media"] == 1
@@ -131,7 +131,7 @@ def test_scan_skips_a_provider_without_managed_inventory_capability(test_db, mon
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: object())
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    stats = scan_media_validity(reporter=Reporter())
 
     assert stats["unsupported_libraries"] == 1
     assert stats["skipped_media"] == 1
@@ -148,7 +148,7 @@ def test_scan_does_not_request_inventory_for_an_empty_library(test_db, monkeypat
         lambda _library: calls.append(object()),
     )
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    stats = scan_media_validity(reporter=Reporter())
 
     assert stats["total_media"] == 0
     assert stats["scanned_libraries"] == 0
@@ -184,7 +184,7 @@ def test_scan_uses_provider_stable_key_for_cloud115_media(test_db, monkeypatch):
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage())
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    stats = scan_media_validity(reporter=Reporter())
 
     assert stats["unchanged_media"] == 1
     assert Media.get_by_id(media.id).valid is True
@@ -212,7 +212,7 @@ def test_scan_revival_resets_thumbnail_terminal_state(test_db, monkeypatch):
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage())
 
-    MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    scan_media_validity(reporter=Reporter())
 
     revived = Media.get_by_id(media.id)
     assert revived.valid is True
@@ -240,7 +240,7 @@ def test_scan_excludes_media_created_after_its_snapshot_started(test_db, monkeyp
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage())
 
-    stats = MediaValidityScanService.scan_media_validity(reporter=Reporter())
+    stats = scan_media_validity(reporter=Reporter())
 
     assert stats["total_media"] == 1
     assert stats["scanned_media"] == 1

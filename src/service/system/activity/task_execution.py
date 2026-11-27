@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.common.logging import get_task_logger
 from src.model import BackgroundTaskRun
-from src.service.system.activity.task_runs import TaskRunService, merge_summary
+from src.service.system.activity import task_runs
+from src.service.system.activity.task_runs import merge_summary
 from src.service.system.language_service import task_language_scope
 
 
@@ -62,7 +63,7 @@ class TaskRunReporter(BaseModel):
         """上报一次进度。"""
         if summary_patch:
             self.summary = merge_summary(self.summary, summary_patch)
-        TaskRunService.update_task_run_progress(
+        task_runs.update_task_run_progress(
             self.task_run_id,
             current=current,
             total=total,
@@ -79,67 +80,66 @@ class TaskRunReporter(BaseModel):
         )
 
 
-class TaskExecutionService:
-    @staticmethod
-    def run_task(
-        *,
-        func: Callable[[TaskRunReporter], Any],
-        task_run_id: int,
-        log_task_name: str | None = None,
-        notify_result: bool = True,
-    ) -> Any:
-        task_logger = get_task_logger(log_task_name) if log_task_name else None
-        ctx = logger.contextualize(task=log_task_name) if log_task_name else nullcontext()
-        with ctx, task_language_scope():
-            if task_logger:
-                task_logger.info("Scheduler task started")
-            started_at = time.time()
-            task_run = TaskRunService.mark_task_run_running(task_run_id)
-            if task_run.state != "running":
-                # terminal run 绝不能再次进入执行体；队列 worker 预领取的 running 原样放行。
-                raise TaskRunFinalizedError(task_run)
-            reporter = TaskRunReporter(task_run_id=task_run.id)
-            try:
-                result = func(reporter)
-            except Exception as exc:
-                failed_run, transitioned = TaskRunService._fail_task_run_transition(
-                    task_run.id,
-                    error_message=str(exc),
-                    result_summary=reporter.summary,
-                    notify_result=notify_result,
-                )
-                if not transitioned:
-                    if failed_run.state == "completed":
-                        if task_logger:
-                            task_logger.warning(
-                                "Scheduler task exception ignored after persisted completion"
-                            )
-                        return dict(failed_run.result_summary or {})
-                    raise TaskRunFinalizedError(failed_run) from exc
-                if task_logger:
-                    elapsed_ms = int((time.time() - started_at) * 1000)
-                    task_logger.exception(
-                        "Scheduler task failed elapsed_ms={}", elapsed_ms
-                    )
-                raise
-
-            result_summary = reporter.summary
-            if isinstance(result, dict):
-                result_summary = merge_summary(result_summary, result)
-            completed_run, transitioned = TaskRunService._complete_task_run_transition(
+def run_task(
+    *,
+    func: Callable[[TaskRunReporter], Any],
+    task_run_id: int,
+    log_task_name: str | None = None,
+    notify_result: bool = True,
+) -> Any:
+    """在语言与日志作用域内执行单个任务并原子收口终态。"""
+    task_logger = get_task_logger(log_task_name) if log_task_name else None
+    ctx = logger.contextualize(task=log_task_name) if log_task_name else nullcontext()
+    with ctx, task_language_scope():
+        if task_logger:
+            task_logger.info("Scheduler task started")
+        started_at = time.time()
+        task_run = task_runs.mark_task_run_running(task_run_id)
+        if task_run.state != "running":
+            # terminal run 绝不能再次进入执行体；队列 worker 预领取的 running 原样放行。
+            raise TaskRunFinalizedError(task_run)
+        reporter = TaskRunReporter(task_run_id=task_run.id)
+        try:
+            result = func(reporter)
+        except Exception as exc:
+            failed_run, transitioned = task_runs.fail_task_run_transition(
                 task_run.id,
-                result_summary=result_summary,
+                error_message=str(exc),
+                result_summary=reporter.summary,
                 notify_result=notify_result,
             )
             if not transitioned:
-                if completed_run.state == "failed":
-                    raise TaskRunFinalizedError(completed_run)
-                return dict(completed_run.result_summary or {})
+                if failed_run.state == "completed":
+                    if task_logger:
+                        task_logger.warning(
+                            "Scheduler task exception ignored after persisted completion"
+                        )
+                    return dict(failed_run.result_summary or {})
+                raise TaskRunFinalizedError(failed_run) from exc
             if task_logger:
                 elapsed_ms = int((time.time() - started_at) * 1000)
-                task_logger.info(
-                    "Scheduler task finished elapsed_ms={} result={}",
-                    elapsed_ms,
-                    result,
+                task_logger.exception(
+                    "Scheduler task failed elapsed_ms={}", elapsed_ms
                 )
-            return result
+            raise
+
+        result_summary = reporter.summary
+        if isinstance(result, dict):
+            result_summary = merge_summary(result_summary, result)
+        completed_run, transitioned = task_runs.complete_task_run_transition(
+            task_run.id,
+            result_summary=result_summary,
+            notify_result=notify_result,
+        )
+        if not transitioned:
+            if completed_run.state == "failed":
+                raise TaskRunFinalizedError(completed_run)
+            return dict(completed_run.result_summary or {})
+        if task_logger:
+            elapsed_ms = int((time.time() - started_at) * 1000)
+            task_logger.info(
+                "Scheduler task finished elapsed_ms={} result={}",
+                elapsed_ms,
+                result,
+            )
+        return result

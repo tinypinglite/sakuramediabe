@@ -9,10 +9,8 @@ from src.common.media_paths import (
 )
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie, MoviePlotImage
-from src.service.catalog.image_pack_service import (
-    MovieAssetPackBackfillService,
-)
-from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
+from src.service.catalog import image_pack_service
+from src.service.playback import media_thumbnail_storage
 
 
 def _reporter():
@@ -55,7 +53,7 @@ def test_backfill_packs_movie_assets_and_is_idempotent(test_db, monkeypatch, tmp
     _, movie_dir, origins = _prepare_movie(tmp_path, monkeypatch)
     reporter, events = _reporter()
 
-    stats = MovieAssetPackBackfillService.backfill(reporter=reporter)
+    stats = image_pack_service.backfill(reporter=reporter)
 
     assert stats["candidate_movies"] == 1
     assert stats["packed_movies"] == 1
@@ -72,7 +70,7 @@ def test_backfill_packs_movie_assets_and_is_idempotent(test_db, monkeypatch, tmp
     assert read_image_bytes(origins[0]) == b"cover-bytes"
     assert events[-1]["summary_patch"] == stats
 
-    second = MovieAssetPackBackfillService.backfill(reporter=reporter)
+    second = image_pack_service.backfill(reporter=reporter)
     assert second["packed_movies"] == 0
     assert second["already_packed_movies"] == 1
 
@@ -81,7 +79,7 @@ def test_backfill_skips_movie_with_missing_legacy_file(test_db, monkeypatch, tmp
     _, movie_dir, _ = _prepare_movie(tmp_path, monkeypatch, with_files={"cover.png"})
     reporter, _ = _reporter()
 
-    stats = MovieAssetPackBackfillService.backfill(reporter=reporter)
+    stats = image_pack_service.backfill(reporter=reporter)
 
     assert stats["skipped_missing_files"] == 1
     assert stats["packed_movies"] == 0
@@ -99,7 +97,7 @@ def test_backfill_cleans_residue_when_pack_exists(test_db, monkeypatch, tmp_path
         archive.writestr("plot-1.png", b"plot-1")
     reporter, _ = _reporter()
 
-    stats = MovieAssetPackBackfillService.backfill(reporter=reporter)
+    stats = image_pack_service.backfill(reporter=reporter)
 
     assert stats["cleaned_movies"] == 1
     assert stats["packed_movies"] == 0
@@ -114,7 +112,7 @@ def test_backfill_packs_movie_with_packed_timeline_thumbnails(
         name="pack-media", provider_key="demo", provider_config={}
     )
     media = Media.create(movie=movie, library=library, file_name="pack.mp4")
-    thumbnails_dir = ThumbnailArtifactService.thumbnail_directory(media)
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
     thumbnails_dir.mkdir(parents=True)
     thumbnail_origin = (
         (thumbnails_dir / "10.webp").relative_to(tmp_path / "assets").as_posix()
@@ -128,7 +126,7 @@ def test_backfill_packs_movie_with_packed_timeline_thumbnails(
     thumbnails_dir.rmdir()
 
     reporter, _ = _reporter()
-    stats = MovieAssetPackBackfillService.backfill(reporter=reporter)
+    stats = image_pack_service.backfill(reporter=reporter)
 
     assert stats["packed_movies"] == 1
     assert stats["skipped_missing_files"] == 0

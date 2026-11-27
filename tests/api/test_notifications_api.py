@@ -18,7 +18,7 @@ import pytest
 from peewee import IntegrityError
 
 from src.model import SystemNotification
-from src.service.system.activity import NotificationDraft, NotificationService
+from src.service.system.activity import NotificationDraft, notifications
 
 
 def _login(client, username: str) -> str:
@@ -177,8 +177,8 @@ def test_notification_create_once_returns_existing_record_and_creates_one_row(te
         resource_id=1,
     )
 
-    first = NotificationService.create_once(draft)
-    second = NotificationService.create_once(draft)
+    first = notifications.create_notification_once(draft)
+    second = notifications.create_notification_once(draft)
 
     assert second.id == first.id
     assert first.event_type == "provider_auth_expired"

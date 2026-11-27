@@ -18,7 +18,7 @@ from src.schema.collections.playlists import (
     PlaylistUpdateRequest,
 )
 from src.schema.common.pagination import PageResponse
-from src.service.collections import PlaylistService
+from src.service.collections import playlist_service
 
 router = APIRouter(
     prefix="/playlists",
@@ -29,17 +29,17 @@ router = APIRouter(
 
 @router.get("", response_model=list[PlaylistResource])
 def list_playlists(include_system: bool = Query(default=True), current_user=Depends(get_current_user)):
-    return PlaylistService.list_playlists(include_system=include_system)
+    return playlist_service.list_playlists(include_system=include_system)
 
 
 @router.post("", response_model=PlaylistResource, status_code=status.HTTP_201_CREATED)
 def create_playlist(payload: PlaylistCreateRequest, current_user=Depends(get_current_user)):
-    return PlaylistService.create_playlist(payload)
+    return playlist_service.create_playlist(payload)
 
 
 @router.get("/{playlist_id}", response_model=PlaylistResource)
 def get_playlist(playlist_id: int, current_user=Depends(get_current_user)):
-    return PlaylistService.get_playlist(playlist_id)
+    return playlist_service.get_playlist(playlist_id)
 
 
 @router.patch("/{playlist_id}", response_model=PlaylistResource)
@@ -48,12 +48,12 @@ def update_playlist(
     payload: PlaylistUpdateRequest,
     current_user=Depends(get_current_user),
 ):
-    return PlaylistService.update_playlist(playlist_id, payload)
+    return playlist_service.update_playlist(playlist_id, payload)
 
 
 @router.delete("/{playlist_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_playlist(playlist_id: int, current_user=Depends(get_current_user)):
-    PlaylistService.delete_playlist(playlist_id)
+    playlist_service.delete_playlist(playlist_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -89,7 +89,7 @@ def list_playlist_movies(
             if watch_status == MovieWatchStatus.ALL
             else [watch_status]
         )
-    return PlaylistService.list_playlist_movies(
+    return playlist_service.list_playlist_movies(
         playlist_id=playlist_id,
         page=page,
         page_size=page_size,
@@ -138,7 +138,7 @@ def add_movies_to_playlist(
     payload: PlaylistMovieBatchAddRequest,
     current_user=Depends(get_current_user),
 ):
-    return PlaylistService.add_movies_to_playlist(
+    return playlist_service.add_movies_to_playlist(
         playlist_id,
         payload.movie_numbers,
     )
@@ -146,7 +146,7 @@ def add_movies_to_playlist(
 
 @router.get("/{playlist_id}/resolutions", response_model=list[PlaylistResolutionOption])
 def list_playlist_resolutions(playlist_id: int, current_user=Depends(get_current_user)):
-    return PlaylistService.list_playlist_resolutions(playlist_id)
+    return playlist_service.list_playlist_resolutions(playlist_id)
 
 
 @router.put("/{playlist_id}/movies/{movie_number}", status_code=status.HTTP_204_NO_CONTENT)
@@ -155,7 +155,7 @@ def add_movie_to_playlist(
     movie_number: str,
     current_user=Depends(get_current_user),
 ):
-    PlaylistService.add_movie_to_playlist(playlist_id, movie_number)
+    playlist_service.add_movie_to_playlist(playlist_id, movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -165,5 +165,5 @@ def remove_movie_from_playlist(
     movie_number: str,
     current_user=Depends(get_current_user),
 ):
-    PlaylistService.remove_movie_from_playlist(playlist_id, movie_number)
+    playlist_service.remove_movie_from_playlist(playlist_id, movie_number)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -98,9 +98,8 @@ def test_download_task_import_persists_snapshot_and_tags(test_db, monkeypatch):
     )
     monkeypatch.setattr(settings.media, "allowed_min_video_file_size", 0)
     monkeypatch.setattr(
-        MediaImportService,
-        "_subscribe_imported_movie",
-        staticmethod(lambda _movie: None),
+        "src.service.transfers.imports.import_service._subscribe_imported_movie",
+        lambda _movie: None,
     )
 
     @contextmanager
@@ -157,7 +156,7 @@ def test_manual_video_import_without_download_task_has_empty_snapshot(
     )
     monkeypatch.setattr(settings.media, "allowed_min_video_file_size", 101)
     monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.MediaImportService._generate_video_cover",
+        "src.service.transfers.imports.import_service._generate_video_cover",
         lambda *_args, **_kwargs: None,
     )
 
@@ -205,8 +204,7 @@ def test_failed_item_retry_restores_source_snapshot(test_db, monkeypatch):
     )
     storage = Storage(source, staged)
     monkeypatch.setattr(
-        "src.service.transfers.imports.metadata_search_service."
-        "MovieMetadataSearchService.fetch_candidate",
+        "src.service.transfers.imports.metadata_search_service.fetch_candidate",
         lambda _candidate_id: nullcontext(
             (SimpleNamespace(movie_number="SNAP-002"), {"plugin_id": "demo"})
         ),
@@ -215,9 +213,8 @@ def test_failed_item_retry_restores_source_snapshot(test_db, monkeypatch):
         import_movie=lambda _detail, _source, force_subscribed=False: (movie, False)
     )
     monkeypatch.setattr(
-        MediaImportService,
-        "_subscribe_imported_movie",
-        staticmethod(lambda _movie: None),
+        "src.service.transfers.imports.import_service._subscribe_imported_movie",
+        lambda _movie: None,
     )
     failure_item = {
         "source_ref": {"file": "opaque"},

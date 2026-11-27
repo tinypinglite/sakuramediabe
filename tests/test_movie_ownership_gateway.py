@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from src.model import Image, Movie
-from src.service.catalog.ownership_gateway import MovieOwnershipGateway
+from src.service.catalog import ownership_gateway
 
 
 def _create_movie(test_db, **overrides) -> Movie:
@@ -26,7 +26,7 @@ def _create_movie(test_db, **overrides) -> Movie:
 def test_patch_plugin_takes_ownership_and_increments_revision(test_db):
     movie = _create_movie(test_db)
 
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "ranking", {"title": "插件标题"}, expected_revision=0
     ) is True
 
@@ -39,12 +39,12 @@ def test_patch_plugin_takes_ownership_and_increments_revision(test_db):
 def test_patch_plugin_stale_revision_rejected(test_db):
     """两个插件/两次写基于同一旧 revision 时，后到者整次零修改（乐观并发）。"""
     movie = _create_movie(test_db)
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A 标题"}, expected_revision=0
     ) is True
 
     # 同 revision 的第二次 patch：字段已有 owner 且不是自己 + revision 已变，双条件失败。
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-b", {"title": "B 标题"}, expected_revision=0
     ) is False
 
@@ -56,12 +56,12 @@ def test_patch_plugin_stale_revision_rejected(test_db):
 
 def test_patch_plugin_owner_cannot_steal_other_plugin_field(test_db):
     movie = _create_movie(test_db)
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A 标题"}, expected_revision=0
     ) is True
 
     # 拿到最新 revision 的第三方也无法接管：owner 不是自己。
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-b", {"title": "B 标题"}, expected_revision=1
     ) is False
 
@@ -72,10 +72,10 @@ def test_patch_plugin_owner_cannot_steal_other_plugin_field(test_db):
 
 def test_patch_plugin_owner_can_continue_with_new_revision(test_db):
     movie = _create_movie(test_db)
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "第一版"}, expected_revision=0
     ) is True
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "第二版"}, expected_revision=1
     ) is True
 
@@ -87,7 +87,7 @@ def test_patch_plugin_owner_can_continue_with_new_revision(test_db):
 def test_patch_plugin_rejects_non_protected_field(test_db):
     movie = _create_movie(test_db)
     with pytest.raises(ValueError, match="非受保护字段"):
-        MovieOwnershipGateway.patch_plugin(
+        ownership_gateway.patch_movie_plugin(
             movie.id, "plugin-a", {"heat": 999}, expected_revision=0
         )
 
@@ -96,11 +96,11 @@ def test_patch_plugin_rejects_wrong_value_type(test_db):
     """codec 校验：title/summary 只接受 str，非字符串值拒绝落库。"""
     movie = _create_movie(test_db)
     with pytest.raises(ValueError, match="值类型错误"):
-        MovieOwnershipGateway.patch_plugin(
+        ownership_gateway.patch_movie_plugin(
             movie.id, "plugin-a", {"title": 12345}, expected_revision=0
         )
     with pytest.raises(ValueError, match="值类型错误"):
-        MovieOwnershipGateway.patch_plugin(
+        ownership_gateway.patch_movie_plugin(
             movie.id, "plugin-a", {"title": None}, expected_revision=0
         )
 
@@ -108,7 +108,7 @@ def test_patch_plugin_rejects_wrong_value_type(test_db):
 def test_patch_plugin_can_take_collection_ownership(test_db):
     movie = _create_movie(test_db)
 
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id,
         "collection-plugin",
         {"is_collection": True},
@@ -124,7 +124,7 @@ def test_patch_plugin_can_take_collection_ownership(test_db):
 def test_patch_blacklist_requires_bool_and_leaves_other_fields_unchanged(test_db):
     movie = _create_movie(test_db)
     with pytest.raises(ValueError, match="值类型错误"):
-        MovieOwnershipGateway.patch_plugin(
+        ownership_gateway.patch_movie_plugin(
             movie.id, "filter", {"title": "不能写入", "is_blacklisted": 1}, 0,
         )
     fresh = Movie.get_by_id(movie.id)
@@ -143,7 +143,7 @@ def test_patch_blacklist_checks_subscription_after_waiting_for_row_lock(test_db)
     def patch():
         with test_db.connection_context():
             started.set()
-            return MovieOwnershipGateway.patch_plugin(
+            return ownership_gateway.patch_movie_plugin(
                 movie.id, "filter", {"is_blacklisted": True, "title": "不能写入"}, 0,
             )
 
@@ -172,12 +172,12 @@ def test_blacklist_direct_write_is_guarded(test_db):
 
 def test_update_host_unowned_skips_owned_field(test_db):
     movie = _create_movie(test_db)
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "插件标题"}, expected_revision=0
     ) is True
 
     # 宿主刷新：title 已被接管，不覆盖；summary 未接管，正常更新。
-    affected = MovieOwnershipGateway.update_host_unowned(
+    affected = ownership_gateway.update_movie_host_unowned(
         movie.id,
         {"title": "宿主标题", "summary": "宿主简介"},
     )
@@ -194,7 +194,7 @@ def test_update_host_unowned_unchanged_values_keep_revision(test_db):
     """NULL-safe 变化检测：值未变时 revision 与 updated_at 都不动。"""
     movie = _create_movie(test_db)
 
-    affected = MovieOwnershipGateway.update_host_unowned(
+    affected = ownership_gateway.update_movie_host_unowned(
         movie.id,
         {"title": "旧标题", "summary": "旧简介"},
     )
@@ -203,7 +203,7 @@ def test_update_host_unowned_unchanged_values_keep_revision(test_db):
     assert movie.mutation_revision == 0
 
     # 值变化才递增。
-    MovieOwnershipGateway.update_host_unowned(movie.id, {"summary": "新简介"})
+    ownership_gateway.update_movie_host_unowned(movie.id, {"summary": "新简介"})
     movie = Movie.get_by_id(movie.id)
     assert movie.mutation_revision == 1
 
@@ -215,7 +215,7 @@ def test_update_host_unowned_accepts_none_for_nullable_fields(test_db):
     """
     movie = _create_movie(test_db, maker_name="旧厂商", director_name="旧导演")
 
-    affected = MovieOwnershipGateway.update_host_unowned(
+    affected = ownership_gateway.update_movie_host_unowned(
         movie.id,
         {"maker_name": None, "director_name": None},
     )
@@ -227,7 +227,7 @@ def test_update_host_unowned_accepts_none_for_nullable_fields(test_db):
     assert movie.mutation_revision == 2
 
     # 未接管字段从 None 再写 None：值未变，revision 不动。
-    MovieOwnershipGateway.update_host_unowned(
+    ownership_gateway.update_movie_host_unowned(
         movie.id,
         {"maker_name": None, "director_name": None},
     )
@@ -237,14 +237,14 @@ def test_update_host_unowned_accepts_none_for_nullable_fields(test_db):
 
 def test_update_host_manual_overrides_plugin_and_blocks_auto_updates(test_db):
     movie = _create_movie(test_db)
-    assert MovieOwnershipGateway.patch_plugin(
+    assert ownership_gateway.patch_movie_plugin(
         movie.id,
         "collection-plugin",
         {"is_collection": True},
         expected_revision=0,
     ) is True
 
-    assert MovieOwnershipGateway.update_host_manual(
+    assert ownership_gateway.update_movie_host_manual(
         [movie.id], {"is_collection": False}
     ) == 1
     movie = Movie.get_by_id(movie.id)
@@ -252,7 +252,7 @@ def test_update_host_manual_overrides_plugin_and_blocks_auto_updates(test_db):
     assert movie.field_owners == {"is_collection": "host:manual"}
     assert movie.mutation_revision == 2
 
-    MovieOwnershipGateway.update_host_unowned(movie.id, {"is_collection": True})
+    ownership_gateway.update_movie_host_unowned(movie.id, {"is_collection": True})
     movie = Movie.get_by_id(movie.id)
     assert movie.is_collection is False
     assert movie.mutation_revision == 2
@@ -330,14 +330,14 @@ def test_update_guard_rejects_mixed_dict_and_kwargs(test_db):
 
 def test_release_plugin_owners_all_fields(test_db):
     movie = _create_movie(test_db)
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A"}, expected_revision=0
     )
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"summary": "B"}, expected_revision=1
     )
 
-    assert MovieOwnershipGateway.release_plugin_owners("plugin-a") == 1
+    assert ownership_gateway.release_movie_plugin_owners("plugin-a") == 1
     movie = Movie.get_by_id(movie.id)
     assert movie.field_owners == {}
     assert movie.title == "A"
@@ -346,37 +346,37 @@ def test_release_plugin_owners_all_fields(test_db):
 
 def test_release_plugin_owners_specific_field(test_db):
     movie = _create_movie(test_db)
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A"}, expected_revision=0
     )
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-b", {"summary": "B"}, expected_revision=1
     )
 
-    assert MovieOwnershipGateway.release_plugin_owners("plugin-a", ("title",)) == 1
+    assert ownership_gateway.release_movie_plugin_owners("plugin-a", ("title",)) == 1
     movie = Movie.get_by_id(movie.id)
     assert movie.field_owners == {"summary": "plugin:plugin-b"}
     assert movie.title == "A"
 
     # 不存在的 owner / 字段组合不影响其他记录。
-    assert MovieOwnershipGateway.release_plugin_owners("plugin-a", ("summary",)) == 0
+    assert ownership_gateway.release_movie_plugin_owners("plugin-a", ("summary",)) == 0
 
 
 def test_release_plugin_owners_specific_field_does_not_steal_other_owner(test_db):
     """指定字段时只摘除属于目标插件的 key，其他插件接管的字段必须保留。"""
     movie = _create_movie(test_db)
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A"}, expected_revision=0
     )
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-b", {"summary": "B"}, expected_revision=1
     )
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-c", {"maker_name": "C 社"}, expected_revision=2
     )
 
     # 列表里混入属于其他插件的字段：只应摘除 plugin-a 的 title，summary/maker_name 保留。
-    assert MovieOwnershipGateway.release_plugin_owners(
+    assert ownership_gateway.release_movie_plugin_owners(
         "plugin-a", ("title", "summary", "maker_name")
     ) == 1
     movie = Movie.get_by_id(movie.id)
@@ -389,11 +389,11 @@ def test_release_plugin_owners_specific_field_does_not_steal_other_owner(test_db
 def test_release_plugin_owners_specific_field_no_match_keeps_owners(test_db):
     """目标插件不持有任何列出的字段时零修改，其他 owner 不动。"""
     movie = _create_movie(test_db)
-    MovieOwnershipGateway.patch_plugin(
+    ownership_gateway.patch_movie_plugin(
         movie.id, "plugin-a", {"title": "A"}, expected_revision=0
     )
 
-    assert MovieOwnershipGateway.release_plugin_owners("plugin-a", ("summary",)) == 0
+    assert ownership_gateway.release_movie_plugin_owners("plugin-a", ("summary",)) == 0
     movie = Movie.get_by_id(movie.id)
     assert movie.field_owners == {"title": "plugin:plugin-a"}
 
@@ -403,7 +403,7 @@ def test_image_owner_take_replace_and_release(test_db):
     movie = _create_movie(test_db)
     cover = Image.create(origin="movies/00/ABP-001/cover.jpg")
 
-    assert MovieOwnershipGateway.replace_cover_image(
+    assert ownership_gateway.replace_movie_cover_image(
         movie.id, "plugin-a", cover.id, expected_revision=0
     )
     movie = Movie.get_by_id(movie.id)
@@ -412,17 +412,17 @@ def test_image_owner_take_replace_and_release(test_db):
     assert movie.mutation_revision == 1
 
     # 续写自己的图片字段允许；别的插件被挡；版本过期同样拒绝。
-    assert MovieOwnershipGateway.take_plot_images_ownership(
+    assert ownership_gateway.take_movie_plot_images_ownership(
         movie.id, "plugin-a", expected_revision=1
     )
-    assert not MovieOwnershipGateway.take_plot_images_ownership(
+    assert not ownership_gateway.take_movie_plot_images_ownership(
         movie.id, "plugin-b", expected_revision=2
     )
-    assert not MovieOwnershipGateway.replace_cover_image(
+    assert not ownership_gateway.replace_movie_cover_image(
         movie.id, "plugin-b", cover.id, expected_revision=2
     )
 
-    assert MovieOwnershipGateway.release_plugin_owners("plugin-a", ("cover_image",)) == 1
+    assert ownership_gateway.release_movie_plugin_owners("plugin-a", ("cover_image",)) == 1
     movie = Movie.get_by_id(movie.id)
     assert movie.cover_image_id == cover.id
     assert movie.field_owners == {"plot_images": "plugin:plugin-a"}

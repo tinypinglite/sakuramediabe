@@ -9,14 +9,14 @@ from src.scheduler.registry import (
     non_default_lane_task_keys,
 )
 from src.scheduler.worker import TaskWorker
-from src.service.transfers.media_transfer_service import MediaTransferTaskService
+from src.service.transfers import media_transfer_service
 
 
 def test_media_transfer_uses_dedicated_single_worker_lane():
     assert LANE_CONCURRENCY[LANE_TRANSFER] == 1
-    assert lane_task_keys(LANE_TRANSFER) == {MediaTransferTaskService.TASK_KEY}
-    assert MediaTransferTaskService.TASK_KEY in non_default_lane_task_keys()
-    assert QUEUE_TASK_REGISTRY[MediaTransferTaskService.TASK_KEY].business_recovery is not None
+    assert lane_task_keys(LANE_TRANSFER) == {media_transfer_service.MEDIA_TRANSFER_TASK_KEY}
+    assert media_transfer_service.MEDIA_TRANSFER_TASK_KEY in non_default_lane_task_keys()
+    assert QUEUE_TASK_REGISTRY[media_transfer_service.MEDIA_TRANSFER_TASK_KEY].business_recovery is not None
     assert QUEUE_TASK_REGISTRY["library_import"].business_recovery is not None
 
 
@@ -54,7 +54,7 @@ def test_worker_runs_business_recovery_immediately_after_task_failure(monkeypatc
     def fail_task(**_kwargs):
         raise RuntimeError("transfer_failed")
 
-    monkeypatch.setattr("src.scheduler.worker.TaskExecutionService.run_task", fail_task)
+    monkeypatch.setattr("src.scheduler.worker.task_execution.run_task", fail_task)
     worker = TaskWorker()
     monkeypatch.setattr(
         worker,
@@ -65,12 +65,12 @@ def test_worker_runs_business_recovery_immediately_after_task_failure(monkeypatc
     worker._execute(
         SimpleNamespace(
             id=123,
-            task_key=MediaTransferTaskService.TASK_KEY,
+            task_key=media_transfer_service.MEDIA_TRANSFER_TASK_KEY,
             params={"media_ids": [1], "target_library_id": 2},
         )
     )
 
-    assert recovered == [{MediaTransferTaskService.TASK_KEY}]
+    assert recovered == [{media_transfer_service.MEDIA_TRANSFER_TASK_KEY}]
 
 
 def test_worker_start_reconciles_interrupted_transfer_state_before_claiming(monkeypatch, test_db):
@@ -94,5 +94,5 @@ def test_worker_start_reconciles_interrupted_transfer_state_before_claiming(monk
 
     worker.start()
 
-    assert MediaTransferTaskService.TASK_KEY in recovered[0]
+    assert media_transfer_service.MEDIA_TRANSFER_TASK_KEY in recovered[0]
     assert started_threads == ["task-worker-housekeeper"]

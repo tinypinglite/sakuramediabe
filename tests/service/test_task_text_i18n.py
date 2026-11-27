@@ -5,13 +5,13 @@ from src.i18n.locale import LanguageState, reset_language_state, set_language_st
 from src.model import BackgroundTaskRun, SystemNotification
 from src.scheduler.contracts import JobDefinition
 from src.schema.transfers.media_import import ImportRequest
-from src.service.system.activity.notifications import NotificationService
+from src.service.system.activity import notifications
 from src.service.system.activity.task_text import (
     resolve_job_cli_help,
     resolve_job_task_name,
     resolve_task_name,
 )
-from src.service.transfers.imports.task_service import ImportTaskService
+from src.service.transfers.imports import task_service as import_task_service
 
 
 @contextmanager
@@ -94,14 +94,14 @@ def test_import_task_name_uses_current_language():
     video_request = ImportRequest(media_kind="video", library_id=1, source_ref={})
 
     with _language("en"):
-        assert ImportTaskService._task_name(jav_request) == "JAV media library import"
+        assert import_task_service._task_name(jav_request) == "JAV media library import"
         assert (
-            ImportTaskService._task_name(video_request)
+            import_task_service._task_name(video_request)
             == "Video media library import"
         )
     with _language("zh-CN"):
-        assert ImportTaskService._task_name(jav_request) == "JAV媒体库导入"
-        assert ImportTaskService._task_name(video_request) == "视频媒体库导入"
+        assert import_task_service._task_name(jav_request) == "JAV媒体库导入"
+        assert import_task_service._task_name(video_request) == "视频媒体库导入"
 
 
 def test_library_import_dynamic_titles_render_in_current_language():
@@ -161,7 +161,7 @@ def test_failed_task_notification_is_written_in_english(test_db):
     )
 
     with _language("en"):
-        NotificationService.notify_task_result(task_run, failed=True)
+        notifications.notify_task_result(task_run, failed=True)
 
     notification = SystemNotification.get(SystemNotification.dedupe_key == f"task_run_result:{task_run.id}")
     assert notification.title == "Movie stats and heat sync failed"
@@ -179,7 +179,7 @@ def test_failed_task_notification_keeps_chinese_behavior(test_db):
     )
 
     with _language("zh-CN"):
-        NotificationService.notify_task_result(task_run, failed=True)
+        notifications.notify_task_result(task_run, failed=True)
 
     notification = SystemNotification.get(SystemNotification.dedupe_key == f"task_run_result:{task_run.id}")
     assert notification.title == "影片互动数与热度同步执行失败"
@@ -197,7 +197,7 @@ def test_completed_with_failures_notification_is_written_in_english(test_db):
     )
 
     with _language("en"):
-        NotificationService.notify_task_result(task_run, failed=False)
+        notifications.notify_task_result(task_run, failed=False)
 
     notification = SystemNotification.get(SystemNotification.dedupe_key == f"task_run_result:{task_run.id}")
     assert notification.title == "Movie stats and heat sync completed"

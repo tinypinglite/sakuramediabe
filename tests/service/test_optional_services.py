@@ -97,25 +97,30 @@ def test_effective_capabilities(monkeypatch, qdrant, image, expected):
 
 
 def test_disabled_status_and_recommendations_never_probe(monkeypatch):
-    from src.service.discovery.image_search_index_service import ImageSearchIndexService
-    from src.service.discovery.moment_recommendation_service import (
-        MomentRecommendationService,
+    from src.service.discovery import (
+        image_search_index_service,
+        moment_recommendation_service,
+        recommendation_service,
     )
-    from src.service.discovery.recommendation_service import MovieRecommendationService
-    from src.service.system.status_service import StatusService
+    from src.service.system import status_service
     monkeypatch.setattr(settings.qdrant, 'enabled', False)
     monkeypatch.setattr(settings.image_search, 'enabled', False)
     embedding = Mock(side_effect=AssertionError('unexpected probe'))
-    monkeypatch.setattr(ImageSearchIndexService, '_probe_embedding_service', embedding)
-    monkeypatch.setattr(ImageSearchIndexService, '_probe_vector_store', embedding)
-    status = StatusService.get_image_search_status()
+    monkeypatch.setattr(image_search_index_service, '_probe_embedding_service', embedding)
+    monkeypatch.setattr(image_search_index_service, '_probe_vector_store', embedding)
+    status = status_service.get_image_search_status()
     assert status.enabled is False
     store = Mock()
-    assert MovieRecommendationService(store=store).search_similar_movies([1]) == {1: []}
+    assert recommendation_service.search_similar_movies([1], store=store) == {1: []}
     store.search_many.assert_not_called()
-    service = MomentRecommendationService(store=store, embedder=Mock())
-    assert service._collect_visual_candidates([Mock()], {}) == 0
-    service.embedder.embed_images.assert_not_called()
+    embedder = Mock()
+    assert (
+        moment_recommendation_service._collect_visual_candidates(
+            [Mock()], {}, store=store, embedder=embedder
+        )
+        == 0
+    )
+    embedder.embed_images.assert_not_called()
 
 
 def test_disabled_jobs_never_queue_or_bootstrap(monkeypatch):
@@ -126,7 +131,7 @@ def test_disabled_jobs_never_queue_or_bootstrap(monkeypatch):
     monkeypatch.setattr(settings.image_search, 'enabled', False)
     monkeypatch.setattr('src.service.system.job_service.ensure_database_ready', lambda: None)
     enqueue = Mock(side_effect=AssertionError('unexpected enqueue'))
-    monkeypatch.setattr('src.service.system.job_service.TaskQueueService.enqueue', enqueue)
+    monkeypatch.setattr('src.service.system.task_queue_service.enqueue', enqueue)
     for name in ['image_search_index', 'movie_similarity_recompute']:
         with pytest.raises(ApiError):
             submit_manual_job(JOB_REGISTRY_BY_KEY[name])
@@ -135,15 +140,15 @@ def test_disabled_jobs_never_queue_or_bootstrap(monkeypatch):
 
 
 def test_saving_optional_services_requires_restart_and_keeps_runtime(monkeypatch, tmp_path):
-    from src.service.system.config_service import ConfigService
+    from src.service.system import config_service
     path = tmp_path / 'config.toml'
     path.write_text('[qdrant]\nenabled=false\n[image_search]\nenabled=false\n')
     monkeypatch.setitem(Settings.model_config, 'toml_file', path)
     monkeypatch.setattr(settings.qdrant, 'enabled', False)
     monkeypatch.setattr(settings.image_search, 'enabled', False)
     with pytest.raises(ApiError):
-        ConfigService.update_config({'image_search': {'enabled': True}})
-    result = ConfigService.update_config({'qdrant': {'enabled': True}, 'image_search': {'enabled': True}})
+        config_service.update_config({'image_search': {'enabled': True}})
+    result = config_service.update_config({'qdrant': {'enabled': True}, 'image_search': {'enabled': True}})
     assert result.restart_required == ['api', 'aps']
     assert toml.load(path)['qdrant']['enabled'] is True
     assert settings.qdrant.enabled is False
@@ -151,19 +156,19 @@ def test_saving_optional_services_requires_restart_and_keeps_runtime(monkeypatch
 
 def test_disabled_queued_job_completes_without_handler(monkeypatch):
     from src.scheduler.worker import TaskWorker
-    from src.service.system.activity import TaskRunService
+    from src.service.system.activity import task_runs
     monkeypatch.setattr(settings.image_search, "enabled", False)
     complete = Mock()
-    monkeypatch.setattr(TaskRunService, "complete_task_run", complete)
+    monkeypatch.setattr(task_runs, "complete_task_run", complete)
     TaskWorker()._execute(Mock(task_key="image_search_index", id=123))
     assert complete.call_args.kwargs["result_summary"]["skipped"] is True
     assert complete.call_args.kwargs["notify_result"] is False
 
 
 def test_disabled_reset_does_not_touch_services(monkeypatch):
-    from src.service.discovery.image_search_index_service import ImageSearchResetService
+    from src.service.discovery import image_search_index_service
     monkeypatch.setattr(settings.image_search, "enabled", False)
     store, embedder = Mock(), Mock()
     with pytest.raises(ApiError):
-        ImageSearchResetService.reset()
+        image_search_index_service.reset_image_search()
     assert not store.mock_calls and not embedder.mock_calls

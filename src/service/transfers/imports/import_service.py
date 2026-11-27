@@ -58,21 +58,18 @@ from src.plugins.provider_protocol import (
 )
 from src.schema.catalog.subtitles import SubtitleImportStatus
 from src.schema.transfers.media_import import ImportResult
+from src.service.catalog import movie_subtitle_service
 from src.service.catalog.movie_metadata_service import CatalogImportService
-from src.service.catalog.movie_subtitle_service import MovieSubtitleService
 from src.service.helpers import emit_progress
-from src.service.playback.media_tag_service import (
-    MediaTagRule,
-    MediaTagService,
-)
-from src.service.playback.media_thumbnail_storage import ThumbnailAdoptionService
+from src.service.playback import media_tag_service, media_thumbnail_storage
+from src.service.playback.media_tag_service import MediaTagRule
 from src.service.playback.provider_helpers import (
     library_handle_for,
     media_handle_for,
     provider_error,
     storage_provider,
 )
-from src.service.videos.video_item_service import VideoCoverService
+from src.service.videos import video_item_service
 
 ImportProgressCallback = Callable[[dict[str, object]], None]
 
@@ -85,6 +82,39 @@ class MediaSourceSnapshot:
     info_hash: str | None = None
 
 
+def _make_failure_item(
+    source: ImportFile,
+    *,
+    reason: str,
+    detail: str = "",
+    library_id: int,
+    media_kind: str,
+    source_disposition: str,
+    download_task_id: int | None = None,
+) -> dict[str, Any]:
+    item = make_failure_item(source.relative_path, reason, detail)
+    item.update(
+        {
+            "id": uuid4().hex,
+            "name": source.name,
+            "relative_path": source.relative_path,
+            "size_bytes": source.size_bytes,
+            "is_video": source.is_video,
+            "source_ref": dict(source.source_ref),
+            "library_id": library_id,
+            "media_kind": media_kind,
+            "source_disposition": source_disposition,
+            "download_task_id": download_task_id,
+            "state": "pending",
+            "retry_task_run_id": None,
+            "resolved_movie_id": None,
+            "resolved_media_id": None,
+            "last_retry_error": None,
+        }
+    )
+    return item
+
+
 @dataclass(frozen=True, slots=True)
 class _ImportFailureContext:
     library_id: int
@@ -95,7 +125,7 @@ class _ImportFailureContext:
     def make_item(
         self, source: ImportFile, *, reason: str, detail: str = ""
     ) -> dict[str, Any]:
-        return MediaImportService._make_failure_item(
+        return _make_failure_item(
             source,
             reason=reason,
             detail=detail,
@@ -144,6 +174,436 @@ def _failure_reason_and_detail(
     )
 
 
+def _validate_storage_source(
+    storage: Any,
+    *,
+    source_ref: dict[str, Any],
+    source_disposition: str,
+) -> None:
+    if not supports_import_source_validation(storage):
+        return
+    try:
+        storage.validate_import_source(
+            source_ref=source_ref,
+            source_disposition=source_disposition,
+        )
+    except ProviderOperationError as exc:
+        raise provider_error(exc) from exc
+    except ApiError:
+        raise
+    except Exception as exc:
+        logger.exception("Provider import source validation failed")
+        raise ApiError(
+            502, "provider_validation_failed", "媒体提供方校验导入源失败"
+        ) from exc
+
+
+def validate_import_source(
+    library: MediaLibrary,
+    *,
+    source_ref: dict[str, Any],
+    source_disposition: str,
+) -> None:
+    try:
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
+    except ProviderUnavailableError:
+        # 插件未安装：保持原有“入队后异步失败”的行为。
+        logger.warning(
+            "Import source validation skipped provider_key={} reason=provider_not_installed",
+            library.provider_key,
+        )
+        return
+    except ProviderOperationError as exc:
+        raise provider_error(exc) from exc
+    except Exception as exc:
+        logger.exception("Build storage for import source validation failed")
+        raise ApiError(
+            502, "provider_validation_failed", "媒体提供方校验导入源失败"
+        ) from exc
+    _validate_storage_source(
+        storage,
+        source_ref=source_ref,
+        source_disposition=source_disposition,
+    )
+
+
+def _validate_import_file(source: object) -> None:
+    if not isinstance(source, ImportFile):
+        raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效文件")
+    name = source.name
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ApiError(502, "provider_invalid_response", "媒体提供方返回了不安全文件名")
+    if (
+        not isinstance(source.size_bytes, int)
+        or isinstance(source.size_bytes, bool)
+        or source.size_bytes < 0
+        or not isinstance(source.is_video, bool)
+    ):
+        raise ApiError(
+            502, "provider_invalid_response", "媒体提供方返回了无效文件信息"
+        )
+
+
+def _title_for(source: ImportFile) -> str:
+    name = source.name
+    return name.rsplit(".", 1)[0] if "." in name else name
+
+
+def _is_srt(source: ImportFile) -> bool:
+    return source.name.lower().endswith(".srt")
+
+
+def _abort_staged(storage, staged: object) -> None:
+    if not isinstance(staged, StagedMedia):
+        return
+    try:
+        storage.abort_import(receipt=staged.receipt)
+    except Exception:
+        logger.exception("Provider import abort failed")
+
+
+def _stage_import_file(
+    storage: Any,
+    *,
+    source: ImportFile,
+    placement: ImportPlacement,
+    source_disposition: str,
+    operation_key: str,
+) -> StagedMedia:
+    staged = storage.stage_import_file(
+        source=source,
+        placement=placement,
+        source_disposition=source_disposition,
+        operation_key=operation_key,
+    )
+    if not isinstance(staged, StagedMedia):
+        raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效暂存结果")
+    return staged
+
+
+def _persist_source_identity(media: Media | None, identity: str | None) -> None:
+    if identity is not None and media is not None:
+        media.import_source_identity = identity
+        media.save(only=[Media.import_source_identity])
+
+
+def _subscribe_imported_movie(movie: Movie) -> None:
+    """Finalize 成功后订阅；订阅失败不能回滚已成功的媒体导入。"""
+    try:
+        from src.service.catalog import movie_subscription_service
+
+        movie_subscription_service.set_subscription(movie.movie_number, True)
+    except Exception as exc:
+        logger.warning(
+            "Import subscription failed movie_number={} detail={}",
+            movie.movie_number,
+            exc,
+        )
+
+
+def _load_source_snapshot(
+    download_task_id: int | None,
+) -> MediaSourceSnapshot | None:
+    if download_task_id is None:
+        return None
+    record = (
+        DownloadSubmissionRecord.select()
+        .where(
+            DownloadSubmissionRecord.task_id == download_task_id,
+            DownloadSubmissionRecord.state == "submitted",
+        )
+        .order_by(DownloadSubmissionRecord.id.desc())
+        .first()
+    )
+    if record is None:
+        return None
+    description = (record.description or "").strip()
+    return MediaSourceSnapshot(
+        release_title=(record.release_title or "").strip() or None,
+        description=description[:8000] or None,
+        indexer_name=(record.indexer_name or "").strip() or None,
+        info_hash=(record.info_hash or "").strip() or None,
+    )
+
+
+def _read_source_identity(
+    storage: Any,
+    source: ImportFile,
+    *,
+    library_id: int,
+    is_retry: bool = False,
+) -> str | None:
+    get_identity = getattr(storage, "get_import_source_identity", None)
+    if not callable(get_identity):
+        return None
+    try:
+        identity = get_identity(source=source)
+    except ProviderOperationError as exc:
+        logger.warning(
+            "Provider import source identity unavailable; falling back to regular import "
+            "library_id={} source={} code={}",
+            library_id,
+            source.name,
+            exc.code,
+        )
+        return None
+    except Exception:
+        if is_retry:
+            logger.warning(
+                "Retry import source identity unavailable library_id={} source={}",
+                library_id,
+                source.name,
+            )
+        else:
+            logger.exception(
+                "Provider import source identity failed; falling back to regular import "
+                "library_id={} source={}",
+                library_id,
+                source.name,
+            )
+        return None
+    if identity is None:
+        return None
+    if not isinstance(identity, str) or not identity:
+        logger.warning(
+            "Provider returned invalid import source identity; falling back to regular import "
+            "library_id={} source={}",
+            library_id,
+            source.name,
+        )
+        return None
+    return identity
+
+
+def _filter_target_movie_sources(
+    scanned_files: tuple[ImportFile, ...],
+    *,
+    target_movie_number: str,
+    minimum_video_file_size: int,
+    failure_ctx: _ImportFailureContext,
+    failure_items: list[dict[str, Any]],
+) -> tuple[tuple[ImportFile, ...], int]:
+    # 下载任务导入只认准目标番号：资源包里解析出的其它番号（合集/捆绑）一律忽略，
+    # 避免把用户没有订阅的影片建库并强制订阅；解析不出番号的文件按目标番号导入。
+    target_key = normalize_movie_number(target_movie_number)
+    kept_sources: list[ImportFile] = []
+    skipped_count = 0
+    for source in scanned_files:
+        parsed = parse_movie_number_from_text(f"{source.name} {source.relative_path}")
+        if parsed and normalize_movie_number(parsed) != target_key:
+            logger.info(
+                "Import source ignored; movie number differs from target "
+                "library_id={} source={} parsed={} target={}",
+                failure_ctx.library_id,
+                source.name,
+                parsed,
+                target_key,
+            )
+            if (
+                is_supported_video_file_name(source.name)
+                and source.size_bytes >= minimum_video_file_size
+            ):
+                skipped_count += 1
+                failure_items.append(
+                    failure_ctx.make_item(
+                        source,
+                        reason=FAILURE_REASON_TARGET_MOVIE_NUMBER_MISMATCH,
+                        detail=f"文件名解析为 {parsed}，与目标 {target_movie_number} 不一致",
+                    )
+                )
+            continue
+        kept_sources.append(source)
+    return tuple(kept_sources), skipped_count
+
+
+def _dedup_source_identities(
+    storage: Any,
+    library: MediaLibrary,
+    scanned_files: tuple[ImportFile, ...],
+    *,
+    minimum_video_file_size: int,
+    failure_ctx: _ImportFailureContext,
+    failure_items: list[dict[str, Any]],
+) -> tuple[tuple[ImportFile, ...], dict[str, str], int]:
+    if failure_ctx.source_disposition not in {"keep", "in_place"} or not callable(
+        getattr(storage, "get_import_source_identity", None)
+    ):
+        return scanned_files, {}, 0
+    identities: dict[str, str] = {}
+    for source in scanned_files:
+        if not is_supported_video_file_name(source.name):
+            continue
+        if failure_ctx.media_kind == "jav" and source.size_bytes < minimum_video_file_size:
+            continue
+        identity = _read_source_identity(storage, source, library_id=library.id)
+        if identity is not None:
+            identities[source.relative_path] = identity
+    if not identities:
+        return scanned_files, {}, 0
+    existing_identities = {
+        identity
+        for (identity,) in (
+            Media.select(Media.import_source_identity)
+            .where(
+                (Media.library == library)
+                & Media.import_source_identity.in_(list(identities.values()))
+            )
+            .tuples()
+        )
+    }
+    duplicate_paths = {
+        relative_path
+        for relative_path, identity in identities.items()
+        if identity in existing_identities
+    }
+    for source in scanned_files:
+        if source.relative_path in duplicate_paths:
+            failure_items.append(
+                failure_ctx.make_item(source, reason=FAILURE_REASON_ALREADY_INDEXED_PATH)
+            )
+    kept = tuple(
+        source for source in scanned_files if source.relative_path not in duplicate_paths
+    )
+    return kept, identities, len(duplicate_paths)
+
+
+def _create_media(
+    *,
+    storage,
+    movie,
+    video_item,
+    library,
+    source: ImportFile,
+    staged: StagedMedia,
+    source_snapshot: MediaSourceSnapshot | None = None,
+    download_task_id: int | None = None,
+    tag_rules: Sequence[MediaTagRule] = (),
+) -> Media:
+    with get_database().atomic():
+        media = Media.create(
+            movie=movie,
+            video_item=video_item,
+            library=library,
+            storage_ref=staged.storage_ref,
+            file_name=source.name,
+            file_size_bytes=staged.size_bytes,
+            duration_seconds=max(0, staged.duration_seconds or 0),
+            video_info=staged.video_info,
+            resolution=normalize_media_resolution(staged.resolution),
+            valid=True,
+            release_title=(
+                source_snapshot.release_title if source_snapshot is not None else None
+            ),
+            release_description=(
+                source_snapshot.description if source_snapshot is not None else None
+            ),
+            source_indexer=(
+                source_snapshot.indexer_name if source_snapshot is not None else None
+            ),
+            info_hash=(
+                source_snapshot.info_hash if source_snapshot is not None else None
+            ),
+            download_task_id=download_task_id,
+        )
+        file_hash = storage.compute_file_hash(media=media_handle_for(media))
+        if not isinstance(file_hash, str) or not file_hash:
+            raise ValueError("provider returned an invalid media file hash")
+        media.file_hash = file_hash
+        media.save(only=[Media.file_hash])
+        if movie is not None:
+            media_tag_service.attach_matching_tags(
+                media,
+                tag_rules,
+                release_title=media.release_title,
+                release_description=media.release_description,
+            )
+    try:
+        # 同文件已在别处导入过时直接收养既有缩略图，省一次远端抽帧。
+        # 收养只是优化：失败不能把已完成的媒体创建一起回滚。
+        media_thumbnail_storage.adopt_for_media(media)
+    except Exception:
+        logger.exception(
+            "Adopt imported media thumbnails failed media_id={}", media.id
+        )
+    return media
+
+
+def _generate_video_cover(*, storage: Any, video: VideoItem, media: Media) -> None:
+    open_cover_source = getattr(storage, "open_cover_source", None)
+    if not callable(open_cover_source):
+        logger.warning(
+            "Video cover skipped because provider does not support cover source video_id={}",
+            video.id,
+        )
+        return
+    try:
+        with open_cover_source(media=media_handle_for(media)) as source:
+            video_item_service.generate_cover(video, source)
+    except Exception as exc:
+        logger.warning("Video cover skipped video_id={} detail={}", video.id, exc)
+
+
+def _import_sidecar_subtitles(
+    ctx: _ImportRunContext,
+    *,
+    video_source: ImportFile,
+    movie_number: str,
+) -> int:
+    video_parent = PurePosixPath(video_source.relative_path).parent
+    failed_count = 0
+    for subtitle_source in ctx.subtitle_sources:
+        if subtitle_source.relative_path in ctx.imported_subtitle_paths:
+            continue
+        if PurePosixPath(subtitle_source.relative_path).parent != video_parent:
+            continue
+        if not subtitle_matches_movie_number(subtitle_source.name, movie_number):
+            continue
+        ctx.imported_subtitle_paths.add(subtitle_source.relative_path)
+        try:
+            imported_file = ctx.storage.read_import_file(source=subtitle_source)
+            if (
+                not isinstance(imported_file, ImportFileContent)
+                or not isinstance(imported_file.content, bytes)
+                or not isinstance(imported_file.deletion_receipt, dict)
+                or not imported_file.deletion_receipt
+            ):
+                raise ValueError("provider returned invalid subtitle content")
+            result = movie_subtitle_service.import_subtitle_content(
+                movie_number,
+                imported_file.content,
+                subtitle_source.name,
+            )
+            if result.status not in {
+                SubtitleImportStatus.IMPORTED,
+                SubtitleImportStatus.DUPLICATE,
+            }:
+                raise ValueError(f"subtitle import rejected: {result.status}")
+            if ctx.failure_ctx.source_disposition == "delete_after_commit":
+                ctx.storage.delete_import_file(receipt=imported_file.deletion_receipt)
+        except Exception as exc:
+            reason, detail = _failure_reason_and_detail(exc)
+            logger.warning(
+                "Import sidecar subtitle failed movie_number={} source={} detail={}",
+                movie_number,
+                subtitle_source.name,
+                detail,
+            )
+            ctx.failure_items.append(
+                ctx.failure_ctx.make_item(
+                    subtitle_source, reason=reason, detail=detail
+                )
+            )
+            failed_count += 1
+    return failed_count
+
+
 class MediaImportService:
     """Import opaque provider refs without reading provider paths in the host."""
 
@@ -162,6 +622,12 @@ class MediaImportService:
             persist_lock=self._catalog_persist_lock,
         )
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
     def close(self) -> None:
         if getattr(self, "_owns_catalog_import_service", False):
             close_fn = getattr(self.catalog_import_service, "close", None)
@@ -173,61 +639,6 @@ class MediaImportService:
             return self._provider_override
         return storage_provider(library)
 
-    @classmethod
-    def validate_import_source(
-        cls,
-        library: MediaLibrary,
-        *,
-        source_ref: dict[str, Any],
-        source_disposition: str,
-    ) -> None:
-        try:
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
-        except ProviderUnavailableError:
-            # 插件未安装：保持原有“入队后异步失败”的行为。
-            logger.warning(
-                "Import source validation skipped provider_key={} reason=provider_not_installed",
-                library.provider_key,
-            )
-            return
-        except ProviderOperationError as exc:
-            raise provider_error(exc) from exc
-        except Exception as exc:
-            logger.exception("Build storage for import source validation failed")
-            raise ApiError(
-                502, "provider_validation_failed", "媒体提供方校验导入源失败"
-            ) from exc
-        cls._validate_storage_source(
-            storage,
-            source_ref=source_ref,
-            source_disposition=source_disposition,
-        )
-
-    @classmethod
-    def _validate_storage_source(
-        cls,
-        storage: Any,
-        *,
-        source_ref: dict[str, Any],
-        source_disposition: str,
-    ) -> None:
-        if not supports_import_source_validation(storage):
-            return
-        try:
-            storage.validate_import_source(
-                source_ref=source_ref,
-                source_disposition=source_disposition,
-            )
-        except ProviderOperationError as exc:
-            raise provider_error(exc) from exc
-        except ApiError:
-            raise
-        except Exception as exc:
-            logger.exception("Provider import source validation failed")
-            raise ApiError(
-                502, "provider_validation_failed", "媒体提供方校验导入源失败"
-            ) from exc
-
     def _supports_in_place_import(self, library: MediaLibrary, storage: Any) -> bool:
         if self._provider_override is not None:
             return bool(getattr(storage, "supports_in_place_import", False))
@@ -238,13 +649,10 @@ class MediaImportService:
 
         return min(max(1, settings.metadata.import_metadata_max_workers), total_movies)
 
-    def _ensure_worker_database_ready(self) -> None:
+    def _import_movie_metadata(self, movie_number: str) -> MetadataImportResult:
         database = get_database()
         if database.is_closed():
             database.connect()
-
-    def _import_movie_metadata(self, movie_number: str) -> MetadataImportResult:
-        self._ensure_worker_database_ready()
         try:
             from src.service.catalog.plugin_sources import (
                 MetadataSourceError,
@@ -280,22 +688,6 @@ class MediaImportService:
             )
         return MetadataImportResult(movie_number=movie_number, movie_id=movie.id)
 
-    @staticmethod
-    def _subscribe_imported_movie(movie: Movie) -> None:
-        """Finalize 成功后订阅；订阅失败不能回滚已成功的媒体导入。"""
-        try:
-            from src.service.catalog.movie_subscription_service import (
-                MovieSubscriptionService,
-            )
-
-            MovieSubscriptionService.set_subscription(movie.movie_number, True)
-        except Exception as exc:
-            logger.warning(
-                "Import subscription failed movie_number={} detail={}",
-                movie.movie_number,
-                exc,
-            )
-
     @contextmanager
     def metadata_import_batch(
         self,
@@ -320,31 +712,6 @@ class MediaImportService:
                 for number in movie_numbers
             }
 
-    @staticmethod
-    def _load_source_snapshot(
-        download_task_id: int | None,
-    ) -> MediaSourceSnapshot | None:
-        if download_task_id is None:
-            return None
-        record = (
-            DownloadSubmissionRecord.select()
-            .where(
-                DownloadSubmissionRecord.task_id == download_task_id,
-                DownloadSubmissionRecord.state == "submitted",
-            )
-            .order_by(DownloadSubmissionRecord.id.desc())
-            .first()
-        )
-        if record is None:
-            return None
-        description = (record.description or "").strip()
-        return MediaSourceSnapshot(
-            release_title=(record.release_title or "").strip() or None,
-            description=description[:8000] or None,
-            indexer_name=(record.indexer_name or "").strip() or None,
-            info_hash=(record.info_hash or "").strip() or None,
-        )
-
     def _resolve_library_and_storage(
         self,
         library_id: int,
@@ -362,7 +729,7 @@ class MediaImportService:
             library, storage
         ):
             raise ApiError(422, "in_place_import_unsupported", "该媒体库不支持原地导入")
-        self._validate_storage_source(
+        _validate_storage_source(
             storage,
             source_ref=source_ref,
             source_disposition=source_disposition,
@@ -394,175 +761,8 @@ class MediaImportService:
             logger.exception("Provider import scan failed library_id={}", library_id)
             raise ApiError(502, "provider_scan_failed", "媒体提供方扫描失败") from exc
         for source in scanned_files:
-            self._validate_import_file(source)
+            _validate_import_file(source)
         return scanned_files
-
-    @staticmethod
-    def _filter_target_movie_sources(
-        scanned_files: tuple[ImportFile, ...],
-        *,
-        target_movie_number: str,
-        minimum_video_file_size: int,
-        failure_ctx: _ImportFailureContext,
-        failure_items: list[dict[str, Any]],
-    ) -> tuple[tuple[ImportFile, ...], int]:
-        # 下载任务导入只认准目标番号：资源包里解析出的其它番号（合集/捆绑）一律忽略，
-        # 避免把用户没有订阅的影片建库并强制订阅；解析不出番号的文件按目标番号导入。
-        target_key = normalize_movie_number(target_movie_number)
-        kept_sources: list[ImportFile] = []
-        skipped_count = 0
-        for source in scanned_files:
-            parsed = parse_movie_number_from_text(f"{source.name} {source.relative_path}")
-            if parsed and normalize_movie_number(parsed) != target_key:
-                logger.info(
-                    "Import source ignored; movie number differs from target "
-                    "library_id={} source={} parsed={} target={}",
-                    failure_ctx.library_id,
-                    source.name,
-                    parsed,
-                    target_key,
-                )
-                if (
-                    is_supported_video_file_name(source.name)
-                    and source.size_bytes >= minimum_video_file_size
-                ):
-                    skipped_count += 1
-                    failure_items.append(
-                        failure_ctx.make_item(
-                            source,
-                            reason=FAILURE_REASON_TARGET_MOVIE_NUMBER_MISMATCH,
-                            detail=f"文件名解析为 {parsed}，与目标 {target_movie_number} 不一致",
-                        )
-                    )
-                continue
-            kept_sources.append(source)
-        return tuple(kept_sources), skipped_count
-
-    @staticmethod
-    def _read_source_identity(
-        storage: Any,
-        source: ImportFile,
-        *,
-        library_id: int,
-        is_retry: bool = False,
-    ) -> str | None:
-        get_identity = getattr(storage, "get_import_source_identity", None)
-        if not callable(get_identity):
-            return None
-        try:
-            identity = get_identity(source=source)
-        except ProviderOperationError as exc:
-            logger.warning(
-                "Provider import source identity unavailable; falling back to regular import "
-                "library_id={} source={} code={}",
-                library_id,
-                source.name,
-                exc.code,
-            )
-            return None
-        except Exception:
-            if is_retry:
-                logger.warning(
-                    "Retry import source identity unavailable library_id={} source={}",
-                    library_id,
-                    source.name,
-                )
-            else:
-                logger.exception(
-                    "Provider import source identity failed; falling back to regular import "
-                    "library_id={} source={}",
-                    library_id,
-                    source.name,
-                )
-            return None
-        if identity is None:
-            return None
-        if not isinstance(identity, str) or not identity:
-            logger.warning(
-                "Provider returned invalid import source identity; falling back to regular import "
-                "library_id={} source={}",
-                library_id,
-                source.name,
-            )
-            return None
-        return identity
-
-    @classmethod
-    def _dedup_source_identities(
-        cls,
-        storage: Any,
-        library: MediaLibrary,
-        scanned_files: tuple[ImportFile, ...],
-        *,
-        minimum_video_file_size: int,
-        failure_ctx: _ImportFailureContext,
-        failure_items: list[dict[str, Any]],
-    ) -> tuple[tuple[ImportFile, ...], dict[str, str], int]:
-        if failure_ctx.source_disposition not in {"keep", "in_place"} or not callable(
-            getattr(storage, "get_import_source_identity", None)
-        ):
-            return scanned_files, {}, 0
-        identities: dict[str, str] = {}
-        for source in scanned_files:
-            if not is_supported_video_file_name(source.name):
-                continue
-            if failure_ctx.media_kind == "jav" and source.size_bytes < minimum_video_file_size:
-                continue
-            identity = cls._read_source_identity(storage, source, library_id=library.id)
-            if identity is not None:
-                identities[source.relative_path] = identity
-        if not identities:
-            return scanned_files, {}, 0
-        existing_identities = {
-            identity
-            for (identity,) in (
-                Media.select(Media.import_source_identity)
-                .where(
-                    (Media.library == library)
-                    & Media.import_source_identity.in_(list(identities.values()))
-                )
-                .tuples()
-            )
-        }
-        duplicate_paths = {
-            relative_path
-            for relative_path, identity in identities.items()
-            if identity in existing_identities
-        }
-        for source in scanned_files:
-            if source.relative_path in duplicate_paths:
-                failure_items.append(
-                    failure_ctx.make_item(source, reason=FAILURE_REASON_ALREADY_INDEXED_PATH)
-                )
-        kept = tuple(
-            source for source in scanned_files if source.relative_path not in duplicate_paths
-        )
-        return kept, identities, len(duplicate_paths)
-
-    @staticmethod
-    def _stage_import_file(
-        storage: Any,
-        *,
-        source: ImportFile,
-        placement: ImportPlacement,
-        source_disposition: str,
-        operation_key: str,
-    ) -> StagedMedia:
-        staged = storage.stage_import_file(
-            source=source,
-            placement=placement,
-            source_disposition=source_disposition,
-            operation_key=operation_key,
-        )
-        if not isinstance(staged, StagedMedia):
-            raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效暂存结果")
-        return staged
-
-    @staticmethod
-    def _persist_source_identity(media: Media | None, identity: str | None) -> None:
-        if identity is not None and media is not None:
-            media.import_source_identity = identity
-            media.save(only=[Media.import_source_identity])
 
     def _import_single_video(
         self,
@@ -585,7 +785,7 @@ class MediaImportService:
         failure_reason: str | None = None
         failure_detail = ""
         try:
-            staged = self._stage_import_file(
+            staged = _stage_import_file(
                 ctx.storage,
                 source=source,
                 placement=placement,
@@ -605,7 +805,7 @@ class MediaImportService:
                     )
                     raise RuntimeError(failure_detail)
                 movie = Movie.get_by_id(metadata.movie_id)
-                media = self._create_media(
+                media = _create_media(
                     storage=ctx.storage,
                     movie=movie,
                     video_item=None,
@@ -621,8 +821,8 @@ class MediaImportService:
                 )
             else:
                 with get_database().atomic():
-                    video = VideoItem.create(title=self._title_for(source))
-                    media = self._create_media(
+                    video = VideoItem.create(title=_title_for(source))
+                    media = _create_media(
                         storage=ctx.storage,
                         movie=None,
                         video_item=video,
@@ -634,11 +834,9 @@ class MediaImportService:
                         tag_rules=ctx.tag_rules,
                     )
                     if ctx.collection_id is not None:
-                        from src.service.videos.video_collection_service import (
-                            VideoCollectionService,
-                        )
+                        from src.service.videos import video_collection_service
 
-                        VideoCollectionService.add_video(ctx.collection_id, video.id)
+                        video_collection_service.add_video(ctx.collection_id, video.id)
                 ctx.created_video_ids.append(video.id)
         except Exception as exc:
             reason, detail = _failure_reason_and_detail(
@@ -647,7 +845,7 @@ class MediaImportService:
             ctx.failure_items.append(
                 ctx.failure_ctx.make_item(source, reason=reason, detail=detail)
             )
-            self._abort_staged(ctx.storage, staged)
+            _abort_staged(ctx.storage, staged)
             return 0, 1, None
 
         try:
@@ -664,17 +862,19 @@ class MediaImportService:
             )
             return 0, 1, exc
 
-        self._persist_source_identity(media, ctx.import_source_identities.get(source.relative_path))
+        _persist_source_identity(
+            media, ctx.import_source_identities.get(source.relative_path)
+        )
         failed_delta = 0
         if ctx.failure_ctx.media_kind == "jav" and movie is not None:
-            self._subscribe_imported_movie(movie)
-            failed_delta = self._import_sidecar_subtitles(
+            _subscribe_imported_movie(movie)
+            failed_delta = _import_sidecar_subtitles(
                 ctx,
                 video_source=source,
                 movie_number=movie_number,
             )
         if video is not None and media is not None:
-            self._generate_video_cover(storage=ctx.storage, video=video, media=media)
+            _generate_video_cover(storage=ctx.storage, video=video, media=media)
         return 1, failed_delta, None
 
     def import_from_source(
@@ -690,7 +890,7 @@ class MediaImportService:
         target_movie_number: str | None = None,
         download_task_id: int | None = None,
     ) -> ImportResult:
-        try:
+        with self:
             return self._run_import_from_source(
                 source_ref=source_ref,
                 library_id=library_id,
@@ -702,8 +902,6 @@ class MediaImportService:
                 target_movie_number=target_movie_number,
                 download_task_id=download_task_id,
             )
-        finally:
-            self.close()
 
     def _run_import_from_source(
         self,
@@ -723,13 +921,15 @@ class MediaImportService:
         if media_kind not in {"jav", "video"}:
             raise ApiError(422, "invalid_media_kind", "无效的媒体类型")
         if media_kind == "jav" and collection_id is not None:
-            raise ApiError(422, "invalid_collection", "jav import does not support collection_id")
+            raise ApiError(
+                422, "invalid_collection", "jav import does not support collection_id"
+            )
         library, storage = self._resolve_library_and_storage(
             library_id,
             source_ref=source_ref,
             source_disposition=source_disposition,
         )
-        source_snapshot = self._load_source_snapshot(download_task_id)
+        source_snapshot = _load_source_snapshot(download_task_id)
         if collection_id is not None and VideoCollection.get_or_none(
             VideoCollection.id == collection_id
         ) is None:
@@ -756,7 +956,7 @@ class MediaImportService:
         failure_items: list[dict[str, Any]] = []
         imported_count = skipped_count = failed_count = 0
         if target_movie_number:
-            scanned_files, target_skipped = self._filter_target_movie_sources(
+            scanned_files, target_skipped = _filter_target_movie_sources(
                 scanned_files,
                 target_movie_number=target_movie_number,
                 minimum_video_file_size=minimum_video_file_size,
@@ -765,7 +965,7 @@ class MediaImportService:
             )
             skipped_count += target_skipped
 
-        scanned_files, import_source_identities, dup_skipped = self._dedup_source_identities(
+        scanned_files, import_source_identities, dup_skipped = _dedup_source_identities(
             storage,
             library,
             scanned_files,
@@ -775,7 +975,7 @@ class MediaImportService:
         )
         skipped_count += dup_skipped
 
-        subtitle_sources = tuple(source for source in scanned_files if self._is_srt(source))
+        subtitle_sources = tuple(source for source in scanned_files if _is_srt(source))
         operation_namespace = operation_namespace or f"import:{uuid4().hex}"
         total = len(scanned_files)
         logger.info(
@@ -816,7 +1016,7 @@ class MediaImportService:
         }
         with self.metadata_import_batch(sorted(metadata_numbers)) as metadata_futures:
             tag_rules: tuple[MediaTagRule, ...] = (
-                MediaTagService.load_active_rules()
+                media_tag_service.load_active_rules()
                 if media_kind == "jav" and scanned_files
                 else ()
             )
@@ -843,23 +1043,29 @@ class MediaImportService:
                         failed_count,
                     )
                 if not is_supported_video_file_name(source.name):
-                    if not self._is_srt(source):
+                    if not _is_srt(source):
                         skipped_count += 1
                         failure_items.append(
-                            failure_ctx.make_item(source, reason=FAILURE_REASON_UNSUPPORTED_FORMAT)
+                            failure_ctx.make_item(
+                                source, reason=FAILURE_REASON_UNSUPPORTED_FORMAT
+                            )
                         )
                     continue
                 if media_kind == "jav" and source.size_bytes < minimum_video_file_size:
                     skipped_count += 1
                     failure_items.append(
-                        failure_ctx.make_item(source, reason=FAILURE_REASON_FILE_TOO_SMALL)
+                        failure_ctx.make_item(
+                            source, reason=FAILURE_REASON_FILE_TOO_SMALL
+                        )
                     )
                     continue
 
                 movie_number: str | None = None
                 if media_kind == "jav":
                     movie_number = (
-                        parse_movie_number_from_text(f"{source.name} {source.relative_path}")
+                        parse_movie_number_from_text(
+                            f"{source.name} {source.relative_path}"
+                        )
                         # 目标番号是权威身份：启发式解析失败时直接采用，避免解析问题导致丢片。
                         or target_movie_number
                     )
@@ -877,7 +1083,7 @@ class MediaImportService:
                         ctx,
                         source=source,
                         movie_number=movie_number,
-                        operation_key=self._operation_key(operation_namespace, index),
+                        operation_key=f"{operation_namespace}:{index}",
                     )
                     imported_count += imported_delta
                     failed_count += failed_delta
@@ -921,14 +1127,12 @@ class MediaImportService:
         operation_key: str,
     ) -> dict[str, Any]:
         """用人工选定的元数据，直接重试一个已扫描到的源文件。"""
-        try:
+        with self:
             return self._run_retry_failed_file(
                 failure_item=failure_item,
                 candidate_id=candidate_id,
                 operation_key=operation_key,
             )
-        finally:
-            self.close()
 
     def _run_retry_failed_file(
         self,
@@ -951,7 +1155,7 @@ class MediaImportService:
             size_bytes=int(failure_item.get("size_bytes") or 0),
             is_video=True,
         )
-        self._validate_import_file(source)
+        _validate_import_file(source)
         library_id = int(failure_item["library_id"])
         source_disposition = failure_item.get("source_disposition", "keep")
         library, storage = self._resolve_library_and_storage(
@@ -966,14 +1170,12 @@ class MediaImportService:
             and not isinstance(raw_download_task_id, bool)
             else None
         )
-        source_snapshot = self._load_source_snapshot(download_task_id)
-        tag_rules = MediaTagService.load_active_rules()
+        source_snapshot = _load_source_snapshot(download_task_id)
+        tag_rules = media_tag_service.load_active_rules()
 
-        from src.service.transfers.imports.metadata_search_service import (
-            MovieMetadataSearchService,
-        )
+        from src.service.transfers.imports import metadata_search_service
 
-        with MovieMetadataSearchService.fetch_candidate(candidate_id) as (
+        with metadata_search_service.fetch_candidate(candidate_id) as (
             detail,
             metadata_source,
         ):
@@ -982,7 +1184,7 @@ class MediaImportService:
                 relative_path=f"jav/{detail.movie_number}/{source.name}"
             )
             try:
-                staged = self._stage_import_file(
+                staged = _stage_import_file(
                     storage,
                     source=source,
                     placement=placement,
@@ -993,7 +1195,7 @@ class MediaImportService:
                     detail,
                     metadata_source,
                 )
-                media = self._create_media(
+                media = _create_media(
                     storage=storage,
                     movie=movie,
                     video_item=None,
@@ -1005,10 +1207,10 @@ class MediaImportService:
                     tag_rules=tag_rules,
                 )
             except ProviderOperationError as exc:
-                self._abort_staged(storage, staged)
+                _abort_staged(storage, staged)
                 raise provider_error(exc) from exc
             except Exception:
-                self._abort_staged(storage, staged)
+                _abort_staged(storage, staged)
                 raise
 
             try:
@@ -1016,12 +1218,12 @@ class MediaImportService:
             except ProviderOperationError as exc:
                 raise provider_error(exc) from exc
 
-            self._subscribe_imported_movie(movie)
+            _subscribe_imported_movie(movie)
             if source_disposition in {"keep", "in_place"}:
-                identity = self._read_source_identity(
+                identity = _read_source_identity(
                     storage, source, library_id=library_id, is_retry=True
                 )
-                self._persist_source_identity(media, identity)
+                _persist_source_identity(media, identity)
 
         return {
             "imported_count": 1,
@@ -1038,213 +1240,3 @@ class MediaImportService:
             "movie_id": movie.id,
             "media_id": media.id,
         }
-
-    @staticmethod
-    def _make_failure_item(
-        source: ImportFile,
-        *,
-        reason: str,
-        detail: str = "",
-        library_id: int,
-        media_kind: str,
-        source_disposition: str,
-        download_task_id: int | None = None,
-    ) -> dict[str, Any]:
-        item = make_failure_item(source.relative_path, reason, detail)
-        item.update(
-            {
-                "id": uuid4().hex,
-                "name": source.name,
-                "relative_path": source.relative_path,
-                "size_bytes": source.size_bytes,
-                "is_video": source.is_video,
-                "source_ref": dict(source.source_ref),
-                "library_id": library_id,
-                "media_kind": media_kind,
-                "source_disposition": source_disposition,
-                "download_task_id": download_task_id,
-                "state": "pending",
-                "retry_task_run_id": None,
-                "resolved_movie_id": None,
-                "resolved_media_id": None,
-                "last_retry_error": None,
-            }
-        )
-        return item
-
-    @staticmethod
-    def _create_media(
-        *,
-        storage,
-        movie,
-        video_item,
-        library,
-        source: ImportFile,
-        staged: StagedMedia,
-        source_snapshot: MediaSourceSnapshot | None = None,
-        download_task_id: int | None = None,
-        tag_rules: Sequence[MediaTagRule] = (),
-    ) -> Media:
-        with get_database().atomic():
-            media = Media.create(
-                movie=movie,
-                video_item=video_item,
-                library=library,
-                storage_ref=staged.storage_ref,
-                file_name=source.name,
-                file_size_bytes=staged.size_bytes,
-                duration_seconds=max(0, staged.duration_seconds or 0),
-                video_info=staged.video_info,
-                resolution=normalize_media_resolution(staged.resolution),
-                valid=True,
-                release_title=(
-                    source_snapshot.release_title if source_snapshot is not None else None
-                ),
-                release_description=(
-                    source_snapshot.description if source_snapshot is not None else None
-                ),
-                source_indexer=(
-                    source_snapshot.indexer_name if source_snapshot is not None else None
-                ),
-                info_hash=(
-                    source_snapshot.info_hash if source_snapshot is not None else None
-                ),
-                download_task_id=download_task_id,
-            )
-            file_hash = storage.compute_file_hash(media=media_handle_for(media))
-            if not isinstance(file_hash, str) or not file_hash:
-                raise ValueError("provider returned an invalid media file hash")
-            media.file_hash = file_hash
-            media.save(only=[Media.file_hash])
-            if movie is not None:
-                MediaTagService.attach_matching_tags(
-                    media,
-                    tag_rules,
-                    release_title=media.release_title,
-                    release_description=media.release_description,
-                )
-        try:
-            # 同文件已在别处导入过时直接收养既有缩略图，省一次远端抽帧。
-            # 收养只是优化：失败不能把已完成的媒体创建一起回滚。
-            ThumbnailAdoptionService.adopt_for_media(media)
-        except Exception:
-            logger.exception(
-                "Adopt imported media thumbnails failed media_id={}", media.id
-            )
-        return media
-
-    @staticmethod
-    def _generate_video_cover(*, storage: Any, video: VideoItem, media: Media) -> None:
-        open_cover_source = getattr(storage, "open_cover_source", None)
-        if not callable(open_cover_source):
-            logger.warning(
-                "Video cover skipped because provider does not support cover source video_id={}",
-                video.id,
-            )
-            return
-        try:
-            with open_cover_source(media=media_handle_for(media)) as source:
-                VideoCoverService.generate_cover(video, source)
-        except Exception as exc:
-            logger.warning("Video cover skipped video_id={} detail={}", video.id, exc)
-
-    @staticmethod
-    def _title_for(source: ImportFile) -> str:
-        name = source.name
-        return name.rsplit(".", 1)[0] if "." in name else name
-
-    @staticmethod
-    def _is_srt(source: ImportFile) -> bool:
-        return source.name.lower().endswith(".srt")
-
-    @classmethod
-    def _import_sidecar_subtitles(
-        cls,
-        ctx: _ImportRunContext,
-        *,
-        video_source: ImportFile,
-        movie_number: str,
-    ) -> int:
-        video_parent = PurePosixPath(video_source.relative_path).parent
-        failed_count = 0
-        for subtitle_source in ctx.subtitle_sources:
-            if subtitle_source.relative_path in ctx.imported_subtitle_paths:
-                continue
-            if PurePosixPath(subtitle_source.relative_path).parent != video_parent:
-                continue
-            if not subtitle_matches_movie_number(subtitle_source.name, movie_number):
-                continue
-            ctx.imported_subtitle_paths.add(subtitle_source.relative_path)
-            try:
-                imported_file = ctx.storage.read_import_file(source=subtitle_source)
-                if (
-                    not isinstance(imported_file, ImportFileContent)
-                    or not isinstance(imported_file.content, bytes)
-                    or not isinstance(imported_file.deletion_receipt, dict)
-                    or not imported_file.deletion_receipt
-                ):
-                    raise ValueError("provider returned invalid subtitle content")
-                result = MovieSubtitleService.import_subtitle_content(
-                    movie_number,
-                    imported_file.content,
-                    subtitle_source.name,
-                )
-                if result.status not in {
-                    SubtitleImportStatus.IMPORTED,
-                    SubtitleImportStatus.DUPLICATE,
-                }:
-                    raise ValueError(f"subtitle import rejected: {result.status}")
-                if ctx.failure_ctx.source_disposition == "delete_after_commit":
-                    ctx.storage.delete_import_file(receipt=imported_file.deletion_receipt)
-            except Exception as exc:
-                reason, detail = _failure_reason_and_detail(exc)
-                logger.warning(
-                    "Import sidecar subtitle failed movie_number={} source={} detail={}",
-                    movie_number,
-                    subtitle_source.name,
-                    detail,
-                )
-                ctx.failure_items.append(
-                    ctx.failure_ctx.make_item(
-                        subtitle_source, reason=reason, detail=detail
-                    )
-                )
-                failed_count += 1
-        return failed_count
-
-    @staticmethod
-    def _validate_import_file(source: object) -> None:
-        if not isinstance(source, ImportFile):
-            raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效文件")
-        name = source.name
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or name in {".", ".."}
-            or "/" in name
-            or "\\" in name
-            or "\x00" in name
-        ):
-            raise ApiError(502, "provider_invalid_response", "媒体提供方返回了不安全文件名")
-        if (
-            not isinstance(source.size_bytes, int)
-            or isinstance(source.size_bytes, bool)
-            or source.size_bytes < 0
-            or not isinstance(source.is_video, bool)
-        ):
-            raise ApiError(
-                502, "provider_invalid_response", "媒体提供方返回了无效文件信息"
-            )
-
-    @staticmethod
-    def _operation_key(operation_namespace: str, index: int) -> str:
-        return f"{operation_namespace}:{index}"
-
-    @staticmethod
-    def _abort_staged(storage, staged: object) -> None:
-        if not isinstance(staged, StagedMedia):
-            return
-        try:
-            storage.abort_import(receipt=staged.receipt)
-        except Exception:
-            logger.exception("Provider import abort failed")

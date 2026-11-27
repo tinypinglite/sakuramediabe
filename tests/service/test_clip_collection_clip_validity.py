@@ -1,5 +1,5 @@
 from src.model import ClipCollection, ClipCollectionItem, MediaClip
-from src.service.collections.clip_collection_service import ClipCollectionService
+from src.service.collections import clip_collection_service
 
 
 def test_clip_collection_list_omits_empty_clip_placeholder(test_db):
@@ -14,9 +14,9 @@ def test_clip_collection_list_omits_empty_clip_placeholder(test_db):
     collection = ClipCollection.create(name="empty-clip-collection", description="")
     ClipCollectionItem.create(collection=collection, clip=clip, position=0)
 
-    result = ClipCollectionService.list_collection_clips(collection.id)
-    summary = ClipCollectionService.list_collections()
-    detail = ClipCollectionService.get_collection(collection.id)
+    result = clip_collection_service.list_collection_clips(collection.id)
+    summary = clip_collection_service.list_collections()
+    detail = clip_collection_service.get_collection(collection.id)
 
     assert result.total == 0
     assert result.items == []

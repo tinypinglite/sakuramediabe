@@ -10,7 +10,12 @@ from pydantic import BaseModel
 
 from src.config.config import register_settings_reload_hook
 
-from .qdrant_base import QdrantDenseVectorStoreBase, qdrant_models
+from .qdrant_base import (
+    QdrantDenseVectorStore,
+    normalize_cosine_score,
+    prepare_vector,
+    qdrant_models,
+)
 
 
 class ThumbnailVectorRecord(BaseModel):
@@ -29,7 +34,7 @@ class ThumbnailVectorSearchHit(BaseModel):
     score: float
 
 
-class QdrantThumbnailStore(QdrantDenseVectorStoreBase[ThumbnailVectorSearchHit]):
+class QdrantThumbnailStore(QdrantDenseVectorStore):
     # v0.5.3 的同名集合保存 JoyTag 向量；换名可避免把旧向量误当成 SigLIP2 数据复用。
     COLLECTION_NAME = "media_thumbnail_vectors_siglip2_v1"
     PAYLOAD_INDEX_FIELDS = ("movie_id", "media_id")
@@ -41,7 +46,7 @@ class QdrantThumbnailStore(QdrantDenseVectorStoreBase[ThumbnailVectorSearchHit])
         points = [
             models.PointStruct(
                 id=int(item.thumbnail_id),
-                vector=self._prepare_vector(item.vector),
+                vector=prepare_vector(item.vector),
                 payload={
                     "media_id": int(item.media_id),
                     "movie_id": int(item.movie_id),
@@ -50,7 +55,7 @@ class QdrantThumbnailStore(QdrantDenseVectorStoreBase[ThumbnailVectorSearchHit])
             )
             for item in records
         ]
-        self._upsert_points(points, collection_name=self.collection_name)
+        self._conn.upsert_points(points, collection_name=self.collection_name)
 
     def delete_by_thumbnail_ids(self, thumbnail_ids: Sequence[int]) -> None:
         self.delete_by_ids(thumbnail_ids)
@@ -59,7 +64,7 @@ class QdrantThumbnailStore(QdrantDenseVectorStoreBase[ThumbnailVectorSearchHit])
         if not self._has_collection():
             return
         models = qdrant_models()
-        self._get_client().delete(
+        self._conn.get_client().delete(
             collection_name=self.collection_name,
             points_selector=models.FilterSelector(
                 filter=models.Filter(
@@ -81,7 +86,7 @@ class QdrantThumbnailStore(QdrantDenseVectorStoreBase[ThumbnailVectorSearchHit])
             media_id=int(payload["media_id"]),
             movie_id=int(payload["movie_id"]),
             offset_seconds=int(payload["offset_seconds"]),
-            score=self._normalize_cosine_score(point.score),
+            score=normalize_cosine_score(point.score),
         )
 
 

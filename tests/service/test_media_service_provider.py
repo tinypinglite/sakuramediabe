@@ -4,7 +4,6 @@ from src.plugins.provider_protocol import (
     ProviderOperationError,
 )
 from src.service.playback import media_service
-from src.service.playback.media_service import MediaService
 
 
 def _create_movie(movie_number: str, *, subscribed: bool) -> Movie:
@@ -57,7 +56,7 @@ def test_delete_media_cleans_host_record_when_provider_reports_missing(
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
     _patch_thumbnail_store(monkeypatch)
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     assert Media.get_or_none(Media.id == media.id) is None
 
@@ -76,7 +75,7 @@ def test_delete_last_media_marks_subscription_for_replacement(test_db, monkeypat
     media = _create_media(movie, library, "replacement.mp4")
     _patch_thumbnail_store(monkeypatch)
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     stored = Movie.get_by_id(movie.id)
     assert stored.media_replacement_pending is True
@@ -95,10 +94,10 @@ def test_delete_media_only_marks_replacement_after_last_copy(test_db, monkeypatc
     second = _create_media(movie, library, "second.mp4")
     _patch_thumbnail_store(monkeypatch)
 
-    MediaService.delete_media(first.id)
+    media_service.delete_media(first.id)
     assert Movie.get_by_id(movie.id).media_replacement_pending is False
 
-    MediaService.delete_media(second.id)
+    media_service.delete_media(second.id)
     assert Movie.get_by_id(movie.id).media_replacement_pending is True
 
 
@@ -112,6 +111,6 @@ def test_delete_last_media_does_not_mark_unsubscribed_movie(test_db, monkeypatch
     media = _create_media(movie, library, "unsubscribed.mp4")
     _patch_thumbnail_store(monkeypatch)
 
-    MediaService.delete_media(media.id)
+    media_service.delete_media(media.id)
 
     assert Movie.get_by_id(movie.id).media_replacement_pending is False

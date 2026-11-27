@@ -1,13 +1,11 @@
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie
-from src.service.discovery.moment_recommendation_service import (
-    MomentRecommendationService,
-)
+from src.service.discovery import moment_recommendation_service
 
 
 def test_generate_recommendations_emits_visible_progress(test_db):
     payloads: list[dict] = []
 
-    stats = MomentRecommendationService().generate_recommendations(
+    stats = moment_recommendation_service.generate_recommendations(
         progress_callback=payloads.append
     )
 
@@ -36,19 +34,19 @@ def test_popular_candidates_batch_loads_thumbnails_without_n_plus_1(test_db, mon
         MediaThumbnail.create(media=media, image=image, offset=350)
 
     batch_calls: list[list[int]] = []
-    original_loader = MomentRecommendationService._load_thumbnails_by_movie_ids
+    original_loader = moment_recommendation_service._load_thumbnails_by_movie_ids
 
-    def _spy(cls, movie_ids):
+    def _spy(movie_ids):
         batch_calls.append(list(movie_ids))
         return original_loader(movie_ids)
 
     monkeypatch.setattr(
-        MomentRecommendationService,
+        moment_recommendation_service,
         "_load_thumbnails_by_movie_ids",
-        classmethod(_spy),
+        _spy,
     )
 
-    stats = MomentRecommendationService().generate_recommendations(limit=5)
+    stats = moment_recommendation_service.generate_recommendations(limit=5)
 
     assert stats["popular_candidates"] == 5
     assert stats["stored_items"] == 5

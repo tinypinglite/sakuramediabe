@@ -4,7 +4,7 @@ from math import log1p
 import pytest
 
 from src.model import Actor, Media, MediaLibrary, Movie, MovieActor
-from src.service.discovery.hot_actress_release_service import HotActressReleaseService
+from src.service.discovery import hot_actress_release_service
 
 TODAY = date(2026, 8, 23)
 
@@ -37,7 +37,7 @@ def test_hot_actress_releases_use_only_matured_single_female_history_and_keep_du
     test_db,
     monkeypatch,
 ):
-    monkeypatch.setattr(HotActressReleaseService, "_today", staticmethod(lambda: TODAY))
+    monkeypatch.setattr(hot_actress_release_service, "_today", lambda: TODAY)
     actress = _create_actor("lead")
     second_actress = _create_actor("second")
     male_actor = _create_actor("male", gender=2)
@@ -60,10 +60,10 @@ def test_hot_actress_releases_use_only_matured_single_female_history_and_keep_du
     _create_movie("MALE-ONLY", TODAY + timedelta(days=15), 0, [male_actor])
     _create_movie("COLLECTION-CANDIDATE", TODAY + timedelta(days=15), 0, [actress], is_collection=True)
 
-    actor_evidence = HotActressReleaseService._history_actor_evidence(TODAY)
+    actor_evidence = hot_actress_release_service._history_actor_evidence(TODAY)
     assert actor_evidence[actress.id].movie_count == 4
 
-    response = HotActressReleaseService.list_items(page=1, page_size=20)
+    response = hot_actress_release_service.list_items(page=1, page_size=20)
     items_by_number = {item.movie_number: item for item in response.items}
     assert set(items_by_number) == {
         "MULTI-FEMALE",
@@ -91,15 +91,15 @@ def test_hot_actress_releases_use_only_matured_single_female_history_and_keep_du
 
 
 def test_hot_actress_releases_paginate_scored_movies(test_db, monkeypatch):
-    monkeypatch.setattr(HotActressReleaseService, "_today", staticmethod(lambda: TODAY))
+    monkeypatch.setattr(hot_actress_release_service, "_today", lambda: TODAY)
     actress = _create_actor("lead")
     for index, age_days in enumerate((170, 140, 100), start=1):
         _create_movie(f"HISTORY-{index}", TODAY - timedelta(days=age_days), 900, [actress])
     for index in range(3):
         _create_movie(f"NEW-{index}", TODAY + timedelta(days=index), 0, [actress])
 
-    first_page = HotActressReleaseService.list_items(page=1, page_size=2)
-    second_page = HotActressReleaseService.list_items(page=2, page_size=2)
+    first_page = hot_actress_release_service.list_items(page=1, page_size=2)
+    second_page = hot_actress_release_service.list_items(page=2, page_size=2)
 
     assert first_page.total == 3
     assert [item.movie_number for item in first_page.items] == ["NEW-2", "NEW-1"]

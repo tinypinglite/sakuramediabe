@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 from src.model import Movie, MovieTag, Tag
-from src.service.catalog.tag_service import TagNameNormalizeService
+from src.service.catalog import tag_service
 
 
 def _reporter():
@@ -20,7 +20,7 @@ def test_normalize_merges_same_target_and_keeps_unknown_tags(test_db):
     MovieTag.create(movie=second, tag=unknown)
     reporter, events = _reporter()
 
-    stats = TagNameNormalizeService.normalize_tags(
+    stats = tag_service.normalize_tags(
         reporter=reporter, language="zh-CN"
     )
 
@@ -38,10 +38,10 @@ def test_normalize_renames_when_target_does_not_exist_and_is_idempotent(test_db)
     MovieTag.create(movie=movie, tag=tag)
     reporter, _ = _reporter()
 
-    first = TagNameNormalizeService.normalize_tags(
+    first = tag_service.normalize_tags(
         reporter=reporter, language="zh-CN"
     )
-    second = TagNameNormalizeService.normalize_tags(
+    second = tag_service.normalize_tags(
         reporter=reporter, language="zh-CN"
     )
 

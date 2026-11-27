@@ -38,7 +38,7 @@ from src.schema.system.status import (
     StatusWatchTrendResource,
 )
 from src.service.catalog.movie_query_service import is_watch_finished
-from src.service.playback.media_tag_service import MediaTagService
+from src.service.playback import media_tag_service
 
 WATCH_TREND_DAY_COUNTS = {
     StatusWatchTrendRange.LAST_7_DAYS: 7,
@@ -74,7 +74,7 @@ def list_movie_media_summaries(
         .order_by(Media.movie, Media.id)
         .dicts()
     )
-    tags_by_media_id = MediaTagService.list_briefs_by_media_ids(
+    tags_by_media_id = media_tag_service.list_briefs_by_media_ids(
         [int(row["id"]) for row in rows]
     )
     summaries: dict[str, list[MediaSummaryResource]] = {}
@@ -109,7 +109,7 @@ def list_media_detail_items(
 
     media_ids = [media.id for media in media_items]
     tags_by_media_id = (
-        MediaTagService.list_briefs_by_media_ids(media_ids) if include_tags else {}
+        media_tag_service.list_briefs_by_media_ids(media_ids) if include_tags else {}
     )
     progress_items = {
         progress.media_id: progress
@@ -163,117 +163,111 @@ def list_media_detail_items(
     return resources
 
 
-class WatchTrendService:
-    """按最后观看时间聚合播放域观看分布。"""
+def _shift_month(source: date, months: int) -> date:
+    month_index = source.year * 12 + (source.month - 1) + months
+    return date(month_index // 12, month_index % 12 + 1, 1)
 
-    @staticmethod
-    def _watched_progress_condition():
-        return (
-            (MediaProgress.position_seconds > 0)
-            & MediaProgress.last_watched_at.is_null(False)
-        )
 
-    @staticmethod
-    def _local_day_start_utc(local_date: date, runtime_timezone) -> datetime:
-        return to_db_utc_naive(
-            datetime.combine(local_date, datetime.min.time()), assume_tz=runtime_timezone
-        )
+def _period_key(local_time: date | datetime, granularity: StatusWatchTrendGranularity) -> str:
+    if granularity is StatusWatchTrendGranularity.DAY:
+        return local_time.date().isoformat()
+    return f"{local_time.year:04d}-{local_time.month:02d}"
 
-    @staticmethod
-    def _shift_month(source: date, months: int) -> date:
-        month_index = source.year * 12 + (source.month - 1) + months
-        return date(month_index // 12, month_index % 12 + 1, 1)
 
-    @staticmethod
-    def _period_key(
-        local_time: date | datetime, granularity: StatusWatchTrendGranularity
-    ) -> str:
-        if granularity is StatusWatchTrendGranularity.DAY:
-            return local_time.date().isoformat()
-        return f"{local_time.year:04d}-{local_time.month:02d}"
-
-    @classmethod
-    def _periods(
-        cls,
-        start_local_date: date | None,
-        today: date,
-        granularity: StatusWatchTrendGranularity,
-    ) -> list[str]:
-        if start_local_date is None:
-            return []
-        if granularity is StatusWatchTrendGranularity.DAY:
-            periods = []
-            cursor = start_local_date
-            while cursor <= today:
-                periods.append(cursor.isoformat())
-                cursor += timedelta(days=1)
-            return periods
-        last_month = date(today.year, today.month, 1)
-        periods = []
-        cursor = date(start_local_date.year, start_local_date.month, 1)
-        while cursor <= last_month:
-            periods.append(cls._period_key(cursor, granularity))
-            cursor = cls._shift_month(cursor, 1)
+def _build_periods(
+    start_local_date: date | None,
+    today: date,
+    granularity: StatusWatchTrendGranularity,
+) -> list[str]:
+    if start_local_date is None:
+        return []
+    periods: list[str] = []
+    if granularity is StatusWatchTrendGranularity.DAY:
+        cursor = start_local_date
+        while cursor <= today:
+            periods.append(cursor.isoformat())
+            cursor += timedelta(days=1)
         return periods
 
-    @classmethod
-    def get_watch_trend(
-        cls, range_value: StatusWatchTrendRange
-    ) -> StatusWatchTrendResource:
-        runtime_timezone = get_runtime_timezone()
-        today = runtime_now().date()
-        granularity = (
-            StatusWatchTrendGranularity.DAY
-            if range_value in WATCH_TREND_DAY_COUNTS
-            else StatusWatchTrendGranularity.MONTH
-        )
-        day_count = WATCH_TREND_DAY_COUNTS.get(range_value)
-        if day_count is not None:
-            start_local_date: date | None = today - timedelta(days=day_count - 1)
-        elif range_value is StatusWatchTrendRange.LAST_YEAR:
-            start_local_date = cls._shift_month(
-                date(today.year, today.month, 1), -(WATCH_TREND_LAST_YEAR_MONTHS - 1)
-            )
-        else:
-            earliest = (
-                MediaProgress.select(fn.MIN(MediaProgress.last_watched_at))
-                .where(cls._watched_progress_condition())
-                .scalar()
-            )
-            start_local_date = (
-                None if earliest is None else to_runtime_local_naive(earliest).date()
-            )
+    last_month = date(today.year, today.month, 1)
+    cursor = date(start_local_date.year, start_local_date.month, 1)
+    while cursor <= last_month:
+        periods.append(_period_key(cursor, granularity))
+        cursor = _shift_month(cursor, 1)
+    return periods
 
-        bucket_movies: dict[str, set[str]] = {}
-        if start_local_date is not None:
-            window_start_utc = cls._local_day_start_utc(start_local_date, runtime_timezone)
-            window_end_utc = cls._local_day_start_utc(
-                today + timedelta(days=1), runtime_timezone
-            )
-            rows = (
-                MediaProgress.select(MediaProgress.last_watched_at, Media.movie)
-                .join(Media)
-                .where(
-                    cls._watched_progress_condition()
-                    & Media.movie.is_null(False)
-                    & (MediaProgress.last_watched_at >= window_start_utc)
-                    & (MediaProgress.last_watched_at < window_end_utc)
-                )
-                .tuples()
-            )
-            for watched_at, movie_number in rows:
-                period = cls._period_key(to_runtime_local_naive(watched_at), granularity)
-                bucket_movies.setdefault(period, set()).add(movie_number)
 
-        buckets = [
-            StatusWatchTrendBucket(period=period, count=len(bucket_movies.get(period, ())))
-            for period in cls._periods(start_local_date, today, granularity)
-        ]
-        return StatusWatchTrendResource(
-            range=range_value,
-            granularity=granularity,
-            watched_movie_count=len(
-                {number for numbers in bucket_movies.values() for number in numbers}
-            ),
-            buckets=buckets,
+def get_watch_trend(range_value: StatusWatchTrendRange) -> StatusWatchTrendResource:
+    """按最后观看时间聚合播放域观看分布。"""
+    runtime_timezone = get_runtime_timezone()
+    today = runtime_now().date()
+    granularity = (
+        StatusWatchTrendGranularity.DAY
+        if range_value in WATCH_TREND_DAY_COUNTS
+        else StatusWatchTrendGranularity.MONTH
+    )
+    watched_condition = (MediaProgress.position_seconds > 0) & MediaProgress.last_watched_at.is_null(
+        False
+    )
+
+    day_count = WATCH_TREND_DAY_COUNTS.get(range_value)
+    if day_count is not None:
+        start_local_date: date | None = today - timedelta(days=day_count - 1)
+    elif range_value is StatusWatchTrendRange.LAST_YEAR:
+        start_local_date = _shift_month(
+            date(today.year, today.month, 1), -(WATCH_TREND_LAST_YEAR_MONTHS - 1)
         )
+    else:
+        earliest = (
+            MediaProgress.select(fn.MIN(MediaProgress.last_watched_at))
+            .where(watched_condition)
+            .scalar()
+        )
+        start_local_date = None if earliest is None else to_runtime_local_naive(earliest).date()
+
+    bucket_movies: dict[str, set[str]] = {}
+    if start_local_date is not None:
+        window_start_utc = to_db_utc_naive(
+            datetime.combine(start_local_date, datetime.min.time()),
+            assume_tz=runtime_timezone,
+        )
+        window_end_utc = to_db_utc_naive(
+            datetime.combine(today + timedelta(days=1), datetime.min.time()),
+            assume_tz=runtime_timezone,
+        )
+        rows = (
+            MediaProgress.select(MediaProgress.last_watched_at, Media.movie)
+            .join(Media)
+            .where(
+                watched_condition
+                & Media.movie.is_null(False)
+                & (MediaProgress.last_watched_at >= window_start_utc)
+                & (MediaProgress.last_watched_at < window_end_utc)
+            )
+            .tuples()
+        )
+        for watched_at, movie_number in rows:
+            period = _period_key(to_runtime_local_naive(watched_at), granularity)
+            bucket_movies.setdefault(period, set()).add(movie_number)
+
+    buckets = [
+        StatusWatchTrendBucket(period=period, count=len(bucket_movies.get(period, ())))
+        for period in _build_periods(start_local_date, today, granularity)
+    ]
+    return StatusWatchTrendResource(
+        range=range_value,
+        granularity=granularity,
+        watched_movie_count=len(
+            {number for numbers in bucket_movies.values() for number in numbers}
+        ),
+        buckets=buckets,
+    )
+
+
+__all__ = [
+    "WATCH_TREND_DAY_COUNTS",
+    "WATCH_TREND_LAST_YEAR_MONTHS",
+    "get_watch_trend",
+    "list_media_detail_items",
+    "list_movie_media_summaries",
+]

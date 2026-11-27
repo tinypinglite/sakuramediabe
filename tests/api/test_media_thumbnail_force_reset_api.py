@@ -3,9 +3,7 @@ from types import SimpleNamespace
 
 from src.config.config import settings
 from src.model import Image, Media, MediaLibrary, MediaPoint, MediaThumbnail, Movie
-from src.service.playback import media_thumbnail_service
-from src.service.playback.media_thumbnail_service import MediaThumbnailTaskService
-from src.service.playback.media_thumbnail_storage import ThumbnailArtifactService
+from src.service.playback import media_thumbnail_service, media_thumbnail_storage
 
 
 def _auth_headers(client, username: str) -> dict[str, str]:
@@ -35,9 +33,9 @@ def _prepare_media_with_pack(
         file_name="force.mp4",
         thumbnail_generation_state=Media.THUMBNAIL_STATE_SUCCEEDED,
     )
-    thumbnails_dir = ThumbnailArtifactService.thumbnail_directory(media)
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
     thumbnails_dir.mkdir(parents=True)
-    pack_path = ThumbnailArtifactService.thumbnail_pack_file(media)
+    pack_path = media_thumbnail_storage.thumbnail_pack_file(media)
     with zipfile.ZipFile(pack_path, "w", zipfile.ZIP_STORED) as archive:
         for offset in offsets:
             archive.writestr(f"{offset}.webp", f"thumb-{offset}".encode())
@@ -72,7 +70,7 @@ def test_force_reset_deletes_existing_thumbnails(
     assert not Image.select().where(Image.id.in_(image_ids)).exists()
     assert not pack_path.exists()
     # 重置后重新进入生成候选，等待定时任务重生成。
-    assert MediaThumbnailTaskService.count_pending_media() == 1
+    assert media_thumbnail_service.count_media_states().pending_media == 1
 
 
 def test_force_reset_keeps_moment_image(client, account_user, monkeypatch, tmp_path):

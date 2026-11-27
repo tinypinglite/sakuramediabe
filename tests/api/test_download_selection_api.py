@@ -6,10 +6,8 @@ from src.model import (
     DownloadSubmissionRecord,
 )
 from src.schema.transfers.downloads import DownloadCandidateResource
-from src.service.transfers.downloads.search_service import (
-    DownloadCandidateSearchResult,
-    DownloadSearchService,
-)
+from src.service.transfers.downloads import search_service
+from src.service.transfers.downloads.search_service import DownloadCandidateSearchResult
 
 
 def _login(client, username: str) -> str:
@@ -98,9 +96,9 @@ def test_download_selection_preview_uses_draft_without_persisting(
         _candidate("ABC-001 1080p sample"),
     ]
     monkeypatch.setattr(
-        DownloadSearchService,
+        search_service,
         "search_candidates_with_stats",
-        lambda self, **_kwargs: DownloadCandidateSearchResult(
+        lambda **_kwargs: DownloadCandidateSearchResult(
             candidates=candidates,
             raw_candidate_count=2,
             system_candidate_count=2,
@@ -175,9 +173,9 @@ def test_manual_candidate_search_is_annotated_but_not_blocked(
     )
     candidate = _candidate("ABC-001 sample")
     monkeypatch.setattr(
-        DownloadSearchService,
+        search_service,
         "search_candidates",
-        lambda self, **_kwargs: [candidate],
+        lambda **_kwargs: [candidate],
     )
 
     response = client.get(

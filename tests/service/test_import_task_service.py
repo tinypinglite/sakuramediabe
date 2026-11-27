@@ -20,8 +20,8 @@ from src.plugins.provider_protocol import (
     ProviderUnavailableError,
 )
 from src.schema.transfers.media_import import ImportRequest, ImportResult
-from src.service.system.task_queue_service import TaskQueueService
-from src.service.transfers.imports.task_service import ImportTaskService
+from src.service.system import task_queue_service
+from src.service.transfers.imports import task_service as import_task_service
 
 
 def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkeypatch):
@@ -53,7 +53,7 @@ def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkey
     )
     reporter = SimpleNamespace(progress_callback=None, task_run_id=42)
 
-    summary = ImportTaskService.execute(
+    summary = import_task_service.execute(
         reporter,
         {
             "media_kind": "jav",
@@ -71,7 +71,7 @@ def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkey
 def test_only_skipped_files_marks_download_skipped(monkeypatch):
     statuses = []
     monkeypatch.setattr(
-        ImportTaskService,
+        import_task_service,
         "_set_download_status",
         lambda task_id, status: statuses.append((task_id, status)),
     )
@@ -83,7 +83,7 @@ def test_only_skipped_files_marks_download_skipped(monkeypatch):
     )
     reporter = SimpleNamespace(progress_callback=None, task_run_id=43)
 
-    summary = ImportTaskService.execute(
+    summary = import_task_service.execute(
         reporter,
         {
             "media_kind": "jav",
@@ -116,7 +116,7 @@ def test_successful_import_keeps_download_task(test_db, monkeypatch):
         lambda *_a, **_k: ImportResult(imported_count=1, failed_count=0),
     )
 
-    ImportTaskService.execute(
+    import_task_service.execute(
         SimpleNamespace(progress_callback=None, task_run_id=44),
         {
             "media_kind": "jav",
@@ -170,7 +170,7 @@ def test_batch_progress_counts_download_tasks_and_continues_after_failure(test_d
         import_source,
     )
 
-    summary = ImportTaskService.execute(
+    summary = import_task_service.execute(
         reporter,
         {
             "download_tasks": [
@@ -227,11 +227,11 @@ def test_import_notification_reports_unique_movie_count(monkeypatch, batch, has_
         import_source,
     )
     monkeypatch.setattr(
-        ImportTaskService, "_set_download_status",
+        import_task_service, "_set_download_status",
         lambda task_id, status: statuses.append((task_id, status)),
     )
     monkeypatch.setattr(
-        "src.service.transfers.imports.task_service.NotificationService.create_once",
+        "src.service.transfers.imports.task_service.notifications.create_notification_once",
         lambda draft: notices.append(draft),
     )
     items = [
@@ -247,7 +247,7 @@ def test_import_notification_reports_unique_movie_count(monkeypatch, batch, has_
         task_run_id=46, progress_callback=None, emit=lambda **_kwargs: None,
     )
 
-    summary = ImportTaskService.execute(
+    summary = import_task_service.execute(
         reporter, {"download_tasks": items, "library_id": 1} if batch else items[0],
     )
 
@@ -287,23 +287,23 @@ def test_recover_interrupted_downloads_only_resets_running_imports_of_failed_run
         )
         expected[task.id] = "pending" if index == 0 else import_status
 
-    assert ImportTaskService.recover_interrupted_downloads() == 1
+    assert import_task_service.recover_interrupted_downloads() == 1
     assert {task.id: task.import_status for task in DownloadTask.select()} == expected
-    assert ImportTaskService.recover_interrupted_downloads() == 0
+    assert import_task_service.recover_interrupted_downloads() == 0
 
 
 def test_enqueue_queues_multiple_imports_for_same_library(test_db):
     library = MediaLibrary.create(
         name="queue", provider_key="test", provider_config={}
     )
-    first = ImportTaskService.enqueue(
+    first = import_task_service.enqueue(
         ImportRequest(
             media_kind="video",
             library_id=library.id,
             source_ref={"kind": "manual_source", "relative_path": "a.mp4"},
         )
     )
-    second = ImportTaskService.enqueue(
+    second = import_task_service.enqueue(
         ImportRequest(
             media_kind="video",
             library_id=library.id,
@@ -320,13 +320,13 @@ def test_enqueue_queues_multiple_imports_for_same_library(test_db):
     )
     assert [run.id for run in runs] == [first.task_run_id, second.task_run_id]
 
-    claimed = TaskQueueService.claim_next(
-        include_task_keys={ImportTaskService.TASK_KEY}
+    claimed = task_queue_service.claim_next(
+        include_task_keys={import_task_service.IMPORT_TASK_KEY}
     )
     assert claimed is not None and claimed.id == first.task_run_id
     # 同库第二个任务保持排队，等第一个完成后才会被领取。
     assert (
-        TaskQueueService.claim_next(include_task_keys={ImportTaskService.TASK_KEY})
+        task_queue_service.claim_next(include_task_keys={import_task_service.IMPORT_TASK_KEY})
         is None
     )
 
@@ -350,7 +350,7 @@ def test_enqueue_rejects_download_task_already_importing(test_db):
         library_id=library.id,
         source_ref=task.completed_source_ref,
     )
-    ImportTaskService.enqueue(
+    import_task_service.enqueue(
         request,
         download_task_id=task.id,
         allowed_download_statuses={IMPORT_STATUS_PENDING},
@@ -358,7 +358,7 @@ def test_enqueue_rejects_download_task_already_importing(test_db):
 
     # 未经接口层预检直接重复入队：事务内锁行读到的状态已变成 running，必须拒绝。
     with pytest.raises(ApiError) as caught:
-        ImportTaskService.enqueue(
+        import_task_service.enqueue(
             request,
             download_task_id=task.id,
             allowed_download_statuses={IMPORT_STATUS_PENDING},
@@ -369,7 +369,7 @@ def test_enqueue_rejects_download_task_already_importing(test_db):
     assert DownloadTask.get_by_id(task.id).import_status == "running"
     assert (
         BackgroundTaskRun.select()
-        .where(BackgroundTaskRun.task_key == ImportTaskService.TASK_KEY)
+        .where(BackgroundTaskRun.task_key == import_task_service.IMPORT_TASK_KEY)
         .count()
         == 1
     )
@@ -399,7 +399,7 @@ def test_enqueue_rejects_overlapping_import_source_before_creating_task(
     )
 
     with pytest.raises(ApiError) as caught:
-        ImportTaskService.enqueue(
+        import_task_service.enqueue(
             ImportRequest(
                 media_kind="video",
                 library_id=library.id,
@@ -433,7 +433,7 @@ def test_enqueue_validation_failure_does_not_touch_download_task(
     )
 
     with pytest.raises(ApiError) as caught:
-        ImportTaskService.enqueue(
+        import_task_service.enqueue(
             ImportRequest(
                 media_kind="jav",
                 library_id=library.id,
@@ -456,7 +456,7 @@ def test_enqueue_skips_validation_for_provider_without_capability(
         MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: SimpleNamespace()
     )
 
-    response = ImportTaskService.enqueue(
+    response = import_task_service.enqueue(
         ImportRequest(
             media_kind="video",
             library_id=library.id,
@@ -478,7 +478,7 @@ def test_enqueue_keeps_legacy_behavior_when_provider_not_installed(
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
 
-    response = ImportTaskService.enqueue(
+    response = import_task_service.enqueue(
         ImportRequest(
             media_kind="video",
             library_id=library.id,
@@ -505,7 +505,7 @@ def test_enqueue_maps_provider_build_failure_to_api_error(test_db, monkeypatch):
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", invalid_config)
 
     with pytest.raises(ApiError) as caught:
-        ImportTaskService.enqueue(
+        import_task_service.enqueue(
             ImportRequest(
                 media_kind="video",
                 library_id=library.id,

@@ -29,6 +29,7 @@ from src.scheduler.registry import (
     bootstrap_plugins,
 )
 from src.scheduler.worker import TaskWorker
+from src.service.system import task_queue_service, telemetry_service
 from src.service.system.activity.task_text import resolve_job_task_name
 from src.service.system.job_service import (
     enqueue_scheduled_job,
@@ -44,9 +45,7 @@ from src.service.system.task_queue_service import (
     FAILURE_CODE_QUEUE_LEASE_EXPIRED,
     INTERNAL_FAILURE_CODE_KEY,
     TaskQueueConflictError,
-    TaskQueueService,
 )
-from src.service.system.telemetry_service import TelemetryService
 
 __all__ = [
     "aps",
@@ -114,7 +113,7 @@ class _BootstrapJobRunner:
     def _enqueue(self) -> None:
         try:
             with task_language_scope():
-                task_run = TaskQueueService.enqueue(
+                task_run = task_queue_service.enqueue(
                     task_key=self.job_def.task_key,
                     task_name=resolve_job_task_name(self.job_def),
                     trigger_type="startup",
@@ -131,7 +130,7 @@ class _BootstrapJobRunner:
             self._schedule_completion_guard(task_run)
 
     def _follow_blocker(self, blocking_task_run_id: int) -> None:
-        blocker = TaskQueueService.settle_bootstrap_blocker(
+        blocker = task_queue_service.settle_bootstrap_blocker(
             task_key=self.job_def.task_key,
             task_run_id=blocking_task_run_id,
         )
@@ -263,9 +262,9 @@ def build_scheduler() -> BlockingScheduler:
             id=job_def.task_key,
             replace_existing=True,
         )
-    if TelemetryService.is_enabled():
+    if telemetry_service.is_enabled():
         scheduler.add_job(
-            TelemetryService.report,
+            telemetry_service.report,
             trigger="interval",
             hours=1,
             id="telemetry_heartbeat",

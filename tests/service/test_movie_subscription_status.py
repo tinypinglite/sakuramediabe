@@ -1,4 +1,4 @@
-"""订阅影片状态判定（``MovieSubscriptionService._status_expression``）。
+"""订阅影片状态判定（``movie_subscription_service._status_expression``）。
 
 该 CASE 是筛选 / 计数 / 列表展示三处的唯一定义，此前没有直接测试。这里锁住两条它必须
 一直成立的性质：
@@ -26,7 +26,7 @@ from src.model import (
     Movie,
 )
 from src.schema.catalog.subscriptions import MovieSubscriptionStatus
-from src.service.catalog import MovieSubscriptionService
+from src.service.catalog import movie_subscription_service
 
 
 @pytest.fixture()
@@ -66,7 +66,7 @@ def _task(
 
 
 def _status_of(movie_number: str) -> str:
-    page = MovieSubscriptionService.list_subscriptions(page=1, page_size=50)
+    page = movie_subscription_service.list_subscriptions(page=1, page_size=50)
     by_number = {item.movie_number: item.status for item in page.items}
     return by_number[movie_number]
 
@@ -103,7 +103,7 @@ def test_list_exposes_latest_import_status_label(client):
         import_status=IMPORT_STATUS_SKIPPED,
     )
 
-    page = MovieSubscriptionService.list_subscriptions(page=1, page_size=50)
+    page = movie_subscription_service.list_subscriptions(page=1, page_size=50)
     item = next(item for item in page.items if item.movie_number == "ABP-005")
 
     assert item.import_status == IMPORT_STATUS_SKIPPED
@@ -211,7 +211,7 @@ def test_status_counts_sum_equals_total(client):
     Media.create(movie="ABP-103", library=client.library, file_name="ABP-103.mkv")
     _subscribe("ABP-104")  # 从未查过 -> pending
 
-    counts = MovieSubscriptionService.count_by_status()
+    counts = movie_subscription_service.count_by_status()
 
     assert counts.import_failed == 1
     assert counts.downloading == 1
@@ -262,7 +262,7 @@ def test_import_failed_and_downloading_partition_the_active_set(client):
     )
     _subscribe("NONE-001")
 
-    page = MovieSubscriptionService.list_subscriptions(page=1, page_size=50)
+    page = movie_subscription_service.list_subscriptions(page=1, page_size=50)
     actual_active = {
         item.movie_number
         for item in page.items
@@ -292,7 +292,7 @@ def test_status_filter_selects_only_import_failed(client):
         import_status=IMPORT_STATUS_PENDING,
     )
 
-    page = MovieSubscriptionService.list_subscriptions(
+    page = movie_subscription_service.list_subscriptions(
         page=1,
         page_size=50,
         status=MovieSubscriptionStatus.IMPORT_FAILED,
@@ -354,7 +354,7 @@ def test_search_state_branches_restore_subscription_statuses(client):
     assert _status_of("SRCH-004") == MovieSubscriptionStatus.MISSING.value
     assert _status_of("SRCH-005") == MovieSubscriptionStatus.MISSING.value
 
-    page = MovieSubscriptionService.list_subscriptions(page=1, page_size=20)
+    page = movie_subscription_service.list_subscriptions(page=1, page_size=20)
     item = next(item for item in page.items if item.movie_number == "SRCH-003")
     assert item.last_error == "indexer timeout"
     filtered_item = next(

@@ -10,19 +10,19 @@ from pathlib import Path
 
 import pytest
 
-from src.service.helpers import emit_progress
 from src.config.config import settings
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
 from src.model import BackgroundTaskRun, MediaLibrary
 from src.plugins.provider_protocol import ImportFile
+from src.service.discovery import ranking_service
 from src.service.discovery.ranking_service import (
     RANKING_SOURCE_OWNERS,
     RANKING_SOURCES,
     RankingBoardDefinition,
     RankingSourceDefinition,
-    RankingSyncService,
     register_plugin_ranking_sources,
 )
+from src.service.helpers import emit_progress
 from src.service.system.activity.task_execution import TaskRunReporter
 from src.service.transfers.imports.import_service import MediaImportService
 
@@ -155,9 +155,9 @@ def test_ranking_sync_progress_is_translated_to_english(
         {"probe_source": "probe_plugin"},
     )
     monkeypatch.setattr(
-        RankingSyncService,
+        ranking_service,
         "sync_board_period",
-        lambda self, **kwargs: {
+        lambda **kwargs: {
             "fetched_numbers": 0,
             "imported_movies": 0,
             "local_hit_movies": 0,
@@ -167,7 +167,7 @@ def test_ranking_sync_progress_is_translated_to_english(
     )
     payloads: list[dict] = []
     with _language("en"):
-        RankingSyncService().sync_all_rankings(progress_callback=payloads.append)
+        ranking_service.sync_all_rankings(progress_callback=payloads.append)
 
     assert payloads
     assert payloads[0]["text"] == "Starting ranking sync"

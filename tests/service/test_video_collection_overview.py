@@ -1,9 +1,9 @@
 from src.model import Image, VideoCollection, VideoCollectionItem, VideoItem
-from src.service.videos.video_collection_service import VideoCollectionService
+from src.service.videos import video_collection_service
 
 
 def _name_map():
-    return {resource.name: resource for resource in VideoCollectionService.list_collections()}
+    return {resource.name: resource for resource in video_collection_service.list_collections()}
 
 
 def test_list_collections_batch_loads_covers_in_position_order(test_db):
@@ -35,7 +35,7 @@ def test_list_collections_batch_loads_covers_in_position_order(test_db):
     assert resources["系列 B"].cover_image is None
 
     # 单合集路径与批量路径语义一致。
-    detail = VideoCollectionService.get_collection(collection.id)
+    detail = video_collection_service.get_collection(collection.id)
     assert detail.cover_image is not None
     assert "collection-cover-later.jpg" in detail.cover_image.origin
 
@@ -53,4 +53,4 @@ def test_list_collections_cover_ignores_later_members_with_covers(test_db):
     assert resources["封面在第二集"].item_count == 2
     # 与单合集路径一致：最前成员没有封面时，整集合集封面为空。
     assert resources["封面在第二集"].cover_image is None
-    assert VideoCollectionService.get_collection(collection.id).cover_image is None
+    assert video_collection_service.get_collection(collection.id).cover_image is None

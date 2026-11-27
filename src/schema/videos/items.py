@@ -1,10 +1,10 @@
 from datetime import datetime
 
-from pydantic import Field, field_validator
+from pydantic import Field
 
 from src.schema.catalog.actors import ImageResource
 from src.schema.catalog.movies import MovieMediaResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import NonBlankStr, SchemaModel
 
 
 class VideoCollectionRef(SchemaModel):
@@ -39,32 +39,14 @@ class VideoItemDetailResource(VideoItemListItemResource):
 
 
 class VideoItemCreateRequest(SchemaModel):
-    title: str = Field(min_length=1)
+    title: NonBlankStr
     summary: str = ""
     release_date: datetime | None = None
 
-    @field_validator("title")
-    @classmethod
-    def validate_title(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("title cannot be blank")
-        return normalized
-
 
 class VideoItemUpdateRequest(SchemaModel):
-    title: str | None = None
+    title: NonBlankStr | None = None
     summary: str | None = None
     release_date: datetime | None = None
     # 仅支持把已有缩略图设为当前封面，不支持恢复自动首帧。
     cover_thumbnail_id: int | None = Field(default=None, gt=0)
-
-    @field_validator("title")
-    @classmethod
-    def validate_title(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("title cannot be blank")
-        return normalized

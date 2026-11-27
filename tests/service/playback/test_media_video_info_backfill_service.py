@@ -5,7 +5,7 @@ import pytest
 from src.model import Media, MediaLibrary, Movie
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.service.playback.media_maintenance_service import (
-    MediaVideoInfoBackfillService,
+    backfill_missing_video_infos,
 )
 
 INFO = {
@@ -50,7 +50,7 @@ def _storage(monkeypatch, probe):
 
 
 def _run(reporter=None):
-    return MediaVideoInfoBackfillService.backfill_missing_video_infos(
+    return backfill_missing_video_infos(
         reporter=reporter or Reporter()
     )
 

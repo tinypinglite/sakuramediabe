@@ -5,9 +5,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from src.model import VideoCollection, VideoCollectionItem, VideoItem
 from src.plugins.provider_protocol import ProviderUnavailableError
-from src.service.videos import video_collection_service
-from src.service.videos.video_collection_service import VideoCollectionService
-from src.service.videos.video_item_service import VideoItemService
+from src.service.collections import ordered_collection
+from src.service.videos import video_collection_service, video_item_service
 
 
 def test_collection_keeps_members_when_one_provider_is_missing(monkeypatch):
@@ -37,10 +36,10 @@ def test_collection_keeps_members_when_one_provider_is_missing(monkeypatch):
     query.__iter__.return_value = iter(links)
     monkeypatch.setattr(VideoCollectionItem, "select", lambda *_args: query)
     monkeypatch.setattr(
-        VideoCollectionService, "_require_collection", lambda _id: VideoCollection(id=1)
+        ordered_collection, "require_collection", lambda _spec, _id: VideoCollection(id=1)
     )
     monkeypatch.setattr(
-        VideoItemService, "media_stats", lambda _ids: {1: (1, True), 2: (1, True)}
+        video_item_service, "media_stats", lambda _ids: {1: (1, True), 2: (1, True)}
     )
 
     def require(provider_key):
@@ -53,7 +52,7 @@ def test_collection_keeps_members_when_one_provider_is_missing(monkeypatch):
         video_collection_service, "MEDIA_PROVIDER_REGISTRY", SimpleNamespace(require=require)
     )
 
-    result = VideoCollectionService.list_collection_items(1, include_play_url=True)
+    result = video_collection_service.list_collection_items(1, include_play_url=True)
 
     assert result.total == 3
     assert [item.video.title for item in result.items] == ["video-1", "video-2", "video-3"]
@@ -108,7 +107,7 @@ def test_collection_items_prefer_first_valid_media_for_play_url(test_db, monkeyp
         ),
     )
 
-    result = VideoCollectionService.list_collection_items(
+    result = video_collection_service.list_collection_items(
         collection.id, include_play_url=True
     )
 

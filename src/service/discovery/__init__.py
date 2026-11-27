@@ -1,45 +1,49 @@
-from .daily_recommendation_service import DailyRecommendationService
-from .embedding_client import (
-    EmbeddingClient,
-    EmbeddingClientError,
-    get_embedding_client,
+"""发现与推荐域公开导出（按需懒加载，避免包级循环导入）。"""
+
+from importlib import import_module
+
+_SUBMODULES = frozenset(
+    {
+        "daily_recommendation_service",
+        "embedding_client",
+        "hot_actress_release_service",
+        "image_search_index_service",
+        "image_search_service",
+        "moment_recommendation_service",
+        "qdrant_base",
+        "qdrant_movie_similarity_store",
+        "qdrant_plot_image_store",
+        "qdrant_thumbnail_store",
+        "ranking_service",
+        "recommendation_service",
+        "taste_profile_service",
+    }
 )
-from .hot_actress_release_service import HotActressReleaseService
-from .image_search_index_service import (
-    IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE,
-    INDEX_SPACE_STATE_READY,
-    INDEX_SPACE_STATE_REBUILD_REQUIRED,
-    INDEX_SPACE_STATE_UNAVAILABLE,
-    INDEX_SPACE_STATE_UNINITIALIZED,
-    ImageSearchIndexRebuildRequiredError,
-    ImageSearchIndexService,
-    ImageSearchIndexSpaceService,
-    ImageSearchIndexSpaceStatus,
-    ImageSearchResetService,
-)
-from .image_search_service import (
-    ImageSearchService,
-    MoviePlotImageSearchService,
-    get_image_search_service,
-    get_movie_plot_image_search_service,
-    normalize_image_search_query,
-)
-from .moment_recommendation_service import MomentRecommendationService
-from .qdrant_plot_image_store import (
-    PlotImageVectorRecord,
-    PlotImageVectorSearchHit,
-    QdrantPlotImageStore,
-    get_qdrant_plot_image_store,
-)
-from .qdrant_thumbnail_store import (
-    QdrantThumbnailStore,
-    ThumbnailVectorRecord,
-    ThumbnailVectorSearchHit,
-    get_qdrant_thumbnail_store,
-)
-from .ranking_service import RankingCatalogService, RankingSyncService
-from .recommendation_service import MovieRecommendationService
-from .taste_profile_service import TasteProfileService
+
+_LAZY_EXPORTS = {
+    "EmbeddingClient": ".embedding_client",
+    "EmbeddingClientError": ".embedding_client",
+    "get_embedding_client": ".embedding_client",
+    "IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE": ".image_search_index_service",
+    "INDEX_SPACE_STATE_READY": ".image_search_index_service",
+    "INDEX_SPACE_STATE_REBUILD_REQUIRED": ".image_search_index_service",
+    "INDEX_SPACE_STATE_UNAVAILABLE": ".image_search_index_service",
+    "INDEX_SPACE_STATE_UNINITIALIZED": ".image_search_index_service",
+    "ImageSearchIndexRebuildRequiredError": ".image_search_index_service",
+    "ImageSearchIndexSpaceStatus": ".image_search_index_service",
+    "ImageSearchService": ".image_search_service",
+    "get_image_search_service": ".image_search_service",
+    "get_movie_plot_image_search_service": ".image_search_service",
+    "normalize_image_search_query": ".image_search_service",
+    "PlotImageVectorRecord": ".qdrant_plot_image_store",
+    "PlotImageVectorSearchHit": ".qdrant_plot_image_store",
+    "QdrantPlotImageStore": ".qdrant_plot_image_store",
+    "get_qdrant_plot_image_store": ".qdrant_plot_image_store",
+    "QdrantThumbnailStore": ".qdrant_thumbnail_store",
+    "ThumbnailVectorRecord": ".qdrant_thumbnail_store",
+    "ThumbnailVectorSearchHit": ".qdrant_thumbnail_store",
+    "get_qdrant_thumbnail_store": ".qdrant_thumbnail_store",
+}
 
 __all__ = [
     "IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE",
@@ -47,32 +51,43 @@ __all__ = [
     "INDEX_SPACE_STATE_REBUILD_REQUIRED",
     "INDEX_SPACE_STATE_UNAVAILABLE",
     "INDEX_SPACE_STATE_UNINITIALIZED",
-    "DailyRecommendationService",
     "EmbeddingClient",
     "EmbeddingClientError",
-    "HotActressReleaseService",
     "ImageSearchIndexRebuildRequiredError",
-    "ImageSearchIndexService",
-    "ImageSearchIndexSpaceService",
     "ImageSearchIndexSpaceStatus",
-    "ImageSearchResetService",
     "ImageSearchService",
-    "MomentRecommendationService",
-    "MoviePlotImageSearchService",
-    "MovieRecommendationService",
     "PlotImageVectorRecord",
     "PlotImageVectorSearchHit",
     "QdrantPlotImageStore",
     "QdrantThumbnailStore",
-    "RankingCatalogService",
-    "RankingSyncService",
-    "TasteProfileService",
     "ThumbnailVectorRecord",
     "ThumbnailVectorSearchHit",
+    "daily_recommendation_service",
     "get_embedding_client",
     "get_image_search_service",
     "get_movie_plot_image_search_service",
     "get_qdrant_plot_image_store",
     "get_qdrant_thumbnail_store",
+    "hot_actress_release_service",
+    "image_search_index_service",
+    "image_search_service",
+    "moment_recommendation_service",
     "normalize_image_search_query",
+    "ranking_service",
+    "recommendation_service",
+    "taste_profile_service",
 ]
+
+
+def __getattr__(name: str):
+    if name in _SUBMODULES:
+        module = import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(module_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

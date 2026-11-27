@@ -13,8 +13,8 @@ from src.model import (
     Movie,
     MoviePlotImage,
 )
-from src.service.discovery.image_search_index_service import ImageSearchResetService
-from src.service.system.task_queue_service import TaskQueueService
+from src.service.discovery import image_search_index_service
+from src.service.system import task_queue_service
 
 
 def _prepare_image_search_data():
@@ -46,7 +46,7 @@ def _prepare_image_search_data():
 def test_reset_queues_async_rebuild_without_sync_mutations(test_db):
     thumbnail, plot_image = _prepare_image_search_data()
 
-    result = ImageSearchResetService.reset()
+    result = image_search_index_service.reset_image_search()
 
     assert ImageSearchSession.select().count() == 1
     assert (
@@ -68,10 +68,10 @@ def test_reset_queues_async_rebuild_without_sync_mutations(test_db):
 
 def test_reset_rejects_active_indexing_without_changing_data(test_db):
     thumbnail, plot_image = _prepare_image_search_data()
-    TaskQueueService.enqueue(task_key="image_search_index", trigger_type="manual")
+    task_queue_service.enqueue(task_key="image_search_index", trigger_type="manual")
 
     with pytest.raises(ApiError) as exc_info:
-        ImageSearchResetService.reset()
+        image_search_index_service.reset_image_search()
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.code == "image_search_reset_conflict"

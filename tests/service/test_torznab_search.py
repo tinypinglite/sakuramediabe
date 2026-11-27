@@ -6,8 +6,8 @@ import pytest
 
 from src.config.config import settings
 from src.model import Indexer
+from src.service.transfers.downloads import search_service
 from src.service.transfers.downloads.search_service import (
-    DownloadSearchService,
     TorznabClient,
     TorznabClientError,
 )
@@ -98,9 +98,9 @@ def _patch_indexers(monkeypatch):
         lambda *_args: _IndexerQuery([bad_indexer, good_indexer]),
     )
     monkeypatch.setattr(
-        TorznabClient,
+        search_service,
         "_load_clients_by_indexer",
-        staticmethod(lambda: download_clients),
+        lambda: download_clients,
     )
 
 
@@ -108,9 +108,10 @@ def test_download_search_returns_results_when_one_indexer_fails(monkeypatch):
     _patch_indexers(monkeypatch)
     http_client = _FakeHttpClient()
 
-    candidates = DownloadSearchService(
-        TorznabClient(client=http_client),
-    ).search_candidates(movie_number="SSNI-001")
+    candidates = search_service.search_candidates(
+        movie_number="SSNI-001",
+        torznab_client=TorznabClient(client=http_client),
+    )
 
     assert len(candidates) == 1
     assert candidates[0].indexer_name == "good-indexer"
@@ -183,8 +184,9 @@ def test_torznab_search_strips_html_from_candidate_title(monkeypatch):
                 request=httpx.Request("GET", url, params=params),
             )
 
-    candidates = DownloadSearchService(TorznabClient(client=HtmlTitleClient())).search_candidates(
-        movie_number="SSNI-001"
+    candidates = search_service.search_candidates(
+        movie_number="SSNI-001",
+        torznab_client=TorznabClient(client=HtmlTitleClient()),
     )
 
     assert candidates[0].title == "SSNI-001 uncensored 1080p & remux"

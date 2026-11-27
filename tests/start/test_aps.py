@@ -221,9 +221,9 @@ def test_aps_manual_subcommand_exits_with_click_error_when_task_conflicts(monkey
 
 
 def test_build_scheduler_registers_all_jobs(monkeypatch):
-    from src.service.system.telemetry_service import TelemetryService
+    from src.service.system import telemetry_service
 
-    monkeypatch.delenv(TelemetryService.ENABLED_ENV_KEY, raising=False)
+    monkeypatch.delenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, raising=False)
     monkeypatch.setattr("src.start.aps.get_runtime_timezone", lambda: ZoneInfo("Asia/Shanghai"))
     monkeypatch.setattr("src.start.aps.get_runtime_timezone_name", lambda: "Asia/Shanghai")
     monkeypatch.setattr("src.start.aps.settings.scheduler.subscribed_movie_auto_download_cron", "30 2 * * *")
@@ -270,9 +270,9 @@ def test_build_scheduler_registers_all_jobs(monkeypatch):
 
 
 def test_build_scheduler_skips_telemetry_when_disabled(monkeypatch):
-    from src.service.system.telemetry_service import TelemetryService
+    from src.service.system import telemetry_service
 
-    monkeypatch.setenv(TelemetryService.ENABLED_ENV_KEY, "false")
+    monkeypatch.setenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, "false")
 
     scheduler = build_scheduler()
 
@@ -299,7 +299,7 @@ def test_similarity_bootstrap_enqueues_startup_run_and_worker_executes_handler(
 ):
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
     job_def = JOB_REGISTRY_BY_KEY["movie_similarity_recompute"]
@@ -337,7 +337,7 @@ def test_similarity_bootstrap_enqueues_startup_run_and_worker_executes_handler(
     assert queued.scheduled_at is not None
     assert queued.mutex_key == "aps:movie_similarity_recompute"
 
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
 
     stored = BackgroundTaskRun.get_by_id(queued.id)
     assert calls == ["handler"]
@@ -350,7 +350,7 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
 ):
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
 
@@ -382,14 +382,14 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
     assert startup.params == {"force": False}
     assert startup.scheduled_at is not None
 
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
     assert calls == [False]
     assert BackgroundTaskRun.get_by_id(startup.id).mutex_key is None
 
     scheduled = enqueue_scheduled_job(JOB_REGISTRY_BY_KEY["gfriends_filetree_refresh"])
     assert scheduled is not None
     assert scheduled.params is None
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
 
     assert calls == [False, True]
     assert BackgroundTaskRun.get_by_id(scheduled.id).state == "completed"
@@ -404,11 +404,11 @@ def test_bootstrap_recovers_expired_running_blocker_and_executes_replacement(
     from src.common.runtime_time import utc_now_for_db
     from src.model import BackgroundTaskRun, SystemNotification
     from src.scheduler.worker import TaskWorker
+    from src.service.system import task_queue_service
     from src.service.system.task_queue_service import (
         BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
         FAILURE_CODE_QUEUE_LEASE_EXPIRED,
         INTERNAL_FAILURE_CODE_KEY,
-        TaskQueueService,
     )
 
     calls = []
@@ -421,11 +421,11 @@ def test_bootstrap_recovers_expired_running_blocker_and_executes_replacement(
         ),
     )
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
-    stale = TaskQueueService.enqueue(
+    stale = task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="startup",
     )
-    TaskQueueService.claim_next(lease_seconds=60)
+    task_queue_service.claim_next(lease_seconds=60)
     BackgroundTaskRun.update(
         lease_expires_at=utc_now_for_db() - timedelta(seconds=1)
     ).where(BackgroundTaskRun.id == stale.id).execute()
@@ -461,7 +461,7 @@ def test_bootstrap_recovers_expired_running_blocker_and_executes_replacement(
         SystemNotification.related_task_run == recovered.id
     ).count() == 1
 
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
     guard = scheduler.get_job("test_expired_bootstrap_completion_guard")
     guard.func(*guard.args, **guard.kwargs)
 
@@ -481,12 +481,12 @@ def test_bootstrap_guard_does_not_duplicate_healthy_running_blocker(
     test_db, monkeypatch
 ):
     from src.model import BackgroundTaskRun, SystemNotification
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
     task_key = "movie_similarity_recompute"
-    healthy = TaskQueueService.enqueue(task_key=task_key, trigger_type="startup")
-    TaskQueueService.claim_next(lease_seconds=3600)
+    healthy = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
+    task_queue_service.claim_next(lease_seconds=3600)
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
         scheduler,
@@ -515,7 +515,7 @@ def test_bootstrap_pending_blocker_executes_once_and_completed_guard_stops(
 ):
     from src.model import BackgroundTaskRun, SystemNotification
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
     task_key = "movie_similarity_recompute"
@@ -528,7 +528,7 @@ def test_bootstrap_pending_blocker_executes_once_and_completed_guard_stops(
         ),
     )
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
-    pending = TaskQueueService.enqueue(task_key=task_key, trigger_type="startup")
+    pending = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
         scheduler,
@@ -541,7 +541,7 @@ def test_bootstrap_pending_blocker_executes_once_and_completed_guard_stops(
         BackgroundTaskRun.task_key == task_key
     ).count() == 1
 
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
     guard = scheduler.get_job("test_pending_bootstrap_completion_guard")
     guard.func(*guard.args, **guard.kwargs)
 
@@ -566,10 +566,10 @@ def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(
     from src.common.runtime_time import utc_now_for_db
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
+    from src.service.system import task_queue_service
     from src.service.system.task_queue_service import (
         FAILURE_CODE_QUEUE_LEASE_EXPIRED,
         INTERNAL_FAILURE_CODE_KEY,
-        TaskQueueService,
     )
 
     calls = []
@@ -583,8 +583,8 @@ def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(
         ),
     )
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
-    interrupted = TaskQueueService.enqueue(task_key=task_key, trigger_type="startup")
-    TaskQueueService.claim_next(lease_seconds=3600)
+    interrupted = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
+    task_queue_service.claim_next(lease_seconds=3600)
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
         scheduler,
@@ -595,7 +595,7 @@ def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(
     BackgroundTaskRun.update(
         lease_expires_at=utc_now_for_db() - timedelta(seconds=1)
     ).where(BackgroundTaskRun.id == interrupted.id).execute()
-    recovered = TaskQueueService.recover_expired_leases(
+    recovered = task_queue_service.recover_expired_leases(
         error_message="租约提示文案已经变化"
     )
     assert [run.id for run in recovered] == [interrupted.id]
@@ -619,7 +619,7 @@ def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(
     )
     assert replacement.state == "pending"
     assert replacement.mutex_key == f"aps:{task_key}"
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
     assert calls == ["handler"]
     assert BackgroundTaskRun.get_by_id(replacement.id).state == "completed"
 
@@ -628,16 +628,14 @@ def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
     test_db, monkeypatch
 ):
     from src.model import BackgroundTaskRun, SystemNotification
-    from src.service.system import TaskRunService
-    from src.service.system.task_queue_service import (
-        LEASE_EXPIRED_ERROR_MESSAGE,
-        TaskQueueService,
-    )
+    from src.service.system import task_queue_service
+    from src.service.system.activity import task_runs
+    from src.service.system.task_queue_service import LEASE_EXPIRED_ERROR_MESSAGE
 
     monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
     task_key = "movie_similarity_recompute"
-    running = TaskQueueService.enqueue(task_key=task_key, trigger_type="startup")
-    TaskQueueService.claim_next(lease_seconds=3600)
+    running = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
+    task_queue_service.claim_next(lease_seconds=3600)
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
         scheduler,
@@ -645,7 +643,7 @@ def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
         job_id="test_business_failed_bootstrap",
     )
     scheduler.get_job("test_business_failed_bootstrap").func()
-    TaskRunService.fail_task_run(
+    task_runs.fail_task_run(
         running.id,
         error_message=LEASE_EXPIRED_ERROR_MESSAGE,
     )
@@ -671,7 +669,7 @@ def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
 ):
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     task_key = "movie_similarity_recompute"
     calls = []
@@ -685,7 +683,7 @@ def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
     )
     attempts = {"count": 0}
     if failure_point == "settle":
-        TaskQueueService.enqueue(task_key=task_key, trigger_type="startup")
+        task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
 
     if failure_point == "database":
         def flaky_database_ready():
@@ -698,32 +696,32 @@ def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
         monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
 
     if failure_point == "enqueue":
-        original_enqueue = TaskQueueService.enqueue
+        original_enqueue = task_queue_service.enqueue
 
-        def flaky_enqueue(cls, **kwargs):
+        def flaky_enqueue(**kwargs):
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise RuntimeError("enqueue unavailable")
             return original_enqueue(**kwargs)
 
         monkeypatch.setattr(
-            TaskQueueService,
+            task_queue_service,
             "enqueue",
-            classmethod(flaky_enqueue),
+            flaky_enqueue,
         )
     elif failure_point == "settle":
-        original_settle = TaskQueueService.settle_bootstrap_blocker
+        original_settle = task_queue_service.settle_bootstrap_blocker
 
-        def flaky_settle(cls, **kwargs):
+        def flaky_settle(**kwargs):
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise RuntimeError("settle unavailable")
             return original_settle(**kwargs)
 
         monkeypatch.setattr(
-            TaskQueueService,
+            task_queue_service,
             "settle_bootstrap_blocker",
-            classmethod(flaky_settle),
+            flaky_settle,
         )
 
     scheduler = build_scheduler()
@@ -744,7 +742,7 @@ def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
     )
     assert len(runs) == 1
     assert runs[0].state == "pending"
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
     completion_guard = scheduler.get_job(retry_id)
     completion_guard.func(*completion_guard.args, **completion_guard.kwargs)
 
@@ -854,10 +852,10 @@ def test_get_task_logger_recreates_sink_when_level_changes(monkeypatch, tmp_path
 
 
 def test_build_scheduler_wires_cron_jobs_to_enqueue_only(monkeypatch):
-    from src.service.system.telemetry_service import TelemetryService
+    from src.service.system import telemetry_service
     from src.start.aps import enqueue_scheduled_job
 
-    monkeypatch.delenv(TelemetryService.ENABLED_ENV_KEY, raising=False)
+    monkeypatch.delenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, raising=False)
     scheduler = build_scheduler()
     jobs = scheduler.get_jobs()
     telemetry_job = scheduler.get_job("telemetry_heartbeat")
@@ -867,7 +865,7 @@ def test_build_scheduler_wires_cron_jobs_to_enqueue_only(monkeypatch):
     } | {"telemetry_heartbeat"}
     # cron 触发一律指向入队函数，绝不在 APS 线程直接执行 handler。
     assert all(job.func is enqueue_scheduled_job for job in jobs if job is not telemetry_job)
-    assert telemetry_job.func.__func__ is TelemetryService.report.__func__
+    assert telemetry_job.func is telemetry_service.report
 
 
 def test_submit_manual_job_enqueues_pending_run_without_inline_execution(test_db):
@@ -912,7 +910,7 @@ def test_submit_manual_job_uses_cli_help_when_task_name_not_registered(test_db):
 def test_task_worker_executes_claimed_queue_run(test_db, monkeypatch):
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
     job_def = JOB_REGISTRY_BY_KEY["movie_stats_sync"]
@@ -921,8 +919,8 @@ def test_task_worker_executes_claimed_queue_run(test_db, monkeypatch):
     )
     monkeypatch.setitem(JOB_REGISTRY_BY_KEY, "movie_stats_sync", fake_def)
 
-    queued = TaskQueueService.enqueue(task_key="movie_stats_sync", trigger_type="scheduled")
-    claimed = TaskQueueService.claim_next()
+    queued = task_queue_service.enqueue(task_key="movie_stats_sync", trigger_type="scheduled")
+    claimed = task_queue_service.claim_next()
     TaskWorker()._execute(claimed)
 
     assert calls == [1]
@@ -937,7 +935,7 @@ def test_task_worker_preserves_mixed_plugin_null_vs_empty_params(test_db, monkey
     from src.model import BackgroundTaskRun
     from src.scheduler.contracts import JobDefinition
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
 
@@ -955,18 +953,18 @@ def test_task_worker_preserves_mixed_plugin_null_vs_empty_params(test_db, monkey
     ).model_copy(update={"plugin_id": "demo_plugin"})
     monkeypatch.setitem(JOB_REGISTRY_BY_KEY, job_def.task_key, job_def)
 
-    no_params = TaskQueueService.enqueue(
+    no_params = task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="scheduled",
         params=None,
     )
-    TaskWorker()._execute(TaskQueueService.claim_next())
-    explicit_empty = TaskQueueService.enqueue(
+    TaskWorker()._execute(task_queue_service.claim_next())
+    explicit_empty = task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="manual",
         params={},
     )
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
 
     assert calls == [{}, {}]
     assert BackgroundTaskRun.get_by_id(no_params.id).state == "completed"
@@ -976,10 +974,10 @@ def test_task_worker_preserves_mixed_plugin_null_vs_empty_params(test_db, monkey
 def test_task_worker_fails_run_with_unregistered_task_key(test_db):
     from src.model import BackgroundTaskRun
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
-    queued = TaskQueueService.enqueue(task_key="ghost_task", trigger_type="scheduled")
-    claimed = TaskQueueService.claim_next()
+    queued = task_queue_service.enqueue(task_key="ghost_task", trigger_type="scheduled")
+    claimed = task_queue_service.claim_next()
     TaskWorker()._execute(claimed)
 
     stored = BackgroundTaskRun.get_by_id(queued.id)
@@ -994,10 +992,10 @@ def test_task_worker_fails_run_with_unregistered_task_key(test_db):
 
 def test_default_lane_never_claims_import_lane_tasks(test_db):
     from src.scheduler.registry import lane_task_keys, non_default_lane_task_keys
-    from src.service.system import TaskRunService
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
+    from src.service.system.activity import task_runs
 
-    queued = TaskRunService.create_task_run(
+    queued = task_runs.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         params={
@@ -1009,9 +1007,9 @@ def test_default_lane_never_claims_import_lane_tasks(test_db):
 
     # default 道排除专属道任务；import 道能领到。
     assert (
-        TaskQueueService.claim_next(exclude_task_keys=non_default_lane_task_keys()) is None
+        task_queue_service.claim_next(exclude_task_keys=non_default_lane_task_keys()) is None
     )
-    claimed = TaskQueueService.claim_next(include_task_keys=lane_task_keys("import"))
+    claimed = task_queue_service.claim_next(include_task_keys=lane_task_keys("import"))
     assert claimed is not None and claimed.id == queued.id
 
 
@@ -1020,8 +1018,8 @@ def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypa
     from src.scheduler.contracts import JobDefinition
     from src.scheduler.registry import QUEUE_TASK_REGISTRY
     from src.scheduler.worker import TaskWorker
-    from src.service.system import TaskRunService
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
+    from src.service.system.activity import task_runs
 
     calls = []
     monkeypatch.setitem(
@@ -1037,7 +1035,7 @@ def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypa
             lane="import",
         ),
     )
-    queued = TaskRunService.create_task_run(
+    queued = task_runs.create_task_run(
         task_key="library_import",
         trigger_type="manual",
         params={
@@ -1046,7 +1044,7 @@ def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypa
             "source_ref": {"source": "test"},
         },
     )
-    claimed = TaskQueueService.claim_next()
+    claimed = task_queue_service.claim_next()
     TaskWorker()._execute(claimed)
 
     assert calls == [
@@ -1063,7 +1061,7 @@ def test_task_worker_uses_one_job_definition_for_all_params(test_db, monkeypatch
     """同一个 JobDefinition 统一承接无参 cron 和显式参数任务。"""
     from src.scheduler.contracts import JobDefinition
     from src.scheduler.worker import TaskWorker
-    from src.service.system.task_queue_service import TaskQueueService
+    from src.service.system import task_queue_service
 
     calls = []
     job_def = JobDefinition(
@@ -1076,23 +1074,23 @@ def test_task_worker_uses_one_job_definition_for_all_params(test_db, monkeypatch
     )
     monkeypatch.setitem(JOB_REGISTRY_BY_KEY, job_def.task_key, job_def)
 
-    TaskQueueService.enqueue(
+    task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="manual",
         params={"movie_number": "ABC-123"},
     )
-    TaskWorker()._execute(TaskQueueService.claim_next())
-    TaskQueueService.enqueue(
+    TaskWorker()._execute(task_queue_service.claim_next())
+    task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="manual",
         params={},
     )
-    TaskWorker()._execute(TaskQueueService.claim_next())
-    TaskQueueService.enqueue(
+    TaskWorker()._execute(task_queue_service.claim_next())
+    task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="scheduled",
     )
-    TaskWorker()._execute(TaskQueueService.claim_next())
+    TaskWorker()._execute(task_queue_service.claim_next())
 
     assert calls == [{"movie_number": "ABC-123"}, {}, {}]
 

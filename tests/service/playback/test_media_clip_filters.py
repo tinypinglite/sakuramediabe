@@ -10,7 +10,7 @@ from src.model import (
     MediaLibrary,
     Movie,
 )
-from src.service.playback.media_clip_service import MediaClipService
+from src.service.playback import media_clip_service
 
 
 def _create_clip(
@@ -52,9 +52,9 @@ def test_keyword_matches_movie_number_and_title(test_db, monkeypatch, tmp_path):
     first = _create_clip(tmp_path, 1, movie_number="CLIPFILTER-001", title="雨夜天台")
     _create_clip(tmp_path, 2, movie_number="CLIPFILTER-002", title="晴天")
 
-    by_number = MediaClipService.list_media_clips(keyword="clipfilter001")
-    by_title = MediaClipService.list_media_clips(keyword="天台")
-    no_match = MediaClipService.list_media_clips(keyword="不存在")
+    by_number = media_clip_service.list_media_clips(keyword="clipfilter001")
+    by_title = media_clip_service.list_media_clips(keyword="天台")
+    no_match = media_clip_service.list_media_clips(keyword="不存在")
 
     assert [item.clip_id for item in by_number.items] == [first.id]
     assert [item.clip_id for item in by_title.items] == [first.id]
@@ -65,7 +65,7 @@ def test_keyword_title_match_is_case_insensitive(test_db, monkeypatch, tmp_path)
     monkeypatch.setattr(settings.media, "media_clip_root_path", str(tmp_path))
     clip = _create_clip(tmp_path, 1, movie_number="CLIPCASE-001", title="Rainy Night")
 
-    page = MediaClipService.list_media_clips(keyword="rainy")
+    page = media_clip_service.list_media_clips(keyword="rainy")
 
     assert [item.clip_id for item in page.items] == [clip.id]
 
@@ -78,7 +78,7 @@ def test_exclude_collection_filters_clips(test_db, monkeypatch, tmp_path):
     collection = ClipCollection.create(name="切片过滤合集", description="")
     ClipCollectionItem.create(collection=collection, clip=first, position=0)
 
-    page = MediaClipService.list_media_clips(exclude_collection_id=collection.id)
+    page = media_clip_service.list_media_clips(exclude_collection_id=collection.id)
 
     assert {item.clip_id for item in page.items} == {second.id, third.id}
     assert page.total == 2
@@ -107,7 +107,7 @@ def test_list_media_clips_does_not_delete_completed_clips_missing_on_disk(
         duration_seconds=0,
     )
 
-    page = MediaClipService.list_media_clips()
+    page = media_clip_service.list_media_clips()
 
     assert [item.clip_id for item in page.items] == [clip.id]
     assert page.total == 1

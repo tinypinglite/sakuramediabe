@@ -11,7 +11,7 @@ from src.model import (
     MediaThumbnail,
     Movie,
 )
-from src.service.collections.clip_collection_service import ClipCollectionService
+from src.service.collections import clip_collection_service
 
 
 def _create_clip(
@@ -73,7 +73,7 @@ def test_list_collections_batch_loads_counts_and_covers_in_position_order(
     ClipCollection.create(name="空合集", description="")
 
     resources = {
-        resource.name: resource for resource in ClipCollectionService.list_collections()
+        resource.name: resource for resource in clip_collection_service.list_collections()
     }
 
     assert resources["空合集"].clip_count == 0
@@ -86,6 +86,6 @@ def test_list_collections_batch_loads_counts_and_covers_in_position_order(
     assert resources["切片系列 B"].cover_image is None
 
     # 单合集路径与批量路径语义一致。
-    detail = ClipCollectionService.get_collection(collection.id)
+    detail = clip_collection_service.get_collection(collection.id)
     assert detail.cover_image is not None
     assert "clip-cover-later.jpg" in detail.cover_image.origin

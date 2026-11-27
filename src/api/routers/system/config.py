@@ -4,7 +4,7 @@ from fastapi import APIRouter, Body, Depends
 
 from src.api.routers.deps import db_deps, get_current_user
 from src.schema.system.config import ConfigResource, ConfigUpdateResource
-from src.service.system.config_service import ConfigService
+from src.service.system import config_service
 
 router = APIRouter(
     prefix="/config",
@@ -15,7 +15,7 @@ router = APIRouter(
 
 @router.get("", response_model=ConfigResource)
 def get_config(current_user=Depends(get_current_user)):
-    return ConfigService.get_config()
+    return config_service.get_config()
 
 
 @router.patch("", response_model=ConfigUpdateResource)
@@ -24,4 +24,4 @@ def update_config(
     payload: dict[str, Any] = Body(...),
     current_user=Depends(get_current_user),
 ):
-    return ConfigService.update_config(payload)
+    return config_service.update_config(payload)

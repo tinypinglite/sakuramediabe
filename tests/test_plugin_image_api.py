@@ -11,7 +11,7 @@ from src.common.image_store import read_image_bytes
 from src.config.config import settings
 from src.model import Actor, Image, Movie, MoviePlotImage
 from src.plugins import PluginContext
-from src.service.catalog.actor_service import ActorService
+from src.service.catalog import actor_service
 
 
 def write_image(
@@ -206,7 +206,7 @@ def test_profile_image_conflicts_keep_manual_and_other_plugins(test_db, image_en
     actor = Actor.create(name="演员")
     png = BytesIO()
     PillowImage.new("RGB", (200, 300), "purple").save(png, format="PNG")
-    ActorService.upload_profile_image(
+    actor_service.upload_profile_image(
         actor.id, content=png.getvalue(), content_type="image/png"
     )
     context = plugin_context(image_env, "actor_plugin")

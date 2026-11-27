@@ -24,16 +24,18 @@ from src.schema.transfers.downloads import (
     DownloadClientUpdateRequest,
     DownloadRequestCreateRequest,
 )
-from src.service.transfers.downloads.client_config_service import DownloadClientService
+from src.service.transfers.downloads import (
+    client_config_service,
+    request_service,
+    sync_service,
+    task_service,
+)
 from src.service.transfers.downloads.common import validate_remote_download_task
-from src.service.transfers.downloads.request_service import DownloadRequestService
 from src.service.transfers.downloads.sync_service import (
     REMOTE_MISS_CONFIRM_SECONDS,
     TASK_TIMEOUT_SECONDS,
-    DownloadSyncService,
 )
-from src.service.transfers.downloads.task_service import DownloadTaskService
-from src.service.transfers.imports.import_service import MediaImportService
+from src.service.transfers.imports import import_service
 
 
 def test_download_request_requires_candidate_indexer_name():
@@ -80,10 +82,10 @@ def test_download_request_resolves_only_clients_bound_to_candidate_indexer(monke
         lambda _client_id: unbound,
     )
 
-    assert DownloadRequestService._resolve_client(payload) is preferred
+    assert request_service._resolve_client(payload) is preferred
 
     with pytest.raises(ApiError) as error:
-        DownloadRequestService._resolve_client(payload.model_copy(update={"client_id": unbound.id}))
+        request_service._resolve_client(payload.model_copy(update={"client_id": unbound.id}))
     assert error.value.code == "download_request_client_not_bound_to_indexer"
 
 
@@ -117,7 +119,7 @@ def test_provider_import_file_name_must_be_one_safe_segment(name):
         is_video=True,
     )
     with pytest.raises(ApiError) as error:
-        MediaImportService._validate_import_file(source)
+        import_service._validate_import_file(source)
     assert error.value.code == "provider_invalid_response"
 
 
@@ -129,7 +131,7 @@ def test_provider_import_file_title_does_not_strip_path():
         size_bytes=1,
         is_video=True,
     )
-    assert MediaImportService._title_for(source) == "movie"
+    assert import_service._title_for(source) == "movie"
 
 
 @pytest.mark.parametrize(
@@ -145,7 +147,7 @@ def test_provider_import_file_metadata_must_be_valid(size_bytes, is_video):
         is_video=is_video,
     )
     with pytest.raises(ApiError) as error:
-        MediaImportService._validate_import_file(source)
+        import_service._validate_import_file(source)
     assert error.value.code == "provider_invalid_response"
 
 
@@ -163,7 +165,7 @@ def test_download_client_resource_hides_config_without_download_component(monkey
         "src.service.transfers.downloads.client_config_service.MEDIA_PROVIDER_REGISTRY.require",
         lambda _provider_key: SimpleNamespace(downloads=None),
     )
-    resource = DownloadClientService._resource(client)
+    resource = client_config_service._to_client_resource(client)
     assert resource.provider_config == {}
     assert resource.supported_source_kinds == []
 
@@ -189,7 +191,7 @@ def test_download_client_resource_exposes_supported_source_kinds(monkeypatch):
         lambda _provider_key: frozenset({"magnet", "torrent", "ed2k", "http"}),
     )
 
-    resource = DownloadClientService._resource(client)
+    resource = client_config_service._to_client_resource(client)
 
     assert resource.supported_source_kinds == ["ed2k", "http", "magnet", "torrent"]
 
@@ -209,7 +211,7 @@ def test_read_only_download_config_is_rejected():
         )
     )
     with pytest.raises(ApiError) as error:
-        DownloadClientService._validate_config(bundle, {"account": "provider"})
+        client_config_service._validate_client_config(bundle, {"account": "provider"})
     assert error.value.code == "invalid_download_client_provider_config"
 
 
@@ -218,10 +220,10 @@ def test_download_client_update_rejects_null_provider_config(monkeypatch):
         "src.service.transfers.downloads.client_config_service.require_client",
         lambda _client_id: SimpleNamespace(library=SimpleNamespace()),
     )
-    monkeypatch.setattr(DownloadClientService, "_bundle", lambda _library: SimpleNamespace())
+    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: SimpleNamespace())
 
     with pytest.raises(ApiError) as error:
-        DownloadClientService.update_client(1, DownloadClientUpdateRequest(provider_config=None))
+        client_config_service.update_client(1, DownloadClientUpdateRequest(provider_config=None))
 
     assert error.value.status_code == 422
     assert error.value.code == "invalid_download_client_provider_config"
@@ -274,9 +276,9 @@ def test_download_client_test_prepares_secret_and_returns_warning(monkeypatch):
         "src.service.transfers.downloads.client_config_service.require_client",
         lambda _client_id: existing,
     )
-    monkeypatch.setattr(DownloadClientService, "_bundle", lambda _library: bundle)
+    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: bundle)
 
-    result = DownloadClientService.test_client(
+    result = client_config_service.test_client(
         DownloadClientTestRequest(
             client_id=7,
             library_id=1,
@@ -320,14 +322,15 @@ def test_empty_download_snapshot_does_not_remove_ghost_tasks(test_db):
         import_status="running",
     )
 
-    result = DownloadSyncService(provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: ())).sync_client(
-        client.id
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: ()),
     )
     assert result.removed_count == 0
     assert DownloadTask.get_or_none(DownloadTask.remote_id == "ghost") is not None
     assert DownloadTask.get_or_none(DownloadTask.id == pending.id) is not None
     assert DownloadTask.get_or_none(DownloadTask.id == running.id) is not None
-    assert DownloadSyncService._prune_ghost_tasks(client.id, set()) == 0
+    assert sync_service._prune_ghost_tasks(client.id, set()) == 0
 
 
 def test_download_sync_updates_all_registered_tasks(test_db):
@@ -375,9 +378,10 @@ def test_download_sync_updates_all_registered_tasks(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     known_task = DownloadTask.get_by_id(known_task.id)
     assert known_task.name == long_remote_name
@@ -416,9 +420,10 @@ def test_download_sync_fails_task_after_timeout(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_by_id(task.id).state == "failed"
     assert result.updated_count == 1
@@ -447,9 +452,10 @@ def test_download_sync_fails_queued_task_after_timeout(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_by_id(task.id).state == "failed"
     assert result.updated_count == 1
@@ -478,9 +484,10 @@ def test_download_sync_keeps_task_before_timeout(test_db):
         ),
     )
 
-    DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_by_id(task.id).state == "downloading"
 
@@ -508,9 +515,10 @@ def test_download_sync_accepts_completion_after_timeout(test_db):
         ),
     )
 
-    DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     refreshed = DownloadTask.get_by_id(task.id)
     assert refreshed.state == "completed"
@@ -540,9 +548,10 @@ def test_download_sync_skips_timeout_while_import_running(test_db):
         ),
     )
 
-    DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_by_id(task.id).state == "downloading"
 
@@ -569,12 +578,11 @@ def test_download_sync_timeout_stays_failed_across_syncs(test_db):
             completed_source_ref=None,
         ),
     )
-    service = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    )
+    def provider_factory(_client):
+        return SimpleNamespace(list_tasks=lambda: remote_tasks)
 
-    first = service.sync_client(client.id)
-    second = service.sync_client(client.id)
+    first = sync_service.sync_client(client.id, provider_factory=provider_factory)
+    second = sync_service.sync_client(client.id, provider_factory=provider_factory)
 
     assert first.updated_count == 1
     assert second.updated_count == 0
@@ -605,9 +613,10 @@ def test_download_sync_rejects_orphan_without_submitted_record(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
     assert result.created_count == 0
@@ -639,9 +648,10 @@ def test_download_sync_never_readopts_submitted_record(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
     assert result.created_count == 0
@@ -667,7 +677,7 @@ def test_deleted_task_stays_deleted_when_provider_lags(test_db, monkeypatch):
         lambda _client: SimpleNamespace(delete_task=lambda **_kwargs: None),
     )
 
-    DownloadTaskService.delete_task(task.id, delete_files=False)
+    task_service.delete_task(task.id, delete_files=False)
 
     assert DownloadTask.get_or_none(DownloadTask.id == task.id) is None
 
@@ -680,9 +690,10 @@ def test_deleted_task_stays_deleted_when_provider_lags(test_db, monkeypatch):
             completed_source_ref=None,
         ),
     )
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert result.created_count == 0
     assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
@@ -711,9 +722,10 @@ def test_download_sync_refreshes_remote_seen_at(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     refreshed = DownloadTask.get_by_id(task.id)
     assert refreshed.remote_seen_at > datetime(2020, 1, 1)
@@ -796,7 +808,7 @@ def test_prune_ghost_tasks_requires_confirmed_absence(test_db):
         import_status="pending",
     )
 
-    removed = DownloadSyncService._prune_ghost_tasks(
+    removed = sync_service._prune_ghost_tasks(
         client.id, {"in-snapshot"}, now=now
     )
 
@@ -854,9 +866,10 @@ def test_imported_task_survives_remote_disappearance(test_db):
         ),
     )
 
-    result = DownloadSyncService(
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks)
-    ).sync_client(client.id)
+    result = sync_service.sync_client(
+        client.id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+    )
 
     assert result.removed_count == 0
     assert DownloadTask.get_or_none(DownloadTask.id == imported.id) is not None
@@ -897,11 +910,11 @@ def test_auto_import_includes_video_and_skips_unbound_jav(test_db, monkeypatch):
     )
     triggered_batches: list[list[int]] = []
     monkeypatch.setattr(
-        "src.service.transfers.downloads.sync_service.ImportTaskService.enqueue_batch",
+        "src.service.transfers.downloads.sync_service.import_task_service.enqueue_batch",
         lambda tasks, **_kwargs: triggered_batches.append([task.id for task in tasks]),
     )
 
-    result = DownloadSyncService().enqueue_auto_imports()
+    result = sync_service.enqueue_auto_imports()
 
     assert triggered_batches == [[tracked_task.id, video_task.id]]
     assert result["queued_count"] == 2
@@ -932,11 +945,11 @@ def test_auto_import_batches_tasks_for_each_library(test_db, monkeypatch):
     )
     triggered_batches: list[list[int]] = []
     monkeypatch.setattr(
-        "src.service.transfers.downloads.sync_service.ImportTaskService.enqueue_batch",
+        "src.service.transfers.downloads.sync_service.import_task_service.enqueue_batch",
         lambda tasks, **_kwargs: triggered_batches.append([task.id for task in tasks]),
     )
 
-    result = DownloadSyncService().enqueue_auto_imports()
+    result = sync_service.enqueue_auto_imports()
 
     assert triggered_batches == [[first.id, second.id]]
     assert result["queued_count"] == 2
@@ -970,7 +983,7 @@ def test_download_sync_skips_clients_without_active_tasks(test_db):
         queried_client_ids.append(client.id)
         return SimpleNamespace(list_tasks=lambda: ())
 
-    result = DownloadSyncService(provider_factory=provider).sync_all_clients()
+    result = sync_service.sync_all_clients(provider_factory=provider)
 
     assert queried_client_ids == [active_client.id]
     assert result["total_clients"] == 1

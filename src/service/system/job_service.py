@@ -15,16 +15,14 @@ from src.model.base import ensure_database_ready
 from src.plugins.i18n import localize_json_schema
 from src.scheduler.contracts import JobDefinition
 from src.schema.system.jobs import JobMetadataResource, ManualJobTriggerResponse
-from src.service.system.activity import TaskRunConflictError, TaskRunService
+from src.service.system import task_queue_service
+from src.service.system.activity import TaskRunConflictError, task_runs
 from src.service.system.activity.task_text import resolve_job_task_name
 from src.service.system.language_service import (
     language_scope_if_needed,
     task_language_scope,
 )
-from src.service.system.task_queue_service import (
-    TaskQueueConflictError,
-    TaskQueueService,
-)
+from src.service.system.task_queue_service import TaskQueueConflictError
 
 
 def get_job_cron_setting(job_def: JobDefinition) -> str | None:
@@ -94,7 +92,7 @@ def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
     """APS cron 触发只入队不执行，由 worker 领取；同 task_key 冲突按 coalesce 跳过。"""
     ensure_database_ready()
     with task_language_scope():
-        task_run = TaskQueueService.enqueue(
+        task_run = task_queue_service.enqueue(
             task_key=job_def.task_key,
             task_name=resolve_job_task_name(job_def),
             trigger_type="scheduled",
@@ -117,7 +115,7 @@ def submit_manual_job(
     ensure_database_ready()
     try:
         with language_scope_if_needed():
-            return TaskQueueService.enqueue(
+            return task_queue_service.enqueue(
                 task_key=job_def.task_key,
                 task_name=resolve_job_task_name(job_def),
                 trigger_type="manual",
@@ -148,68 +146,68 @@ def run_job(
     return submit_manual_job(job_def, params=params)
 
 
-class JobService:
-    @staticmethod
-    def _build_metadata(
-        job_def: JobDefinition,
-        last_run: BackgroundTaskRun | None,
-    ) -> JobMetadataResource:
-        disabled_reason = job_disabled_reason(job_def.task_key)
-        return JobMetadataResource(
-            task_key=job_def.task_key,
-            log_name=job_def.log_name,
-            cli_name=job_def.cli_name,
-            cli_help=resolve_job_task_name(job_def),
-            plugin_id=job_def.plugin_id,
-            cron_setting=get_job_cron_setting(job_def),
-            cron_expr=resolve_job_cron_expr(job_def),
-            disabled_reason=disabled_reason,
-            manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
-            params_schema=(
-                localize_json_schema(job_def.params_schema.model_json_schema())
-                if job_def.params_schema is not None
-                else None
-            ),
-            last_task_run=TaskRunService.to_task_run_resource(last_run) if last_run else None,
-        )
+def _build_metadata(
+    job_def: JobDefinition,
+    last_run: BackgroundTaskRun | None,
+) -> JobMetadataResource:
+    disabled_reason = job_disabled_reason(job_def.task_key)
+    return JobMetadataResource(
+        task_key=job_def.task_key,
+        log_name=job_def.log_name,
+        cli_name=job_def.cli_name,
+        cli_help=resolve_job_task_name(job_def),
+        plugin_id=job_def.plugin_id,
+        cron_setting=get_job_cron_setting(job_def),
+        cron_expr=resolve_job_cron_expr(job_def),
+        disabled_reason=disabled_reason,
+        manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
+        params_schema=(
+            localize_json_schema(job_def.params_schema.model_json_schema())
+            if job_def.params_schema is not None
+            else None
+        ),
+        last_task_run=(
+            task_runs.to_task_run_resource(last_run) if last_run else None
+        ),
+    )
 
-    @classmethod
-    def list_jobs(cls, jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
-        latest = TaskRunService.latest_task_runs_by_keys([job.task_key for job in jobs])
-        return [cls._build_metadata(job_def, latest.get(job_def.task_key)) for job_def in jobs]
 
-    @staticmethod
-    def trigger_job(
-        job_def: JobDefinition | None,
-        *,
-        task_key: str,
-        payload: dict[str, Any] | None = None,
-    ) -> ManualJobTriggerResponse:
-        if job_def is None:
-            raise ApiError(404, "job_not_found", f"未知任务 task_key={task_key}")
-        if not job_def.manual_trigger_allowed:
-            raise ApiError(
-                403,
-                "manual_trigger_forbidden",
-                f"任务 {task_key} 不允许通过接口手动触发",
-            )
-        params = validate_job_params(job_def, payload)
-        try:
-            task_run = submit_manual_job(job_def, params=params)
-        except TaskRunConflictError as exc:
-            blocking = exc.blocking_task_run
-            raise ApiError(
-                409,
-                "task_conflict",
-                str(exc),
-                details={
-                    "blocking_task_run_id": blocking.id,
-                    "blocking_trigger_type": blocking.trigger_type,
-                    "blocking_state": blocking.state,
-                },
-            ) from exc
-        return ManualJobTriggerResponse(
-            task_run_id=task_run.id,
-            task_key=task_key,
-            state=task_run.state,
+def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
+    latest = task_runs.latest_task_runs_by_keys([job.task_key for job in jobs])
+    return [_build_metadata(job_def, latest.get(job_def.task_key)) for job_def in jobs]
+
+
+def trigger_job(
+    job_def: JobDefinition | None,
+    *,
+    task_key: str,
+    payload: dict[str, Any] | None = None,
+) -> ManualJobTriggerResponse:
+    if job_def is None:
+        raise ApiError(404, "job_not_found", f"未知任务 task_key={task_key}")
+    if not job_def.manual_trigger_allowed:
+        raise ApiError(
+            403,
+            "manual_trigger_forbidden",
+            f"任务 {task_key} 不允许通过接口手动触发",
         )
+    params = validate_job_params(job_def, payload)
+    try:
+        task_run = submit_manual_job(job_def, params=params)
+    except TaskRunConflictError as exc:
+        blocking = exc.blocking_task_run
+        raise ApiError(
+            409,
+            "task_conflict",
+            str(exc),
+            details={
+                "blocking_task_run_id": blocking.id,
+                "blocking_trigger_type": blocking.trigger_type,
+                "blocking_state": blocking.state,
+            },
+        ) from exc
+    return ManualJobTriggerResponse(
+        task_run_id=task_run.id,
+        task_key=task_key,
+        state=task_run.state,
+    )

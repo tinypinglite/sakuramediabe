@@ -10,8 +10,8 @@ from src.schema.playback.media import (
     MediaPointListItemResource,
     MediaPointResource,
 )
-from src.service.collections import MomentCollectionService
-from src.service.playback import MediaPointService
+from src.service.collections import moment_collection_service
+from src.service.playback import media_point_service
 
 router = APIRouter(
     tags=["media"],
@@ -21,7 +21,7 @@ router = APIRouter(
 
 @router.delete("/media-points/{point_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_media_point(point_id: int, current_user=Depends(get_current_user)):
-    MediaPointService.delete_point_by_id(point_id)
+    media_point_service.delete_point_by_id(point_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -38,7 +38,7 @@ def list_media_points(
     exclude_collection_id: int | None = Query(default=None, ge=1),
     current_user=Depends(get_current_user),
 ):
-    return MediaPointService.list_media_points(
+    return media_point_service.list_media_points(
         page=page,
         page_size=page_size,
         sort=sort,
@@ -50,7 +50,7 @@ def list_media_points(
 
 @router.post("/media-points", response_model=MediaPointResource)
 def create_media_point(payload: MediaPointCreateRequest, current_user=Depends(get_current_user)):
-    resource, created = MediaPointService.create_point(payload.media_id, payload)
+    resource, created = media_point_service.create_point(payload.media_id, payload)
     return JSONResponse(
         status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         content=resource.model_dump(mode="json"),
@@ -61,4 +61,4 @@ def create_media_point(payload: MediaPointCreateRequest, current_user=Depends(ge
     "/media-points/{point_id}/collections", response_model=list[MomentCollectionSummary]
 )
 def list_media_point_collections(point_id: int, current_user=Depends(get_current_user)):
-    return MomentCollectionService.list_point_collections(point_id)
+    return moment_collection_service.list_point_collections(point_id)

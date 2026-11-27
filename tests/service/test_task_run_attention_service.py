@@ -6,7 +6,7 @@ import pytest
 
 from src.common.runtime_time import utc_now_for_db
 from src.model import BackgroundTaskRun, SystemNotification
-from src.service.system import TaskRunService
+from src.service.system.activity import task_runs
 from src.service.system.activity.task_text import has_failed_summary
 
 
@@ -49,7 +49,7 @@ def test_to_task_run_resource_has_warning_matches_notification_semantics(test_db
             state="completed",
             result_summary=summary or {},
         )
-        resource = TaskRunService.to_task_run_resource(run)
+        resource = task_runs.to_task_run_resource(run)
 
         assert resource.has_warning is expected
         assert resource.has_warning is has_failed_summary(summary)
@@ -81,10 +81,10 @@ def test_list_task_runs_operations_scope_totals_follow_filter(test_db):
         created_at=now - timedelta(minutes=1),
     )
 
-    default_page = TaskRunService.list_task_runs(page=1, page_size=10)
-    operations_page = TaskRunService.list_task_runs(page=1, page_size=10, scope="operations")
-    operations_first = TaskRunService.list_task_runs(page=1, page_size=1, scope="operations")
-    operations_second = TaskRunService.list_task_runs(
+    default_page = task_runs.list_task_runs(page=1, page_size=10)
+    operations_page = task_runs.list_task_runs(page=1, page_size=10, scope="operations")
+    operations_first = task_runs.list_task_runs(page=1, page_size=1, scope="operations")
+    operations_second = task_runs.list_task_runs(
         page=2, page_size=1, scope="operations"
     )
 
@@ -143,7 +143,7 @@ def test_attention_uses_latest_terminal_run_per_task(test_db):
         created_at=now - timedelta(days=2),
     )
 
-    items = TaskRunService.list_attention_task_runs()
+    items = task_runs.list_attention_task_runs()
 
     assert [item.task_key for item in items] == [
         "attention_warned_latest",
@@ -158,7 +158,7 @@ def test_attention_uses_latest_terminal_run_per_task(test_db):
     assert items[1].last_issue_at == failed_latest.finished_at
     assert items[2].latest_run.id == old_latest.id
     assert items[2].failed_count_7d == 1
-    assert TaskRunService.list_attention_task_runs(limit=1)[0].task_key == (
+    assert task_runs.list_attention_task_runs(limit=1)[0].task_key == (
         "attention_warned_latest"
     )
 
@@ -173,16 +173,16 @@ def test_attention_uses_latest_terminal_run_per_task(test_db):
     ],
 )
 def test_frequent_task_keeps_only_latest_clean_success(test_db, task_key):
-    first = TaskRunService.create_task_run(
+    first = task_runs.create_task_run(
         task_key=task_key,
         trigger_type="scheduled",
     )
-    TaskRunService.complete_task_run(first.id, notify_result=False)
-    latest = TaskRunService.create_task_run(
+    task_runs.complete_task_run(first.id, notify_result=False)
+    latest = task_runs.create_task_run(
         task_key=task_key,
         trigger_type="scheduled",
     )
-    TaskRunService.complete_task_run(latest.id, notify_result=False)
+    task_runs.complete_task_run(latest.id, notify_result=False)
 
     assert (
         not BackgroundTaskRun.select().where(BackgroundTaskRun.id == first.id).exists()
@@ -192,31 +192,31 @@ def test_frequent_task_keeps_only_latest_clean_success(test_db, task_key):
 
 def test_success_compaction_preserves_failures_warnings_and_active_runs(test_db):
     task_key = "download_task_sync"
-    warning = TaskRunService.create_task_run(
+    warning = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(
+    task_runs.complete_task_run(
         warning.id,
         result_summary={"failed_count": 1},
         notify_result=False,
     )
-    failed = TaskRunService.create_task_run(
+    failed = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.fail_task_run(failed.id, error_message="boom", notify_result=False)
-    running = TaskRunService.create_task_run(
+    task_runs.fail_task_run(failed.id, error_message="boom", notify_result=False)
+    running = task_runs.create_task_run(
         task_key=task_key,
         trigger_type="scheduled",
         state="running",
     )
-    first_clean = TaskRunService.create_task_run(
+    first_clean = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(first_clean.id, notify_result=False)
-    latest_clean = TaskRunService.create_task_run(
+    task_runs.complete_task_run(first_clean.id, notify_result=False)
+    latest_clean = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(latest_clean.id, notify_result=False)
+    task_runs.complete_task_run(latest_clean.id, notify_result=False)
 
     assert (
         not BackgroundTaskRun.select()
@@ -231,12 +231,12 @@ def test_success_compaction_preserves_failures_warnings_and_active_runs(test_db)
 
 def test_non_frequent_task_keeps_multiple_successes(test_db):
     task_key = "movie_heat_update"
-    first = TaskRunService.create_task_run(task_key=task_key, trigger_type="scheduled")
-    TaskRunService.complete_task_run(first.id, notify_result=False)
-    second = TaskRunService.create_task_run(
+    first = task_runs.create_task_run(task_key=task_key, trigger_type="scheduled")
+    task_runs.complete_task_run(first.id, notify_result=False)
+    second = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(second.id, notify_result=False)
+    task_runs.complete_task_run(second.id, notify_result=False)
 
     assert BackgroundTaskRun.get_by_id(first.id).state == "completed"
     assert BackgroundTaskRun.get_by_id(second.id).state == "completed"
@@ -244,20 +244,20 @@ def test_non_frequent_task_keeps_multiple_successes(test_db):
 
 def test_success_compaction_detaches_notification_reference(test_db):
     task_key = "image_search_index"
-    old_success = TaskRunService.create_task_run(
+    old_success = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(old_success.id, notify_result=False)
+    task_runs.complete_task_run(old_success.id, notify_result=False)
     notification = SystemNotification.create(
         category="task",
         title="旧任务通知",
         content="任务已完成",
         related_task_run=old_success.id,
     )
-    latest_success = TaskRunService.create_task_run(
+    latest_success = task_runs.create_task_run(
         task_key=task_key, trigger_type="scheduled"
     )
-    TaskRunService.complete_task_run(latest_success.id, notify_result=False)
+    task_runs.complete_task_run(latest_success.id, notify_result=False)
 
     assert (
         not BackgroundTaskRun.select()

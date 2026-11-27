@@ -1,7 +1,7 @@
 from src.common.media_paths import movie_asset_relative_dir, normalize_asset_dir_name
 from src.config.config import settings
 from src.model import Image
-from src.service.catalog.image_pack_service import MovieAssetPackService
+from src.service.catalog import image_pack_service
 
 
 def test_live_origins_returns_direct_children_for_underscore_number(
@@ -24,4 +24,4 @@ def test_live_origins_returns_direct_children_for_underscore_number(
     for origin in (cover, plot, nested, other_cover):
         Image.create(origin=origin)
 
-    assert MovieAssetPackService.live_origins(movie_dir) == sorted([cover, plot])
+    assert image_pack_service.live_origins(movie_dir) == sorted([cover, plot])

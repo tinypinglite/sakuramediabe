@@ -15,8 +15,7 @@ from src.plugins import (
 )
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.schema.transfers.downloads import DownloadCandidateResource
-from src.service.transfers.downloads.request_service import DownloadRequestService
-from src.service.transfers.downloads.search_service import DownloadSearchService
+from src.service.transfers.downloads import request_service, search_service
 
 
 def _client(name: str = "qBittorrent"):
@@ -47,11 +46,11 @@ def test_search_candidates_are_bound_to_requested_client(test_db, tmp_path, monk
     client = _client()
     calls = []
 
-    def fake_search(self, **kwargs):
+    def fake_search(**kwargs):
         calls.append(kwargs)
         return [_raw_candidate(client)]
 
-    monkeypatch.setattr(DownloadSearchService, "search_candidates", fake_search)
+    monkeypatch.setattr(search_service, "search_candidates", fake_search)
 
     downloads = PluginContext("download_demo", {}, tmp_path).downloads
     target = downloads.get_target(client.id)
@@ -105,11 +104,11 @@ def test_submit_reuses_host_request_service_with_explicit_client(
     )
     captured = {}
 
-    def fake_create_request(self, payload):
+    def fake_create_request(payload):
         captured["payload"] = payload
         return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
 
-    monkeypatch.setattr(DownloadRequestService, "create_request", fake_create_request)
+    monkeypatch.setattr(request_service, "create_request", fake_create_request)
 
     result = PluginContext("download_demo", {}, tmp_path).downloads.submit(
         movie_number="abc-001",
@@ -140,13 +139,13 @@ def test_submit_rejects_stale_library_target(test_db, tmp_path, monkeypatch):
     )
     called = False
 
-    def fake_create_request(self, payload):
-        del self, payload
+    def fake_create_request(payload):
+        del payload
         nonlocal called
         called = True
         raise AssertionError("stale candidate must not reach request service")
 
-    monkeypatch.setattr(DownloadRequestService, "create_request", fake_create_request)
+    monkeypatch.setattr(request_service, "create_request", fake_create_request)
 
     with pytest.raises(ApiError) as caught:
         PluginContext("download_demo", {}, tmp_path).downloads.submit(
@@ -167,7 +166,7 @@ def test_submit_torrent_reuses_manual_request_with_bytes(
     client = _client()
     captured = {}
 
-    def fake_create_manual_request(self, **kwargs):
+    def fake_create_manual_request(**kwargs):
         captured.update(kwargs)
         return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
 
@@ -177,7 +176,7 @@ def test_submit_torrent_reuses_manual_request_with_bytes(
         lambda provider_key: provider_key == "local",
     )
     monkeypatch.setattr(
-        DownloadRequestService,
+        request_service,
         "create_manual_request",
         fake_create_manual_request,
     )
@@ -207,7 +206,7 @@ def test_submit_torrent_rejects_provider_without_bytes_support(
     client = _client()
     called = False
 
-    def fake_create_manual_request(self, **kwargs):
+    def fake_create_manual_request(**kwargs):
         nonlocal called
         called = True
         raise AssertionError("unsupported provider must not receive torrent bytes")
@@ -218,7 +217,7 @@ def test_submit_torrent_rejects_provider_without_bytes_support(
         lambda provider_key: False,
     )
     monkeypatch.setattr(
-        DownloadRequestService,
+        request_service,
         "create_manual_request",
         fake_create_manual_request,
     )
@@ -287,11 +286,11 @@ def test_search_without_client_preserves_each_host_target(test_db, tmp_path, mon
     second = _client("second")
     calls = []
 
-    def fake_search(self, **kwargs):
+    def fake_search(**kwargs):
         calls.append(kwargs)
         return [_raw_candidate(second), _raw_candidate(first), _raw_candidate(second)]
 
-    monkeypatch.setattr(DownloadSearchService, "search_candidates", fake_search)
+    monkeypatch.setattr(search_service, "search_candidates", fake_search)
     candidates = PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
         movie_number="ABC-001",
     )
@@ -306,7 +305,7 @@ def test_search_without_client_preserves_each_host_target(test_db, tmp_path, mon
 
 
 def test_search_without_client_returns_empty_results(tmp_path, monkeypatch):
-    monkeypatch.setattr(DownloadSearchService, "search_candidates", lambda self, **kwargs: [])
+    monkeypatch.setattr(search_service, "search_candidates", lambda **kwargs: [])
     assert PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
         movie_number="ABC-001",
     ) == ()
@@ -324,7 +323,7 @@ def test_search_rejects_host_target_mismatch(test_db, tmp_path, monkeypatch):
     first = _client("first")
     second = _client("second")
     monkeypatch.setattr(
-        DownloadSearchService, "search_candidates", lambda self, **kwargs: [_raw_candidate(second)],
+        search_service, "search_candidates", lambda **kwargs: [_raw_candidate(second)],
     )
     with pytest.raises(ApiError) as caught:
         PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
@@ -337,12 +336,12 @@ def test_submit_source_creates_manual_download(test_db, tmp_path, monkeypatch):
     client = _client()
     captured = {}
 
-    def fake_create_manual_request(self, **kwargs):
+    def fake_create_manual_request(**kwargs):
         captured.update(kwargs)
         return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
 
     monkeypatch.setattr(
-        DownloadRequestService,
+        request_service,
         "create_manual_request",
         fake_create_manual_request,
     )
@@ -376,9 +375,9 @@ def test_submit_source_reuses_active_task_without_submitting(
     )
     submitted = []
     monkeypatch.setattr(
-        DownloadRequestService,
+        request_service,
         "create_manual_request",
-        lambda self, **kwargs: submitted.append(kwargs),
+        lambda **kwargs: submitted.append(kwargs),
     )
 
     result = PluginContext("download_demo", {}, tmp_path).downloads.submit_source(

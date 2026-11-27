@@ -6,7 +6,7 @@ from src.schema.catalog.view_history import (
     ViewHistoryListResource,
     ViewHistoryRecordRequest,
 )
-from src.service.catalog import ViewHistoryService
+from src.service.catalog import view_history_service
 
 router = APIRouter(
     prefix="/view-history",
@@ -17,7 +17,7 @@ router = APIRouter(
 
 @router.post("", status_code=status.HTTP_204_NO_CONTENT)
 def record_view_history(payload: ViewHistoryRecordRequest):
-    ViewHistoryService.record(
+    view_history_service.record(
         entity_type=payload.entity_type.value,
         entity_id=payload.entity_id,
     )
@@ -32,4 +32,4 @@ def record_view_history(payload: ViewHistoryRecordRequest):
 def list_view_history(
     limit: int = Query(default=20, ge=1, le=VIEW_HISTORY_MAX_ENTRIES),
 ):
-    return ViewHistoryService.list_entries(limit=limit)
+    return view_history_service.list_entries(limit=limit)

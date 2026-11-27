@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import Field, field_validator
 
 from src.schema.catalog.actors import ImageResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import NonBlankStr, NonBlankStrList, SchemaModel
 from src.schema.common.batch import MAX_BATCH_ITEMS
 from src.schema.common.media import MediaSummaryResource
 from src.schema.common.playlists import PlaylistSummaryResource
@@ -231,15 +231,7 @@ class MovieReviewResource(SchemaModel):
 
 
 class MovieNumberParseRequest(SchemaModel):
-    query: str = Field(min_length=1)
-
-    @field_validator("query")
-    @classmethod
-    def validate_query(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("query cannot be blank")
-        return normalized
+    query: NonBlankStr
 
 
 class MovieNumberParseResponse(SchemaModel):
@@ -250,15 +242,7 @@ class MovieNumberParseResponse(SchemaModel):
 
 
 class MovieMetadataImportRequest(SchemaModel):
-    movie_number: str = Field(min_length=1)
-
-    @field_validator("movie_number")
-    @classmethod
-    def validate_movie_number(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("movie_number cannot be blank")
-        return normalized
+    movie_number: NonBlankStr
 
 
 class MovieSeriesListRequest(SchemaModel):
@@ -269,19 +253,8 @@ class MovieSeriesListRequest(SchemaModel):
 
 
 class MovieCollectionMarkRequest(SchemaModel):
-    movie_numbers: list[str] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
+    movie_numbers: NonBlankStrList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
     collection_type: MovieCollectionMarkType
-
-    @field_validator("movie_numbers")
-    @classmethod
-    def validate_movie_numbers(cls, value: list[str]) -> list[str]:
-        validated_numbers: list[str] = []
-        for movie_number in value:
-            normalized = (movie_number or "").strip()
-            if not normalized:
-                raise ValueError("movie_numbers item cannot be blank")
-            validated_numbers.append(normalized)
-        return validated_numbers
 
 
 class MovieCollectionMarkResponse(SchemaModel):
@@ -295,33 +268,11 @@ class MovieCollectionStatusResource(SchemaModel):
 
 
 class MovieSubscriptionBatchRequest(SchemaModel):
-    movie_numbers: list[str] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
-
-    @field_validator("movie_numbers")
-    @classmethod
-    def validate_movie_numbers(cls, value: list[str]) -> list[str]:
-        validated_numbers: list[str] = []
-        for movie_number in value:
-            normalized = (movie_number or "").strip()
-            if not normalized:
-                raise ValueError("movie_numbers item cannot be blank")
-            validated_numbers.append(normalized)
-        return validated_numbers
+    movie_numbers: NonBlankStrList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
 
 
 class MovieBlacklistBatchRequest(SchemaModel):
-    movie_numbers: list[str] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
-
-    @field_validator("movie_numbers")
-    @classmethod
-    def validate_movie_numbers(cls, value: list[str]) -> list[str]:
-        validated_numbers: list[str] = []
-        for movie_number in value:
-            normalized = (movie_number or "").strip()
-            if not normalized:
-                raise ValueError("movie_numbers item cannot be blank")
-            validated_numbers.append(normalized)
-        return validated_numbers
+    movie_numbers: NonBlankStrList = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
 
 
 class MovieSubscriptionSkippedItem(SchemaModel):

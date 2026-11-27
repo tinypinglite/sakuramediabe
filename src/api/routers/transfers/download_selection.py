@@ -7,9 +7,7 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionPreviewRequest,
     DownloadSelectionPreviewResponse,
 )
-from src.service.transfers.downloads.selection_policy_service import (
-    DownloadSelectionPolicyService,
-)
+from src.service.transfers.downloads import selection_policy_service
 
 router = APIRouter(
     tags=["download-selection"],
@@ -22,7 +20,7 @@ router = APIRouter(
     response_model=DownloadSelectionPolicyResource,
 )
 def get_download_selection_policy():
-    return DownloadSelectionPolicyService.get_resource()
+    return selection_policy_service.get_resource()
 
 
 @router.put(
@@ -32,7 +30,7 @@ def get_download_selection_policy():
 def update_download_selection_policy(
     payload: DownloadSelectionPolicyUpdateRequest,
 ):
-    return DownloadSelectionPolicyService.update(payload)
+    return selection_policy_service.update(payload)
 
 
 @router.post(
@@ -42,4 +40,4 @@ def update_download_selection_policy(
 def preview_download_selection_policy(
     payload: DownloadSelectionPreviewRequest,
 ):
-    return DownloadSelectionPolicyService.preview(payload)
+    return selection_policy_service.preview(payload)

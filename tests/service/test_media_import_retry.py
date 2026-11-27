@@ -41,7 +41,7 @@ def test_retry_uses_persisted_file_ref_and_associates_media(test_db, monkeypatch
             finalize_observed.append(Movie.get_by_id(movie.id).is_subscribed)
 
     monkeypatch.setattr(
-        "src.service.transfers.imports.metadata_search_service.MovieMetadataSearchService.fetch_candidate",
+        "src.service.transfers.imports.metadata_search_service.fetch_candidate",
         lambda _candidate_id: nullcontext(
             (SimpleNamespace(movie_number="ABC-001"), {"plugin_id": "demo"})
         ),

@@ -10,7 +10,6 @@ from src.plugins.provider_protocol import (
     StorageSpaceUsage,
 )
 from src.service.playback import media_library_service
-from src.service.playback.media_library_service import MediaLibraryService
 
 
 @pytest.fixture(autouse=True)
@@ -38,14 +37,14 @@ def test_storage_space_usage_reports_provider_values(test_db, monkeypatch):
         lambda _handle: SimpleNamespace(get_space_usage=lambda: usage),
     )
 
-    assert MediaLibraryService.storage_space_usages() == {library.id: usage}
+    assert media_library_service.storage_space_usages() == {library.id: usage}
 
 
 def test_storage_space_usage_skips_provider_without_capability(test_db, monkeypatch):
     _library()
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: SimpleNamespace())
 
-    assert MediaLibraryService.storage_space_usages() == {}
+    assert media_library_service.storage_space_usages() == {}
 
 
 def test_storage_space_usage_skips_uninstalled_provider(test_db, monkeypatch):
@@ -56,7 +55,7 @@ def test_storage_space_usage_skips_uninstalled_provider(test_db, monkeypatch):
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", _raise)
 
-    assert MediaLibraryService.storage_space_usages() == {}
+    assert media_library_service.storage_space_usages() == {}
 
 
 def test_storage_space_usage_skips_failing_provider(test_db, monkeypatch):
@@ -73,7 +72,7 @@ def test_storage_space_usage_skips_failing_provider(test_db, monkeypatch):
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", _raise)
 
-    assert MediaLibraryService.storage_space_usages() == {}
+    assert media_library_service.storage_space_usages() == {}
 
 
 def test_storage_space_usage_caches_by_account(test_db, monkeypatch):
@@ -89,6 +88,6 @@ def test_storage_space_usage_caches_by_account(test_db, monkeypatch):
 
     monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", _storage_for)
 
-    assert set(MediaLibraryService.storage_space_usages()) == {first.id, second.id}
-    assert set(MediaLibraryService.storage_space_usages()) == {first.id, second.id}
+    assert set(media_library_service.storage_space_usages()) == {first.id, second.id}
+    assert set(media_library_service.storage_space_usages()) == {first.id, second.id}
     assert len(calls) == 1

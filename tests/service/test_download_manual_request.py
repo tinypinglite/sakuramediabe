@@ -13,9 +13,8 @@ from src.model import (
 from src.plugins.provider_protocol import RemoteDownloadTask
 from src.service.transfers.downloads import request_service as request_service_module
 from src.service.transfers.downloads import source_resolver as download_source_module
-from src.service.transfers.downloads.request_service import DownloadRequestService
+from src.service.transfers.imports import task_service as import_task_service
 from src.service.transfers.imports.import_service import MediaImportService
-from src.service.transfers.imports.task_service import ImportTaskService
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -61,7 +60,7 @@ def manual_context(test_db, monkeypatch):
 
 
 def test_manual_jav_magnet_creates_task_without_indexer(manual_context):
-    result = DownloadRequestService().create_manual_request(
+    result = request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="jav",
         source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -96,7 +95,7 @@ def test_manual_video_torrent_bytes_prefers_provider_bytes(
         lambda _payload: (HASH, "Uploaded Torrent"),
     )
 
-    result = DownloadRequestService().create_manual_request(
+    result = request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         torrent_bytes=b"torrent-payload",
@@ -134,7 +133,7 @@ def test_manual_torrent_degrades_to_magnet_without_capability(
         lambda _provider_key: False,
     )
 
-    DownloadRequestService().create_manual_request(
+    request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         torrent_bytes=b"torrent-payload",
@@ -148,7 +147,7 @@ def test_manual_torrent_degrades_to_magnet_without_capability(
 
 def test_manual_jav_requires_movie_number(manual_context):
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="jav",
             source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -160,7 +159,7 @@ def test_manual_jav_requires_movie_number(manual_context):
 
 def test_manual_video_rejects_missing_collection(manual_context):
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="video",
             source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -195,7 +194,7 @@ def test_manual_rejects_hash_already_imported(manual_context):
     )
 
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="jav",
             source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -208,7 +207,7 @@ def test_manual_rejects_hash_already_imported(manual_context):
 
 def test_manual_rejects_unsupported_source(manual_context):
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="video",
             source_uri="ftp://example.test/movie.mp4",
@@ -219,12 +218,11 @@ def test_manual_rejects_unsupported_source(manual_context):
 
 
 def test_manual_accepts_ed2k_and_http_direct_sources(manual_context):
-    service = DownloadRequestService()
     ed2k = (
         "ed2k://|file|movie.mp4|12345|"
         "0123456789abcdef0123456789abcdef|/"
     )
-    service.create_manual_request(
+    request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         source_uri=ed2k,
@@ -242,7 +240,7 @@ def test_manual_accepts_ed2k_and_http_direct_sources(manual_context):
     assert manual_context.provider.submissions[-1].source_kind == "ed2k"
     assert manual_context.provider.submissions[-1].resource_key == ed2k_record.resource_key
 
-    service.create_manual_request(
+    request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         source_uri="https://cdn.example/movie.mp4?token=secret",
@@ -262,7 +260,7 @@ def test_manual_accepts_ed2k_and_http_direct_sources(manual_context):
 
 def test_manual_rejects_declared_source_kind_mismatch(manual_context):
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="video",
             source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -283,7 +281,7 @@ def test_manual_rejects_source_kind_unsupported_by_client(
     )
 
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="video",
             source_uri=(
@@ -298,15 +296,14 @@ def test_manual_rejects_source_kind_unsupported_by_client(
 
 
 def test_manual_resubmit_keeps_previous_display_name(manual_context):
-    service = DownloadRequestService()
-    service.create_manual_request(
+    request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         source_uri=f"magnet:?xt=urn:btih:{HASH}",
         display_name="用户命名",
     )
 
-    service.create_manual_request(
+    request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="video",
         source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -347,8 +344,8 @@ def test_build_download_import_request_keeps_task_semantics(test_db):
         movie="ABC-123",
     )
 
-    video_request = ImportTaskService.build_download_import_request(video_task)
-    jav_request = ImportTaskService.build_download_import_request(jav_task)
+    video_request = import_task_service.build_download_import_request(video_task)
+    jav_request = import_task_service.build_download_import_request(jav_task)
 
     assert video_request.media_kind == "video"
     assert video_request.collection_id == 7
@@ -396,7 +393,7 @@ def test_manual_request_persists_failed_record_when_remote_task_already_imported
     )
 
     with pytest.raises(ApiError) as error:
-        DownloadRequestService().create_manual_request(
+        request_service_module.create_manual_request(
             client_id=manual_context.client.id,
             media_kind="jav",
             source_uri=f"magnet:?xt=urn:btih:{HASH}",
@@ -416,7 +413,7 @@ def test_manual_jav_matches_existing_movie_number_case_insensitively(manual_cont
 
     Movie.create(javdb_id="th-n0646", movie_number="n0646", title="Tokyo Hot")
 
-    result = DownloadRequestService().create_manual_request(
+    result = request_service_module.create_manual_request(
         client_id=manual_context.client.id,
         media_kind="jav",
         source_uri=f"magnet:?xt=urn:btih:{HASH}",

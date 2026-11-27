@@ -7,7 +7,6 @@ from src.model import (
 from src.plugins.provider_protocol import RemoteDownloadTask
 from src.schema.transfers.downloads import DownloadRequestCreateRequest
 from src.service.transfers.downloads import request_service as request_service_module
-from src.service.transfers.downloads.request_service import DownloadRequestService
 
 HASH = "0123456789abcdef0123456789abcdef01234567"
 
@@ -49,10 +48,9 @@ def _context(test_db, monkeypatch):
 
 def test_indexer_submission_persists_clean_release_fields(test_db, monkeypatch):
     client = _context(test_db, monkeypatch)
-    service = DownloadRequestService()
-    monkeypatch.setattr(service, "_resolve_client", lambda _payload: client)
+    monkeypatch.setattr(request_service_module, "_resolve_client", lambda _payload: client)
 
-    service.create_request(
+    request_service_module.create_request(
         DownloadRequestCreateRequest(
             movie_number="ABC-001",
             candidate={
@@ -76,9 +74,8 @@ def test_indexer_submission_persists_clean_release_fields(test_db, monkeypatch):
 
 def test_manual_magnet_uses_dn_as_clean_release_title(test_db, monkeypatch):
     client = _context(test_db, monkeypatch)
-    service = DownloadRequestService()
 
-    service.create_manual_request(
+    request_service_module.create_manual_request(
         client_id=client.id,
         media_kind="jav",
         source_uri=f"magnet:?dn=Clean%20Release&xt=urn:btih:{HASH}",
