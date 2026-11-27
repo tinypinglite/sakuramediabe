@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from heapq import heappush, heapreplace
 
 from loguru import logger
 from peewee import JOIN
@@ -115,16 +116,17 @@ def _load_candidate_movies() -> list[_CandidateMovie]:
         )
         .where(Movie.is_collection == False, Movie.is_blacklisted == False)
         .order_by(Movie.id.asc())
+        .tuples()
     )
     return [
         _CandidateMovie(
-            id=row.id,
-            heat=int(row.heat or 0),
-            release_date=row.release_date,
-            created_at=row.created_at,
-            is_subscribed=bool(row.is_subscribed),
+            id=movie_id,
+            heat=int(heat or 0),
+            release_date=release_date,
+            created_at=created_at,
+            is_subscribed=bool(is_subscribed),
         )
-        for row in rows
+        for movie_id, heat, release_date, created_at, is_subscribed in rows
     ]
 
 
@@ -136,11 +138,17 @@ def _load_recent_seed_ids(candidate_ids: set[int]) -> list[int]:
         return []
     rows = (
         PlaylistMovie.select(PlaylistMovie.movie)
-        .where(PlaylistMovie.playlist == playlist, PlaylistMovie.movie.in_(candidate_ids))
+        .join(Movie, JOIN.INNER, on=(PlaylistMovie.movie == Movie.id))
+        .where(
+            PlaylistMovie.playlist == playlist,
+            Movie.is_collection == False,
+            Movie.is_blacklisted == False,
+        )
         .order_by(PlaylistMovie.updated_at.desc(), PlaylistMovie.id.desc())
         .limit(RECENT_SEED_LIMIT)
+        .tuples()
     )
-    return [row.movie_id for row in rows]
+    return [movie_id for (movie_id,) in rows if movie_id in candidate_ids]
 
 
 def _load_subscribed_actor_movie_ids(candidate_ids: set[int]) -> set[int]:
@@ -149,10 +157,10 @@ def _load_subscribed_actor_movie_ids(candidate_ids: set[int]) -> set[int]:
     rows = (
         MovieActor.select(MovieActor.movie)
         .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
-        .where(Actor.is_subscribed == True, MovieActor.movie.in_(candidate_ids))
+        .where(Actor.is_subscribed == True)
         .tuples()
     )
-    return {movie_id for (movie_id,) in rows}
+    return {movie_id for (movie_id,) in rows if movie_id in candidate_ids}
 
 
 def _load_similarity_scores(
@@ -190,22 +198,28 @@ def _load_heat_scores(movies: Sequence[_CandidateMovie]) -> dict[int, float]:
         return {}
     index = max(0, math.ceil(len(positive_heats) * 0.95) - 1)
     heat_ref = max(float(positive_heats[index]), 1.0)
-    return {movie.id: _normalize(movie.heat / heat_ref) for movie in movies}
+    return {
+        movie.id: _normalize(movie.heat / heat_ref)
+        for movie in movies
+        if movie.heat > 0
+    }
 
 
 def _load_ranking_scores(candidate_ids: set[int]) -> dict[int, float]:
     if not candidate_ids:
         return {}
     period_weights = {"daily": 1.0, "weekly": 0.7, "monthly": 0.4, "": 0.7}
-    rows = RankingItem.select(RankingItem.movie, RankingItem.rank, RankingItem.period).where(
-        RankingItem.movie.in_(candidate_ids)
-    )
     scores: dict[int, float] = defaultdict(float)
-    for row in rows:
-        weight = period_weights.get((row.period or "").lower(), 0.5)
-        scores[row.movie_id] = max(
-            scores[row.movie_id],
-            _rank_decay(int(row.rank or 0), weight=weight),
+    rows = RankingItem.select(
+        RankingItem.movie, RankingItem.rank, RankingItem.period
+    ).tuples()
+    for movie_id, rank, period in rows:
+        if movie_id not in candidate_ids:
+            continue
+        weight = period_weights.get((period or "").lower(), 0.5)
+        scores[movie_id] = max(
+            scores[movie_id],
+            _rank_decay(int(rank or 0), weight=weight),
         )
     return dict(scores)
 
@@ -235,6 +249,7 @@ def _score_movies(
     movies: Sequence[_CandidateMovie],
     *,
     progress_callback: Callable[[dict], None] | None = None,
+    limit: int = DAILY_RECOMMENDATION_LIMIT,
 ) -> tuple[list[_ScoredRecommendation], dict[str, int | bool]]:
     candidate_ids = {movie.id for movie in movies}
     recent_seed_ids = _load_recent_seed_ids(candidate_ids)
@@ -256,9 +271,57 @@ def _score_movies(
     )
     extreme_cold_start = not has_interest_signal and not has_public_signal
 
-    scored: list[_ScoredRecommendation] = []
+    safe_limit = max(int(limit), 0)
+    heap: list[tuple[float, datetime, datetime, int, _CandidateMovie]] = []
     progress_stride = max(1, len(movies) // 10)
     for index, movie in enumerate(movies, start=1):
+        similarity = _normalize(similarity_scores.get(movie.id, 0.0))
+        subscribed_actor = 1.0 if movie.id in subscribed_actor_movie_ids else 0.0
+        subscribed_movie = 1.0 if movie.id in subscribed_movie_ids else 0.0
+        heat = _normalize(heat_scores.get(movie.id, 0.0))
+        ranking = _normalize(ranking_scores.get(movie.id, 0.0))
+        freshness = _normalize(freshness_scores.get(movie.id, 0.0))
+        if has_interest_signal:
+            score = (
+                similarity * REGULAR_WEIGHTS["similarity"]
+                + subscribed_actor * REGULAR_WEIGHTS["subscribed_actor"]
+                + subscribed_movie * REGULAR_WEIGHTS["subscribed_movie"]
+                + heat * REGULAR_WEIGHTS["heat"]
+                + ranking * REGULAR_WEIGHTS["ranking"]
+            )
+        elif extreme_cold_start:
+            score = freshness
+        else:
+            score = (
+                heat * COLD_START_WEIGHTS["heat"]
+                + ranking * COLD_START_WEIGHTS["ranking"]
+                + freshness * COLD_START_WEIGHTS["freshness"]
+            )
+
+        if safe_limit > 0:
+            entry = (
+                float(score),
+                _release_sort_value(movie),
+                movie.created_at or datetime.min,
+                movie.id,
+                movie,
+            )
+            if len(heap) < safe_limit:
+                heappush(heap, entry)
+            elif entry[:4] > heap[0][:4]:
+                heapreplace(heap, entry)
+        if progress_callback is not None and index % progress_stride == 0:
+            logger.info("Daily recommendation scoring {}/{}", index, len(movies))
+            emit_progress(
+                progress_callback,
+                current=index,
+                total=len(movies),
+                text_key="tasks.daily_recommendation_generate.progress.scoring",
+                text_params={"index": index, "total": len(movies)},
+            )
+
+    scored: list[_ScoredRecommendation] = []
+    for score, _release, _created, _movie_id, movie in heap:
         signal_scores = {
             "similarity": _normalize(similarity_scores.get(movie.id, 0.0)),
             "subscribed_actor": 1.0 if movie.id in subscribed_actor_movie_ids else 0.0,
@@ -267,17 +330,6 @@ def _score_movies(
             "ranking": _normalize(ranking_scores.get(movie.id, 0.0)),
             "freshness": _normalize(freshness_scores.get(movie.id, 0.0)),
         }
-        if has_interest_signal:
-            score = sum(
-                signal_scores[key] * weight for key, weight in REGULAR_WEIGHTS.items()
-            )
-        elif extreme_cold_start:
-            score = signal_scores["freshness"]
-        else:
-            score = sum(
-                signal_scores[key] * weight for key, weight in COLD_START_WEIGHTS.items()
-            )
-
         reason_codes: list[str] = []
         if signal_scores["similarity"] > 0:
             reason_codes.append("similar_recent_play")
@@ -293,19 +345,9 @@ def _score_movies(
             not has_interest_signal and signal_scores["freshness"] > 0
         ):
             reason_codes.append("new_release")
-
         scored.append(
-            _ScoredRecommendation(movie, float(score), reason_codes, signal_scores)
+            _ScoredRecommendation(movie, score, reason_codes, signal_scores)
         )
-        if progress_callback is not None and index % progress_stride == 0:
-            logger.info("Daily recommendation scoring {}/{}", index, len(movies))
-            emit_progress(
-                progress_callback,
-                current=index,
-                total=len(movies),
-                text_key="tasks.daily_recommendation_generate.progress.scoring",
-                text_params={"index": index, "total": len(movies)},
-            )
 
     scored.sort(
         key=lambda item: (
@@ -352,7 +394,11 @@ def generate_latest_snapshot(
         text_params={"candidates": len(movies)},
         summary_patch={"candidate_movies": len(movies)},
     )
-    scored, score_stats = _score_movies(movies, progress_callback=progress_callback)
+    scored, score_stats = _score_movies(
+        movies,
+        progress_callback=progress_callback,
+        limit=safe_limit,
+    )
     ranked = scored[:safe_limit]
 
     stats = {

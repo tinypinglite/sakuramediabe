@@ -23,16 +23,12 @@ def _write_recent_logs(tmp_path):
     now = runtime_now().replace(tzinfo=None)
     recent = f"{now:%Y-%m-%d %H:%M:%S}.000 | INFO | recent"
     old = f"{now - timedelta(days=2):%Y-%m-%d %H:%M:%S}.000 | INFO | old"
-    (tmp_path / "api.log").write_text(
+    (tmp_path / "app.log").write_text(
         f"{recent} token=secret\n{old}\n",
         encoding="utf-8",
     )
-    (tmp_path / "api.log.1").write_text(
+    (tmp_path / "app.log.1").write_text(
         f"{now - timedelta(hours=1):%Y-%m-%d %H:%M:%S}.000 | WARNING | rotated\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "aps.log").write_text(
-        f"{now:%Y-%m-%d %H:%M:%S},000 - INFO - scheduler\n",
         encoding="utf-8",
     )
 
@@ -62,14 +58,13 @@ def test_log_archive_returns_filtered_zip(
     assert "sakuramedia-logs-24h-" in response.headers["content-disposition"]
     assert response.headers["content-length"] == str(len(response.content))
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert archive.namelist() == ["api.log", "aps.log"]
-        api_log = archive.read("api.log").decode("utf-8")
-        assert "rotated" in api_log
-        assert "recent" in api_log
-        assert "old" not in api_log
-        assert "secret" not in api_log
-        assert "[REDACTED]" in api_log
-        assert "scheduler" in archive.read("aps.log").decode("utf-8")
+        assert archive.namelist() == ["app.log"]
+        app_log = archive.read("app.log").decode("utf-8")
+        assert "rotated" in app_log
+        assert "recent" in app_log
+        assert "old" not in app_log
+        assert "secret" not in app_log
+        assert "[REDACTED]" in app_log
 
 
 def test_log_archive_can_disable_redaction(
@@ -86,14 +81,14 @@ def test_log_archive_can_disable_redaction(
 
     assert response.status_code == 200
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert "token=secret" in archive.read("api.log").decode("utf-8")
+        assert "token=secret" in archive.read("app.log").decode("utf-8")
 
 
 def test_log_archive_returns_localized_empty_error(
     client, account_user, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
-    (tmp_path / "api.log").write_text("", encoding="utf-8")
+    (tmp_path / "app.log").write_text("", encoding="utf-8")
 
     response = client.get(
         "/system/logs/archive",

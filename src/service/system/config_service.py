@@ -145,9 +145,9 @@ def update_config(patch: dict[str, Any]) -> ConfigUpdateResource:
                 {"errors": exc.errors(include_url=False, include_context=False)},
             ) from exc
 
-        # 普通配置只原子写盘；当前 API/APS 进程继续使用启动时快照，重启后统一生效。
+        # 普通配置只原子写盘；当前服务进程继续使用启动时快照，重启后统一生效。
         persist_settings(new_settings)
     return ConfigUpdateResource(
         values=_public_values(new_settings),
-        restart_required=["api", "aps"],
+        restart_required=["app"],
     )

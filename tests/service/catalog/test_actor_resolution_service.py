@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 from src.model import Actor
 from src.plugins.extensions.metadata import PluginMetadataActor
-from src.service.catalog import actor_resolution_service
+from src.service.catalog import actor_resolution_service, actor_service
 from src.service.catalog.actor_resolution_service import ActorLookupIndex
 
 
@@ -124,6 +124,44 @@ def test_actor_lookup_index_normalizes_primary_and_alias_names(test_db):
 
     assert lookup.find_existing(["mikami yua"]).id == actor.id
     assert lookup.find_existing(["鬼头桃菜"]).id == actor.id
+
+
+def test_actor_lookup_index_stores_ids_and_resolves_full_actor(test_db):
+    actor = Actor.create(name="ID 索引演员", alias_name="ID别名")
+    lookup = ActorLookupIndex.load()
+
+    assert lookup.find_existing_id(["id 索引演员"]) == actor.id
+    assert lookup.find_existing_id(["ID别名"]) == actor.id
+    assert lookup.find_existing(["ID别名"]).id == actor.id
+    assert lookup._primary["id索引演员"] == [actor.id]
+    assert lookup._aliases["id别名"] == [actor.id]
+
+
+def test_search_gfriends_returns_existing_actor_id(test_db, monkeypatch):
+    existing = Actor.create(name="三上悠亚", alias_name="三上悠亞")
+    candidate = SimpleNamespace(
+        candidate_id="candidate-1",
+        name="三上悠亜",
+        alias_names=("三上悠亚",),
+        avatar_url="https://example.com/avatar.jpg",
+    )
+
+    class Directory:
+        def search(self, query, *, limit):
+            assert query == "三上"
+            return [candidate]
+
+    monkeypatch.setattr(
+        actor_service,
+        "get_gfriends_directory",
+        lambda: Directory(),
+    )
+
+    resources = actor_service.search_gfriends(" 三上 ")
+
+    assert len(resources) == 1
+    assert resources[0].existing_actor_id == existing.id
+    assert resources[0].name == "三上悠亜"
 
 
 def test_import_gfriends_candidate_reuses_existing_actor(test_db, monkeypatch):

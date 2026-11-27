@@ -275,10 +275,7 @@ def test_legacy_plugin_does_not_run_dependency_installer(monkeypatch, tmp_path):
         == {}
     )
     assert calls == []
-    assert PluginManager(root_dir=root).pending_restart_for("legacy_plugin") == [
-        "api",
-        "aps",
-    ]
+    assert PluginManager(root_dir=root).pending_restart_for("legacy_plugin") == ["app"]
 
 
 def test_dependency_version_conflict_is_reported_as_load_failure(monkeypatch, tmp_path):

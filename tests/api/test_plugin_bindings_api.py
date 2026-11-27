@@ -101,7 +101,7 @@ def test_update_bindings_sets_single_stats_and_review_source(bindings_client):
     assert body["stats_source_available"] is True
     assert body["review_source_available"] is True
     assert body["heat_version"] == "test-v1"
-    assert body["pending_restart"] == ["api", "aps"]
+    assert body["pending_restart"] == ["app"]
     assert settings.plugins.stats_source == "stats_plugin"
     assert settings.plugins.review_source == "review_plugin"
 

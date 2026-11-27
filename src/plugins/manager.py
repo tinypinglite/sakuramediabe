@@ -310,7 +310,7 @@ class PluginManager:
         manifest, _ = self._load_manifest(self._plugin_dir(plugin_id))
         if manifest is not None and manifest.dependencies:
             return ["container"]
-        return ["api", "aps"]
+        return ["app"]
 
     def _staging_dir(self, plugin_id: str) -> Path:
         return self.root_dir / ".staging" / plugin_id

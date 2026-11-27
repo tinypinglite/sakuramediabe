@@ -164,9 +164,14 @@ def _cleanup_stale_temp_packs(pack_path: Path) -> None:
 
 def _candidate_movie_numbers() -> list[str]:
     with_cover_or_thin = {
-        row.movie_number
-        for row in Movie.select(Movie.movie_number).where(
-            Movie.cover_image.is_null(False) | Movie.thin_cover_image.is_null(False)
+        row[0]
+        for row in (
+            Movie.select(Movie.movie_number)
+            .where(
+                Movie.cover_image.is_null(False)
+                | Movie.thin_cover_image.is_null(False)
+            )
+            .tuples()
         )
     }
     with_plots = {

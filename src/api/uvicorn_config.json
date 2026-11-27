@@ -29,7 +29,8 @@
       "handlers": [
         "default"
       ],
-      "level": "INFO"
+      "level": "INFO",
+      "propagate": false
     },
     "uvicorn.error": {
       "level": "INFO"

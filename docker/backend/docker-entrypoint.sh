@@ -5,9 +5,10 @@ APP_USER="app"
 APP_GROUP="app"
 DATA_ROOT="${SAKURAMEDIA_DATA_ROOT:-/data}"
 APP_ROOT="${SAKURAMEDIA_APP_ROOT:-/app}"
-SUPERVISORD_BIN="${SAKURAMEDIA_SUPERVISORD_BIN:-$(command -v supervisord || echo /usr/local/bin/supervisord)}"
-SUPERVISORD_CONFIG="${SAKURAMEDIA_SUPERVISORD_CONFIG:-/etc/supervisor/supervisord.conf}"
 PYTHON_BIN="${SAKURAMEDIA_PYTHON_BIN:-python}"
+SETPRIV_BIN="${SAKURAMEDIA_SETPRIV_BIN:-$(command -v setpriv || echo /usr/bin/setpriv)}"
+SERVER_PID=""
+STOP_REQUESTED=0
 
 ensure_app_identity() {
     local target_uid="${PUID:-1000}"
@@ -97,7 +98,7 @@ install_bundled_plugins() {
 
 sync_plugin_dependencies() {
     echo "Syncing plugin dependencies..."
-    # 必须在 supervisor 启动 api/aps 前串行执行：两者都会在 import 期加载插件。
+    # 必须在服务进程启动前串行执行：API 与调度器在同一个进程导入插件。
     # 单个插件失败由命令落盘并由加载器隔离，命令本身保持成功以便服务继续启动。
     su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" plugins sync-dependencies" "${APP_USER}"
 }
@@ -105,6 +106,54 @@ sync_plugin_dependencies() {
 validate_plugin_installation() {
     echo "Validating plugin installation..."
     su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" plugins validate-installation" "${APP_USER}"
+}
+
+request_stop() {
+    STOP_REQUESTED=1
+    if [ -n "${SERVER_PID}" ]; then
+        kill -TERM "${SERVER_PID}" 2>/dev/null || true
+    fi
+}
+
+start_server() {
+    HOME="/home/${APP_USER}" \
+        PYTHONPATH="${APP_ROOT}" \
+        SAKURAMEDIA_FILE_LOG=1 \
+        SAKURAMEDIA_MANAGED_RESTART=1 \
+        "${SETPRIV_BIN}" \
+        --reuid="${PUID:-1000}" \
+        --regid="${PGID:-1000}" \
+        --clear-groups \
+        "${PYTHON_BIN}" -m uvicorn src.api.app:app \
+        --workers 1 \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --log-config "${APP_ROOT}/src/api/uvicorn_config.json" &
+    SERVER_PID=$!
+}
+
+run_server_loop() {
+    cd "${APP_ROOT}"
+    trap request_stop TERM INT
+    while [ "${STOP_REQUESTED}" -eq 0 ]; do
+        start_server
+        local status=0
+        wait "${SERVER_PID}" || status=$?
+        if [ "${STOP_REQUESTED}" -eq 1 ]; then
+            # wait 被外部 SIGTERM 打断后必须继续等子进程完成优雅停机，避免 PID 1 先退出。
+            while kill -0 "${SERVER_PID}" 2>/dev/null; do
+                wait "${SERVER_PID}" 2>/dev/null || true
+            done
+            SERVER_PID=""
+            break
+        fi
+        SERVER_PID=""
+        # 正常退出视为「立即生效」触发的自重启；异常崩溃短暂退避后再拉起。
+        if [ "${status}" -ne 0 ]; then
+            echo "Server exited with status ${status}, restarting in 1s..." >&2
+            sleep 1 || true
+        fi
+    done
 }
 
 if [ "${1:-}" = "start" ]; then
@@ -123,8 +172,9 @@ if [ "${1:-}" = "start" ]; then
     # 主服务只负责 API 和任务编排，不处理嵌入推理设备映射。
     id "${APP_USER}" || true
 
-    echo "Starting supervisor..."
-    exec "${SUPERVISORD_BIN}" -c "${SUPERVISORD_CONFIG}"
+    echo "Starting server..."
+    run_server_loop
+    exit 0
 fi
 
 exec "$@"

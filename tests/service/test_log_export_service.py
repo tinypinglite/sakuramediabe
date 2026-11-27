@@ -35,7 +35,7 @@ def test_build_archive_filters_by_time_and_keeps_traceback_continuations(
     monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
     now = datetime(2026, 11, 3, 12, 0, 0)
     _write_log(
-        tmp_path / "api.log",
+        tmp_path / "app.log",
         [
             "2026-11-01 11:59:59.999 | INFO | old | old line",
             "2026-11-03 11:30:00.123 | INFO | app:run:1 - recent line",
@@ -45,11 +45,15 @@ def test_build_archive_filters_by_time_and_keeps_traceback_continuations(
         ],
     )
     _write_log(
-        tmp_path / "api.log.1",
+        tmp_path / "app.log.1",
         [
             "2026-11-03 10:30:00.000 | WARNING | app:run:2 - rotated recent",
             "  continuation from rotated",
         ],
+    )
+    _write_log(
+        tmp_path / "api.log",
+        ["2026-11-03 11:15:00.000 | INFO | legacy api"],
     )
     _write_log(
         tmp_path / "aps.log",
@@ -67,14 +71,17 @@ def test_build_archive_filters_by_time_and_keeps_traceback_continuations(
     try:
         assert archive.filename == "sakuramedia-logs-24h-20261103-120000.zip"
         with zipfile.ZipFile(archive.stream) as zipped:
-            assert zipped.namelist() == ["api.log", "aps.log"]
-        api_log = _archive_text(archive, "api.log")
-        assert "old line" not in api_log
-        assert "old access" not in api_log
-        assert "rotated recent" in api_log
-        assert "continuation from rotated" in api_log
-        assert "recent line" in api_log
-        assert "Traceback (most recent call last):" in api_log
+            assert zipped.namelist() == ["app.log", "api.log", "aps.log"]
+        app_log = _archive_text(archive, "app.log")
+        assert "old line" not in app_log
+        assert "old access" not in app_log
+        assert "rotated recent" in app_log
+        assert "continuation from rotated" in app_log
+        assert "recent line" in app_log
+        assert "Traceback (most recent call last):" in app_log
+        assert _archive_text(archive, "api.log").strip() == (
+            "2026-11-03 11:15:00.000 | INFO | legacy api"
+        )
         assert _archive_text(archive, "aps.log").strip() == (
             "2026-11-03 11:00:00,100 - INFO - scheduler"
         )
@@ -98,7 +105,7 @@ def test_build_archive_applies_range_cutoff(
     now = datetime(2026, 11, 3, 12, 0, 0)
     line_time = now - timedelta(hours=2)
     _write_log(
-        tmp_path / "api.log",
+        tmp_path / "app.log",
         [f"{line_time:%Y-%m-%d %H:%M:%S}.000 | INFO | sample"],
     )
     _set_mtime(tmp_path, now)
@@ -123,7 +130,7 @@ def test_build_archive_rejects_empty_range(tmp_path, monkeypatch):
     monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
     now = datetime(2026, 11, 3, 12, 0, 0)
     _write_log(
-        tmp_path / "api.log",
+        tmp_path / "app.log",
         ["2026-10-01 00:00:00.000 | INFO | too old"],
     )
     _set_mtime(tmp_path, now)
@@ -151,7 +158,7 @@ def test_build_archive_enforces_filtered_content_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(log_export_service, "MAX_FILTERED_CONTENT_BYTES", 10)
     now = datetime(2026, 11, 3, 12, 0, 0)
     _write_log(
-        tmp_path / "api.log",
+        tmp_path / "app.log",
         ["2026-11-03 11:00:00.000 | INFO | too long"],
     )
     _set_mtime(tmp_path, now)
@@ -169,7 +176,7 @@ def test_build_archive_enforces_archive_size_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(log_export_service, "MAX_ARCHIVE_BYTES", 1)
     now = datetime(2026, 11, 3, 12, 0, 0)
     _write_log(
-        tmp_path / "api.log",
+        tmp_path / "app.log",
         ["2026-11-03 11:00:00.000 | INFO | sample"],
     )
     _set_mtime(tmp_path, now)

@@ -149,7 +149,7 @@ def test_saving_optional_services_requires_restart_and_keeps_runtime(monkeypatch
     with pytest.raises(ApiError):
         config_service.update_config({'image_search': {'enabled': True}})
     result = config_service.update_config({'qdrant': {'enabled': True}, 'image_search': {'enabled': True}})
-    assert result.restart_required == ['api', 'aps']
+    assert result.restart_required == ['app']
     assert toml.load(path)['qdrant']['enabled'] is True
     assert settings.qdrant.enabled is False
 

@@ -6,10 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from apscheduler.executors.pool import ThreadPoolExecutor
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.schedulers.base import BaseScheduler
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 
+from src.common.logging import configure_logging, file_log_enabled
 from src.common.runtime_time import (
     get_runtime_timezone,
     get_runtime_timezone_name,
@@ -54,6 +57,8 @@ __all__ = [
     "get_job_cron_setting",
     "resolve_job_cron_expr",
     "run_job",
+    "start_embedded_scheduler",
+    "stop_embedded_scheduler",
     "submit_manual_job",
 ]
 
@@ -66,7 +71,7 @@ class _BootstrapJobRunner:
 
     def __init__(
         self,
-        scheduler: BlockingScheduler,
+        scheduler: BaseScheduler,
         job_def,
         *,
         job_id: str,
@@ -174,7 +179,7 @@ class _BootstrapJobRunner:
 
 
 def _schedule_bootstrap_job(
-    scheduler: BlockingScheduler,
+    scheduler: BaseScheduler,
     job_key: str,
     *,
     job_id: str,
@@ -197,7 +202,7 @@ def _schedule_bootstrap_job(
     )
 
 
-def _bootstrap_gfriends_filetree_refresh(scheduler: BlockingScheduler) -> None:
+def _bootstrap_gfriends_filetree_refresh(scheduler: BaseScheduler) -> None:
     """首次部署/缓存缺失时的引导：立刻拉一次 GFriends Filetree 到 disk cache。"""
     try:
         cache_path = Path(settings.metadata.gfriends_filetree_cache_path).expanduser()
@@ -218,7 +223,7 @@ def _bootstrap_gfriends_filetree_refresh(scheduler: BlockingScheduler) -> None:
         logger.exception("Skip bootstrap gfriends filetree refresh due to unexpected error")
 
 
-def _bootstrap_movie_similarity_index(scheduler: BlockingScheduler) -> None:
+def _bootstrap_movie_similarity_index(scheduler: BaseScheduler) -> None:
     """相似度 alias 缺失时立刻安排首次构建，不阻塞 APS 启动。"""
     if not movie_similarity_enabled():
         return
@@ -244,9 +249,11 @@ def _bootstrap_movie_similarity_index(scheduler: BlockingScheduler) -> None:
         logger.exception("Skip bootstrap movie similarity index due to unexpected error")
 
 
-def build_scheduler() -> BlockingScheduler:
+def build_scheduler(
+    scheduler_cls: type[BaseScheduler] = BlockingScheduler,
+) -> BaseScheduler:
     timezone = get_runtime_timezone()
-    scheduler = BlockingScheduler(
+    scheduler = scheduler_cls(
         executors={"default": ThreadPoolExecutor(4)},
         job_defaults={"coalesce": True, "max_instances": 1},
         timezone=timezone,
@@ -275,14 +282,10 @@ def build_scheduler() -> BlockingScheduler:
     return scheduler
 
 
-def aps():
-    if not settings.scheduler.enabled:
-        logger.info("Scheduler is disabled by configuration")
-        return
-    database = ensure_database_ready()
-    bootstrap_plugins()
-    logger.info("Scheduler runtime database ready {}", type(database).__name__)
-    scheduler = build_scheduler()
+def _prepare_scheduler_runtime(
+    scheduler_cls: type[BaseScheduler],
+) -> tuple[BaseScheduler, TaskWorker]:
+    scheduler = build_scheduler(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
     worker = TaskWorker()
@@ -292,5 +295,38 @@ def aps():
         for j in JOB_REGISTRY
         if not j.manual_only
     )
-    logger.info("Starting scheduler runtime_timezone={} {}", get_runtime_timezone_name(), cron_info)
+    logger.info(
+        "Starting scheduler runtime_timezone={} {}",
+        get_runtime_timezone_name(),
+        cron_info,
+    )
+    return scheduler, worker
+
+
+def aps():
+    if not settings.scheduler.enabled:
+        logger.info("Scheduler is disabled by configuration")
+        return
+    if file_log_enabled():
+        configure_logging(enable_file_log=True)
+    database = ensure_database_ready()
+    bootstrap_plugins()
+    logger.info("Scheduler runtime database ready {}", type(database).__name__)
+    scheduler, _worker = _prepare_scheduler_runtime(BlockingScheduler)
     scheduler.start()
+
+
+def start_embedded_scheduler() -> tuple[BaseScheduler, TaskWorker] | None:
+    if not settings.scheduler.enabled:
+        return None
+    scheduler, worker = _prepare_scheduler_runtime(BackgroundScheduler)
+    scheduler.start()
+    return scheduler, worker
+
+
+def stop_embedded_scheduler(runtime: tuple[BaseScheduler, TaskWorker] | None) -> None:
+    if runtime is None:
+        return
+    scheduler, worker = runtime
+    worker.stop()
+    scheduler.shutdown(wait=False)

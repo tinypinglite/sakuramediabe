@@ -94,7 +94,7 @@ def test_install_plugin_from_zip_and_manage(
     assert response.json() == {
         "plugin_id": "api_plugin",
         "version": "1.0.0",
-        "pending_restart": ["api", "aps"],
+        "pending_restart": ["app"],
     }
 
     response = client.get("/system/plugins", headers=headers)
@@ -272,7 +272,7 @@ def test_upgrade_plugin_replaces_higher_version_and_preserves_enabled_state(
     assert response.json() == {
         "plugin_id": "api_plugin",
         "version": "1.1.0",
-        "pending_restart": ["api", "aps"],
+        "pending_restart": ["app"],
     }
     assert settings.plugins.enabled == []
 
@@ -330,7 +330,7 @@ def test_plugin_settings_endpoints(
     assert response.status_code == 200
     assert response.json() == {
         "settings": payload,
-        "pending_restart": ["api", "aps"],
+        "pending_restart": ["app"],
     }
 
     response = client.get("/system/plugins/api_plugin/settings", headers=headers)

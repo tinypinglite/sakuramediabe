@@ -3,8 +3,6 @@ FROM python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee259
 WORKDIR /build
 COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-# supervisor 走 pip 而不是 apt：避免 apt 额外带进一套 python3.11（约 22MB）。
-RUN pip install --no-cache-dir --prefix=/install supervisor==4.2.5
 
 # ── Stage 2: Nuitka 编译宿主 ──
 # 只编译 src 包；第三方依赖全部 nofollow，运行时从 site-packages 正常 import。
@@ -93,12 +91,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PUID=1000 \
     PGID=1000
 
-# api/aps 是长驻进程，用 jemalloc 覆盖 glibc malloc，抑制长期运行后的堆碎片。
+# API 与嵌入式调度器共用一个长驻进程，用 jemalloc 覆盖 glibc malloc，抑制长期运行后的堆碎片。
 # 只装运行时库（依赖仅 libc6）；用 soname 而不是绝对路径，amd64/arm64 都能解析。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libjemalloc2 \
     && rm -rf /var/lib/apt/lists/*
 ENV LD_PRELOAD=libjemalloc.so.2
+ENV MALLOC_CONF="thp:never,dirty_decay_ms:1000,muzzy_decay_ms:1000"
 # preload 失败时 ld.so 只打印警告并继续，这里让构建直接失败，避免静默退回 glibc。
 RUN python -c "import pathlib; assert 'libjemalloc' in pathlib.Path('/proc/self/maps').read_text(), 'jemalloc not preloaded'"
 
@@ -120,12 +119,6 @@ COPY docker/backend/docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh \
     && groupadd --system app \
     && useradd --create-home --shell /bin/bash --gid app app
-
-# 显式固定目录与文件权限：apply-restart 以 app 用户运行 supervisorctl，
-# 需要能进入 /etc/supervisor 并读取配置，不依赖 COPY 的隐式权限行为。
-COPY docker/backend/supervisord.conf /etc/supervisor/supervisord.conf
-RUN chmod 755 /etc/supervisor \
-    && chmod 644 /etc/supervisor/supervisord.conf
 # GFriends 构建期 seed：位于 /app 下，不会被 /data 运行时卷遮蔽。
 COPY --from=gfriends /out /app/metadata-data
 # 内置插件包：本地构建为空目录（安装步骤跳过），CI 发布构建为已校验的 ZIP + 索引。
@@ -144,6 +137,6 @@ ENV SAKURAMEDIA_BACKEND_VERSION=${SAKURAMEDIA_BACKEND_VERSION}
 
 # 主服务只保留自身运行所需的数据目录，嵌入模型由独立服务管理。
 VOLUME ["/data"]
-EXPOSE 8000 9001
+EXPOSE 8000
 ENTRYPOINT ["/docker-entrypoint.sh"]
 CMD ["start"]

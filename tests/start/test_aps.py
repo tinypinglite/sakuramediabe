@@ -269,6 +269,14 @@ def test_build_scheduler_registers_all_jobs(monkeypatch):
     assert scheduler.timezone.key == "Asia/Shanghai"
 
 
+def test_build_scheduler_can_use_background_scheduler():
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    scheduler = build_scheduler(scheduler_cls=BackgroundScheduler)
+
+    assert isinstance(scheduler, BackgroundScheduler)
+
+
 def test_build_scheduler_skips_telemetry_when_disabled(monkeypatch):
     from src.service.system import telemetry_service
 

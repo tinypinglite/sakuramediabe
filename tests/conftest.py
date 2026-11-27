@@ -322,6 +322,8 @@ def app(test_db, monkeypatch):
     monkeypatch.setattr(settings.auth, "secret_key", "test-secret-key")
     monkeypatch.setattr(settings.auth, "access_token_expire_minutes", 60)
     monkeypatch.setattr(settings.auth, "refresh_token_expire_minutes", 60 * 24 * 7, raising=False)
+    # API 用例只验证请求链路，不启动嵌入式调度器与任务队列线程。
+    monkeypatch.setattr(settings.scheduler, "enabled", False)
     application = create_app()
     yield application
 

@@ -492,14 +492,14 @@ def search_gfriends(
     resources: list[GfriendsActorCandidateResource] = []
     for candidate in directory.search(normalized_query, limit=limit):
         names = [candidate.name, *candidate.alias_names]
-        existing = actor_resolution_service.find_existing(names, lookup=lookup)
+        existing_actor_id = lookup.find_existing_id(names)
         resources.append(
             GfriendsActorCandidateResource(
                 candidate_id=candidate.candidate_id,
                 name=candidate.name,
                 alias_names=list(candidate.alias_names),
                 avatar_url=candidate.avatar_url,
-                existing_actor_id=existing.id if existing is not None else None,
+                existing_actor_id=existing_actor_id,
             )
         )
     return resources

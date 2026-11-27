@@ -35,6 +35,7 @@ from src.api.routers.transfers import (
 )
 from src.api.routers.videos import collections as video_collections
 from src.api.routers.videos import items as video_items
+from src.config.config import settings
 
 
 @pytest.mark.parametrize(
@@ -405,6 +406,7 @@ def test_create_app_registers_download_task_center_routes():
 def test_create_app_runs_runtime_startup_jobs(monkeypatch):
     events = []
     monkeypatch.setattr("src.api.app.ensure_database_ready", lambda: events.append("db.ready"))
+    monkeypatch.setattr(settings.scheduler, "enabled", False)
     app = create_app()
 
     with TestClient(app):

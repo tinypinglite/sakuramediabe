@@ -92,7 +92,7 @@ def test_validate_before_write_and_return_normalized_defaults(settings_client):
     assert settings.plugins.settings['form_plugin'] == {'retry_days': 0}
     response = settings_client.put(path, json={})
     assert response.status_code == 200
-    assert response.json() == {'settings': {'retry_days': 3}, 'pending_restart': ['api', 'aps']}
+    assert response.json() == {'settings': {'retry_days': 3}, 'pending_restart': ['app']}
     assert settings.plugins.settings['form_plugin'] == {'retry_days': 3}
 
 

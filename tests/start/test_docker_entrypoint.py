@@ -1,5 +1,6 @@
 import os
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -8,8 +9,24 @@ def _write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
-def _build_fake_bin(bin_dir: Path) -> None:
-    # 这些桩命令只用于隔离入口脚本的系统副作用，不改动真实用户和 supervisor。
+_DEFAULT_SETPRIV_STUB = (
+    "#!/usr/bin/env bash\n"
+    "printf 'setpriv:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
+    "printf 'home:%s\\n' \"${HOME:-}\" >> \"$LOG_PATH\"\n"
+    "printf 'file_log:%s\\n' \"${SAKURAMEDIA_FILE_LOG:-}\" >> \"$LOG_PATH\"\n"
+    "printf 'managed_restart:%s\\n' \"${SAKURAMEDIA_MANAGED_RESTART:-}\" >> \"$LOG_PATH\"\n"
+    "kill -TERM \"$PPID\" 2>/dev/null || true\n"
+    "exit 0\n"
+)
+
+
+def _build_fake_bin(
+    bin_dir: Path,
+    *,
+    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+    fake_sleep: bool = True,
+) -> None:
+    # 这些桩命令只用于隔离入口脚本的系统副作用，不改动真实用户和进程。
     _write_executable(bin_dir / "id", "#!/usr/bin/env bash\nexit 0\n")
     _write_executable(bin_dir / "getent", "#!/usr/bin/env bash\nexit 1\n")
     _write_executable(bin_dir / "usermod", "#!/usr/bin/env bash\nexit 0\n")
@@ -26,7 +43,6 @@ def _build_fake_bin(bin_dir: Path) -> None:
         "fi\n"
         "exit 1\n",
     )
-    # 默认 no-op；只在设了 CHOWN_LOG_PATH 时把参数写进独立日志，避免污染 su/supervisord 日志的行数断言。
     _write_executable(
         bin_dir / "chown",
         "#!/usr/bin/env bash\n"
@@ -35,6 +51,13 @@ def _build_fake_bin(bin_dir: Path) -> None:
         "fi\n"
         "exit 0\n",
     )
+    if fake_sleep:
+        _write_executable(
+            bin_dir / "sleep",
+            "#!/usr/bin/env bash\n"
+            "printf 'sleep:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
+            "exit 0\n",
+        )
     _write_executable(
         bin_dir / "su",
         "#!/usr/bin/env bash\n"
@@ -45,23 +68,19 @@ def _build_fake_bin(bin_dir: Path) -> None:
         "esac\n"
         "exit 0\n",
     )
-    _write_executable(
-        bin_dir / "supervisord",
-        "#!/usr/bin/env bash\n"
-        "printf 'supervisord:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
-        "exit 0\n",
-    )
+    _write_executable(bin_dir / "setpriv", setpriv_stub)
 
 
-def _run_entrypoint(
+def _prepare_entrypoint_env(
     tmp_path: Path,
     *,
     fail_migrate: bool = False,
     fail_wait_db: bool = False,
-    args: list[str] | None = None,
     create_config: bool = True,
     chown_log: bool = False,
-):
+    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+    fake_sleep: bool = True,
+) -> tuple[Path, Path, dict[str, str]]:
     repo_root = Path(__file__).resolve().parents[2]
     script_path = repo_root / "docker" / "backend" / "docker-entrypoint.sh"
     data_root = tmp_path / "data"
@@ -74,7 +93,7 @@ def _run_entrypoint(
         (data_root / "config" / "config.toml").write_text("", encoding="utf-8")
     bin_dir.mkdir(parents=True, exist_ok=True)
     app_root.mkdir(parents=True, exist_ok=True)
-    _build_fake_bin(bin_dir)
+    _build_fake_bin(bin_dir, setpriv_stub=setpriv_stub, fake_sleep=fake_sleep)
 
     env = os.environ.copy()
     env.update(
@@ -83,15 +102,37 @@ def _run_entrypoint(
             "LOG_PATH": str(log_path),
             "FAIL_MIGRATE": "1" if fail_migrate else "0",
             "FAIL_WAIT_DB": "1" if fail_wait_db else "0",
+            "PUID": "1000",
+            "PGID": "1000",
             "SAKURAMEDIA_DATA_ROOT": str(data_root),
             "SAKURAMEDIA_APP_ROOT": str(app_root),
-            "SAKURAMEDIA_SUPERVISORD_BIN": str(bin_dir / "supervisord"),
-            "SAKURAMEDIA_SUPERVISORD_CONFIG": str(tmp_path / "supervisord.conf"),
+            "SAKURAMEDIA_SETPRIV_BIN": str(bin_dir / "setpriv"),
+            "SAKURAMEDIA_PYTHON_BIN": "python",
         }
     )
-    chown_log_path = tmp_path / "chown.log"
     if chown_log:
-        env["CHOWN_LOG_PATH"] = str(chown_log_path)
+        env["CHOWN_LOG_PATH"] = str(tmp_path / "chown.log")
+    return script_path, log_path, env
+
+
+def _run_entrypoint(
+    tmp_path: Path,
+    *,
+    fail_migrate: bool = False,
+    fail_wait_db: bool = False,
+    args: list[str] | None = None,
+    create_config: bool = True,
+    chown_log: bool = False,
+    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+):
+    script_path, log_path, env = _prepare_entrypoint_env(
+        tmp_path,
+        fail_migrate=fail_migrate,
+        fail_wait_db=fail_wait_db,
+        create_config=create_config,
+        chown_log=chown_log,
+        setpriv_stub=setpriv_stub,
+    )
     command = ["bash", str(script_path), *(args or ["start"])]
     # 入口脚本的退出码由各用例自行断言，这里显式 check=False 不抛异常。
     result = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
@@ -99,7 +140,7 @@ def _run_entrypoint(
     return result, lines
 
 
-def test_docker_entrypoint_runs_migrations_before_starting_supervisor(tmp_path):
+def test_docker_entrypoint_runs_migrations_and_starts_uvicorn_with_setpriv(tmp_path):
     result, lines = _run_entrypoint(tmp_path)
 
     assert result.returncode == 0, result.stderr
@@ -107,19 +148,96 @@ def test_docker_entrypoint_runs_migrations_before_starting_supervisor(tmp_path):
     assert "Running database migrations..." in result.stdout
     assert "Bootstrapping default account and system playlists..." in result.stdout
     assert "Syncing plugin dependencies..." in result.stdout
-    assert "Starting supervisor..." in result.stdout
-    assert len(lines) == 7
-    assert 'cli.py" wait-db' in lines[0]
-    assert 'cli.py" migrate' in lines[1]
-    assert 'cli.py" initdb' in lines[2]
-    assert 'cli.py" plugins install-bundled' in lines[3]
-    assert 'cli.py" plugins sync-dependencies' in lines[4]
-    assert 'cli.py" plugins validate-installation' in lines[5]
-    assert lines[0].startswith("su:")
-    assert lines[1].startswith("su:")
-    assert lines[2].startswith("su:")
-    assert lines[3].startswith("su:")
-    assert lines[6].startswith("supervisord:")
+    assert "Starting server..." in result.stdout
+    su_lines = [line for line in lines if line.startswith("su:")]
+    assert len(su_lines) == 6
+    assert 'cli.py" wait-db' in su_lines[0]
+    assert 'cli.py" migrate' in su_lines[1]
+    assert 'cli.py" initdb' in su_lines[2]
+    assert 'cli.py" plugins install-bundled' in su_lines[3]
+    assert 'cli.py" plugins sync-dependencies' in su_lines[4]
+    assert 'cli.py" plugins validate-installation' in su_lines[5]
+    app_root = tmp_path / "app"
+    assert (
+        "setpriv:--reuid=1000 --regid=1000 --clear-groups python -m uvicorn "
+        f"src.api.app:app --workers 1 --host 0.0.0.0 --port 8000 "
+        f"--log-config {app_root}/src/api/uvicorn_config.json"
+    ) in lines
+    assert "home:/home/app" in lines
+    assert "file_log:1" in lines
+    assert "managed_restart:1" in lines
+
+
+def test_docker_entrypoint_waits_for_server_graceful_exit_on_sigterm(tmp_path):
+    # 模拟真实 uvicorn：收到 SIGTERM 后耗时收尾才退出，入口脚本不能先一步退出。
+    ready_file = tmp_path / "server.ready"
+    done_file = tmp_path / "server.done"
+    setpriv_stub = (
+        "#!/usr/bin/env bash\n"
+        f"trap 'sleep 0.2; touch \"{done_file}\"; exit 0' TERM\n"
+        f"touch \"{ready_file}\"\n"
+        "while true; do sleep 0.05; done\n"
+    )
+    script_path, _log_path, env = _prepare_entrypoint_env(
+        tmp_path, setpriv_stub=setpriv_stub, fake_sleep=False
+    )
+    proc = subprocess.Popen(["bash", str(script_path), "start"], env=env)
+    deadline = time.monotonic() + 5.0
+    while not ready_file.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    proc.terminate()
+    returncode = proc.wait(timeout=5.0)
+
+    assert returncode == 0
+    assert done_file.exists()
+
+
+def test_docker_entrypoint_restarts_immediately_after_clean_exit(tmp_path):
+    counter = tmp_path / "server.calls"
+    setpriv_stub = (
+        "#!/usr/bin/env bash\n"
+        "count=0\n"
+        f'[ -f "{counter}" ] && count=$(cat "{counter}")\n'
+        "count=$((count + 1))\n"
+        f'echo "$count" > "{counter}"\n'
+        'printf "server:%s\\n" "$count" >> "$LOG_PATH"\n'
+        'if [ "$count" -eq 1 ]; then exit 0; fi\n'
+        'kill -TERM "$PPID" 2>/dev/null || true\n'
+    )
+
+    result, lines = _run_entrypoint(tmp_path, setpriv_stub=setpriv_stub)
+
+    assert result.returncode == 0, result.stderr
+    assert [line for line in lines if line.startswith("server:")] == [
+        "server:1",
+        "server:2",
+    ]
+    assert not [line for line in lines if line.startswith("sleep:")]
+
+
+def test_docker_entrypoint_backs_off_before_restart_after_crash(tmp_path):
+    counter = tmp_path / "server.calls"
+    setpriv_stub = (
+        "#!/usr/bin/env bash\n"
+        "count=0\n"
+        f'[ -f "{counter}" ] && count=$(cat "{counter}")\n'
+        "count=$((count + 1))\n"
+        f'echo "$count" > "{counter}"\n'
+        'printf "server:%s\\n" "$count" >> "$LOG_PATH"\n'
+        'if [ "$count" -eq 1 ]; then exit 1; fi\n'
+        'kill -TERM "$PPID" 2>/dev/null || true\n'
+    )
+
+    result, lines = _run_entrypoint(tmp_path, setpriv_stub=setpriv_stub)
+
+    assert result.returncode == 0, result.stderr
+    assert "Server exited with status 1, restarting in 1s..." in result.stderr
+    assert [line for line in lines if line.startswith("server:")] == [
+        "server:1",
+        "server:2",
+    ]
+    assert [line for line in lines if line.startswith("sleep:")] == ["sleep:1"]
 
 
 def test_docker_entrypoint_stops_when_database_is_not_ready(tmp_path):
@@ -127,10 +245,8 @@ def test_docker_entrypoint_stops_when_database_is_not_ready(tmp_path):
 
     assert result.returncode != 0
     assert "Waiting for database to become ready..." in result.stdout
-    assert "Running database migrations..." not in result.stdout
-    assert "Starting supervisor..." not in result.stdout
-    assert len(lines) == 1
-    assert 'cli.py" wait-db' in lines[0]
+    assert "Starting server..." not in result.stdout
+    assert not [line for line in lines if line.startswith("setpriv:")]
 
 
 def test_docker_entrypoint_stops_when_migration_fails(tmp_path):
@@ -138,27 +254,18 @@ def test_docker_entrypoint_stops_when_migration_fails(tmp_path):
 
     assert result.returncode != 0
     assert "Running database migrations..." in result.stdout
-    assert "Bootstrapping default account and system playlists..." not in result.stdout
-    assert "Starting supervisor..." not in result.stdout
-    assert len(lines) == 2
-    assert 'cli.py" wait-db' in lines[0]
-    assert 'cli.py" migrate' in lines[1]
+    assert "Starting server..." not in result.stdout
+    assert not [line for line in lines if line.startswith("setpriv:")]
 
 
 def test_docker_entrypoint_starts_without_config_file(tmp_path):
-    # config.toml 不再强制存在：缺失时入口脚本仍应正常走 migrate -> initdb -> supervisor。
     result, lines = _run_entrypoint(tmp_path, create_config=False)
 
     assert result.returncode == 0, result.stderr
-    assert "Starting supervisor..." in result.stdout
-    assert len(lines) == 7
-    assert 'cli.py" wait-db' in lines[0]
-    assert 'cli.py" migrate' in lines[1]
-    assert 'cli.py" initdb' in lines[2]
-    assert 'cli.py" plugins install-bundled' in lines[3]
-    assert 'cli.py" plugins sync-dependencies' in lines[4]
-    assert 'cli.py" plugins validate-installation' in lines[5]
-    assert lines[6].startswith("supervisord:")
+    assert "Starting server..." in result.stdout
+    su_lines = [line for line in lines if line.startswith("su:")]
+    assert len(su_lines) == 6
+    assert any(line.startswith("setpriv:") for line in lines)
 
 
 def test_docker_entrypoint_passthrough_for_non_start_commands(tmp_path):

@@ -118,7 +118,7 @@ def run(*, reporter, params=None) -> dict:
             "failed_movie_ids": [],
         }
 
-    candidates = list(_candidate_query(plugin_id, source.heat_version))
+    candidates = list(_candidate_query(plugin_id, source.heat_version).tuples())
     total = len(candidates)
     stats: dict = {
         "status": "ok",
@@ -155,22 +155,22 @@ def run(*, reporter, params=None) -> dict:
             )
         return translate("tasks.movie_stats_sync.progress.running", **progress_params)
 
-    for current, movie in enumerate(candidates, start=1):
+    for current, (movie_id, movie_number) in enumerate(candidates, start=1):
         reporter.emit(
             current=current - 1,
             total=total,
-            text=progress_text(current - 1, movie_number=movie.movie_number),
+            text=progress_text(current - 1, movie_number=movie_number),
             summary_patch=stats,
         )
         try:
-            result = source.fetch_stats(movie.movie_number)
+            result = source.fetch_stats(movie_number)
             if result is None:
                 stats["no_data_movies"] += 1
             else:
                 snapshot = PluginMovieStatsSnapshot.model_validate(result)
                 validate_stats_snapshot(source, snapshot)
                 changed = apply_snapshot(
-                    movie.id,
+                    movie_id,
                     plugin_id=plugin_id,
                     snapshot=snapshot,
                     heat_version=source.heat_version,
@@ -181,11 +181,11 @@ def run(*, reporter, params=None) -> dict:
             logger.exception(
                 "Movie stats sync failed plugin={} movie_id={} movie_number={}",
                 plugin_id,
-                movie.id,
-                movie.movie_number,
+                movie_id,
+                movie_number,
             )
             stats["failed_movies"] += 1
-            stats["failed_movie_ids"].append(movie.id)
+            stats["failed_movie_ids"].append(movie_id)
         finally:
             stats["processed_movies"] += 1
             reporter.emit(

@@ -178,3 +178,28 @@ def test_stats_sync_skips_when_no_source_bound(test_db, monkeypatch):
 
     assert result["status"] == "skipped"
     assert result["reason"] == "stats_source_unavailable"
+
+
+def test_stats_sync_reports_each_candidate_once(test_db, monkeypatch):
+    movies = [
+        Movie.create(movie_number=f"STATS-MULTI-{index}", title="multi")
+        for index in range(3)
+    ]
+    _install_source(
+        monkeypatch,
+        plugin_id="stats_plugin",
+        result=PluginMovieStatsSnapshot(values={"score": 4.2}, heat=1000),
+    )
+    reporter = _Reporter()
+
+    result = movie_stats_sync_service.run(reporter=reporter)
+
+    assert result["candidate_movies"] == 3
+    assert result["processed_movies"] == 3
+    assert result["succeeded_movies"] == 3
+    assert [payload["current"] for payload in reporter.progress] == [0, 1, 1, 2, 2, 3]
+    assert [payload["total"] for payload in reporter.progress] == [3] * 6
+    for movie in movies:
+        stored = Movie.get_by_id(movie.id)
+        assert stored.heat == 1000
+        assert stored.heat_version == "test-v1"

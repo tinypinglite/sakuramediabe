@@ -54,5 +54,5 @@ def reorder_metadata_sources(payload: MetadataSourceOrderRequest):
         raise ApiError(422, "invalid_metadata_source_order", str(exc)) from exc
     return MetadataSourceOrderResource(
         items=_items(),
-        pending_restart=["api", "aps"],
+        pending_restart=["app"],
     )

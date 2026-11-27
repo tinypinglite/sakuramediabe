@@ -5,11 +5,14 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,9 @@ from src.common.han_variants import han_script_variants
 from src.common.utils import backoff_delay
 from src.metadata.errors import MetadataRequestError
 
+_INDEX_SCHEMA_VERSION = "1"
+_INDEX_BUILD_BATCH_SIZE = 2_000
+
 
 @dataclass(frozen=True)
 class GfriendsActorCandidate:
@@ -29,14 +35,6 @@ class GfriendsActorCandidate:
     alias_names: tuple[str, ...]
     relative_path: str
     avatar_url: str
-
-
-@dataclass(frozen=True)
-class _GfriendsDirectoryEntry:
-    name: str
-    alias_names: tuple[str, ...]
-    name_forms: tuple[str, ...]
-    alias_forms: tuple[str, ...]
 
 
 class GfriendsActorImageResolver:
@@ -74,13 +72,10 @@ class GfriendsActorImageResolver:
                 Path.cwd() / self.bundled_filetree_path
             ).resolve()
         self.cache_ttl_seconds = max(cache_ttl_hours, 1) * 3600
-        self._index: dict[str, str] | None = None
-        self._variant_index: dict[str, str] = {}
-        self._entries: dict[str, _GfriendsDirectoryEntry] = {}
-        self._candidate_paths: dict[str, str] = {}
-        self._disk_hydrated: bool = False
-        self._hydrated_mtime: float | None = None
-        self._next_disk_check: float = 0.0
+        self.index_path = self.cache_path.with_suffix(".sqlite")
+        self._index_usable = False
+        self._next_disk_check = 0.0
+        self._failed_source_sigs: set[str] = set()
         self._lock = threading.Lock()
 
     def request_json(self, method: str, url: str) -> Any:
@@ -131,73 +126,94 @@ class GfriendsActorImageResolver:
         raise MetadataRequestError(method, url, str(last_exception)) from last_exception
 
     def resolve(self, candidate_names: list[str]) -> str | None:
-        """按候选名/别名返回头像 URL；只读内存或本地快照。"""
-        index = self._read_index_lazy()
-        if not index:
+        """按候选名/别名返回头像 URL；只读本地 SQLite 索引。"""
+        if not self._ensure_index_ready():
             return None
-        for candidate_name in candidate_names:
-            normalized_name = self._normalize_name(candidate_name)
-            if not normalized_name:
-                continue
-            relative_path = index.get(normalized_name)
-            if relative_path:
-                return self._avatar_url(relative_path)
-        for candidate_name in candidate_names:
-            for normalized_variant in self._normalize_name_variants(candidate_name):
-                relative_path = self._variant_index.get(normalized_variant)
-                if relative_path:
-                    return self._avatar_url(relative_path)
+        try:
+            with closing(self._open_read_connection()) as connection:
+                for candidate_name in candidate_names:
+                    normalized_name = self._normalize_name(candidate_name)
+                    if not normalized_name:
+                        continue
+                    relative_path = self._first_form_path(
+                        connection, normalized_name, exact_only=True
+                    )
+                    if relative_path is not None:
+                        return self._avatar_url(relative_path)
+
+                seen_variants: set[str] = set()
+                for candidate_name in candidate_names:
+                    for variant in self._normalize_name_variants(candidate_name):
+                        if variant in seen_variants:
+                            continue
+                        seen_variants.add(variant)
+                        relative_path = self._first_form_path(
+                            connection, variant, exact_only=False
+                        )
+                        if relative_path is not None:
+                            return self._avatar_url(relative_path)
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Failed to query GFriends index path={} detail={}",
+                str(self.index_path),
+                exc,
+            )
         return None
 
     def search(self, query: str, *, limit: int = 20) -> list[GfriendsActorCandidate]:
         """按姓名/别名搜索候选，按头像路径去重并保留 exact→prefix→contains 顺序。"""
-        self._read_index_lazy()
         query_variants = self._normalize_name_variants(query)
-        if not query_variants or not self._entries:
+        if not query_variants or limit <= 0 or not self._ensure_index_ready():
             return []
 
-        ranked: list[tuple[int, int, int, str]] = []
-        for relative_path, entry in self._entries.items():
-            best_match: tuple[int, int] | None = None
-            for variant_index, normalized_query in enumerate(query_variants):
-                for forms, base_offset in ((entry.name_forms, 0), (entry.alias_forms, 1)):
-                    for form in forms:
-                        if form == normalized_query:
-                            score = base_offset
-                        elif form.startswith(normalized_query):
-                            score = base_offset + 2
-                        elif normalized_query in form:
-                            score = base_offset + 4
-                        else:
-                            continue
-                        candidate_rank = (score, variant_index)
-                        if best_match is None or candidate_rank < best_match:
-                            best_match = candidate_rank
-            if best_match is not None:
-                ranked.append(
-                    (best_match[0], best_match[1], len(entry.name), relative_path)
-                )
+        sql, params = self._build_search_query(query_variants, limit)
+        try:
+            with closing(self._open_read_connection()) as connection:
+                rows = connection.execute(sql, params).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Failed to search GFriends index path={} detail={}",
+                str(self.index_path),
+                exc,
+            )
+            return []
 
-        ranked.sort()
         return [
-            self._candidate_from_entry(relative_path)
-            for _score, _variant_index, _name_len, relative_path in ranked[:limit]
+            self._candidate_from_row(cid, name, aliases_json, relative_path)
+            for cid, name, aliases_json, relative_path in rows
         ]
 
     def candidate(self, candidate_id: str) -> GfriendsActorCandidate | None:
-        self._read_index_lazy()
-        relative_path = self._candidate_paths.get(candidate_id)
-        if relative_path is None:
+        if not self._ensure_index_ready():
             return None
-        return self._candidate_from_entry(relative_path)
+        try:
+            with closing(self._open_read_connection()) as connection:
+                row = connection.execute(
+                    "SELECT name, aliases_json, rel_path FROM entries WHERE cid = ?",
+                    (candidate_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Failed to read GFriends candidate path={} detail={}",
+                str(self.index_path),
+                exc,
+            )
+            return None
+        if row is None:
+            return None
+        name, aliases_json, relative_path = row
+        return self._candidate_from_row(candidate_id, name, aliases_json, relative_path)
 
     def refresh(self, *, force: bool = False) -> dict[str, Any]:
-        """拉取 Filetree、写 disk cache 并更新内存索引。"""
+        """拉取 Filetree、写 disk cache 并重建本地 SQLite 索引。"""
         with self._lock:
             if not force and self._is_cache_fresh():
-                self._hydrate_from_disk_locked()
+                self._ensure_index_ready_locked()
+                self._next_disk_check = (
+                    time.time() + self._DISK_RECHECK_INTERVAL_SECONDS
+                )
                 return {
-                    "entries": len(self._entries),
+                    "entries": self._read_entry_count(),
                     "source": "cache_fresh",
                     "bytes_written": 0,
                     "force": force,
@@ -207,15 +223,16 @@ class GfriendsActorImageResolver:
             try:
                 payload = self.request_json("GET", self.filetree_url)
             except Exception as exc:
-                self._hydrate_from_disk_locked()
-                if self._entries:
+                self._ensure_index_ready_locked()
+                entry_count = self._read_entry_count()
+                if entry_count:
                     logger.warning(
                         "GFriends filetree refresh failed, staying on local entries={} detail={}",
-                        len(self._entries),
+                        entry_count,
                         exc,
                     )
                     return {
-                        "entries": len(self._entries),
+                        "entries": entry_count,
                         "source": "stale_cache",
                         "bytes_written": 0,
                         "force": force,
@@ -223,116 +240,208 @@ class GfriendsActorImageResolver:
                 raise
 
             bytes_written = self._write_cache_payload(payload)
-            self._build_directory(payload)
-            self._disk_hydrated = True
-            self._hydrated_mtime = self._cache_mtime()
+            self._failed_source_sigs.clear()
+            entries = self._extract_file_entries(payload)
+            del payload
+            source_sig = self._source_signature("cache", self.cache_path)
+            entry_count = 0
+            if source_sig is not None and entries:
+                try:
+                    entry_count = self._write_index(entries, source_sig)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to rebuild GFriends index path={} detail={}",
+                        str(self.index_path),
+                        exc,
+                    )
+            self._index_usable = entry_count > 0
+            self._next_disk_check = time.time() + self._DISK_RECHECK_INTERVAL_SECONDS
             return {
-                "entries": len(self._entries),
+                "entries": entry_count,
                 "source": "network",
                 "bytes_written": bytes_written,
                 "force": force,
             }
 
-    def _read_index_lazy(self) -> dict[str, str]:
-        now_ts = time.time()
-        if now_ts >= self._next_disk_check:
-            with self._lock:
-                if now_ts >= self._next_disk_check:
-                    self._next_disk_check = now_ts + self._DISK_RECHECK_INTERVAL_SECONDS
-                    if self._cache_mtime() != self._hydrated_mtime:
-                        self._index = None
-                        self._variant_index = {}
-                        self._entries = {}
-                        self._candidate_paths = {}
-                        self._disk_hydrated = False
-        if self._index is not None:
-            return self._index
-        if self._disk_hydrated:
-            return {}
+    @staticmethod
+    def _build_search_query(
+        query_variants: tuple[str, ...], limit: int
+    ) -> tuple[str, list[Any]]:
+        # score 范围 0..5，variant_index 范围 0..3，按 score * 10 + variant_index
+        # 压缩为单一整数字段，以便在 SQLite 覆盖索引内完成分组排序再回表取前 limit 条。
+        exact_cases: list[str] = []
+        exact_params: list[Any] = []
+        prefix_cases: list[str] = []
+        prefix_params: list[Any] = []
+        contains_cases: list[str] = []
+        contains_params: list[Any] = []
+        where_clauses: list[str] = []
+        where_params: list[Any] = []
+
+        for variant_index, variant in enumerate(query_variants):
+            exact_cases.append(f"WHEN f.form = ? THEN f.is_alias * 10 + {variant_index}")
+            exact_params.append(variant)
+            prefix_cases.append(
+                f"WHEN instr(f.form, ?) = 1 THEN (2 + f.is_alias) * 10 + {variant_index}"
+            )
+            prefix_params.append(variant)
+            contains_cases.append(
+                f"WHEN instr(f.form, ?) > 0 THEN (4 + f.is_alias) * 10 + {variant_index}"
+            )
+            contains_params.append(variant)
+            where_clauses.append("instr(f.form, ?) > 0")
+            where_params.append(variant)
+
+        case_sql = " ".join([*exact_cases, *prefix_cases, *contains_cases])
+        where_sql = " OR ".join(where_clauses)
+        sql = f"""
+            SELECT e.cid, e.name, e.aliases_json, e.rel_path
+            FROM (
+                SELECT f.cid, MIN(CASE {case_sql} END) AS rank_key
+                FROM forms AS f
+                WHERE {where_sql}
+                GROUP BY f.cid
+            ) AS matched
+            JOIN entries AS e ON e.cid = matched.cid
+            ORDER BY matched.rank_key, length(e.name), e.rel_path
+            LIMIT ?
+        """
+        params = [*exact_params, *prefix_params, *contains_params, *where_params, limit]
+        return sql, params
+
+    def _ensure_index_ready(self) -> bool:
+        if (
+            self._index_usable
+            and time.time() < self._next_disk_check
+            and self.index_path.is_file()
+        ):
+            return True
+
         with self._lock:
-            if self._index is not None:
-                return self._index
-            if self._disk_hydrated:
-                return {}
-            self._hydrate_from_disk_locked()
-            return self._index or {}
+            now_ts = time.time()
+            if (
+                self._index_usable
+                and now_ts < self._next_disk_check
+                and self.index_path.is_file()
+            ):
+                return True
+            self._next_disk_check = now_ts + self._DISK_RECHECK_INTERVAL_SECONDS
+            return self._ensure_index_ready_locked()
 
-    def _hydrate_from_disk_locked(self) -> None:
-        self._hydrated_mtime = self._cache_mtime()
-        if self._index:
-            self._disk_hydrated = True
-            return
-        payload = self._read_cache_payload()
-        if payload is None:
-            payload = self._read_bundled_payload()
-        self._disk_hydrated = True
-        if payload is None:
-            return
-        try:
-            self._build_directory(payload)
-        except Exception as exc:
-            logger.warning(
-                "Failed to build GFriends index cache={} bundled={} detail={}",
-                str(self.cache_path),
-                str(self.bundled_filetree_path),
-                exc,
+    def _ensure_index_ready_locked(self) -> bool:
+        sources = self._available_sources()
+        current_sigs = {sig for _kind, sig in sources}
+        self._failed_source_sigs.intersection_update(current_sigs)
+        usable_sources = [
+            (kind, sig) for kind, sig in sources if sig not in self._failed_source_sigs
+        ]
+        if not usable_sources:
+            self._index_usable = False
+            return False
+        if self._index_matches(usable_sources[0][1]):
+            self._index_usable = True
+            return True
+
+        for source_kind, source_sig in usable_sources:
+            payload = (
+                self._read_cache_payload()
+                if source_kind == "cache"
+                else self._read_bundled_payload()
             )
+            if payload is None:
+                self._failed_source_sigs.add(source_sig)
+                continue
+            entries = self._extract_file_entries(payload)
+            del payload
+            if not entries:
+                self._failed_source_sigs.add(source_sig)
+                continue
+            try:
+                built_count = self._write_index(entries, source_sig)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to rebuild GFriends index path={} detail={}",
+                    str(self.index_path),
+                    exc,
+                )
+                self._failed_source_sigs.add(source_sig)
+                continue
+            if built_count > 0:
+                self._index_usable = True
+                return True
+            self._failed_source_sigs.add(source_sig)
+        self._index_usable = False
+        return False
 
-    def _is_cache_fresh(self) -> bool:
-        mtime = self._cache_mtime()
-        return mtime is not None and (time.time() - mtime) <= self.cache_ttl_seconds
+    def _write_index(
+        self,
+        entries: list[tuple[str, str]],
+        source_sig: str,
+    ) -> int:
+        grouped: dict[str, list[str]] = {}
+        for display_name, relative_path in entries:
+            grouped.setdefault(relative_path, []).append(Path(display_name).stem)
+        if not grouped:
+            return 0
 
-    def _cache_mtime(self) -> float | None:
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.index_path.with_name(
+            f"{self.index_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        temp_path.unlink(missing_ok=True)
+        connection: sqlite3.Connection | None = None
+        replaced = False
         try:
-            return self.cache_path.stat().st_mtime
-        except OSError:
-            return None
-
-    def _read_cache_payload(self) -> Any | None:
-        if not self.cache_path.exists():
-            return None
-        try:
-            return json.loads(self.cache_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning(
-                "Failed to read GFriends cache path={} detail={}",
-                str(self.cache_path),
-                exc,
+            connection = sqlite3.connect(str(temp_path))
+            connection.executescript(
+                """
+                PRAGMA journal_mode=OFF;
+                PRAGMA synchronous=OFF;
+                PRAGMA temp_store=MEMORY;
+                CREATE TABLE meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE entries (
+                    cid TEXT PRIMARY KEY,
+                    rel_path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    aliases_json TEXT NOT NULL
+                );
+                CREATE TABLE forms (
+                    form TEXT NOT NULL,
+                    cid TEXT NOT NULL,
+                    is_alias INTEGER NOT NULL,
+                    is_exact INTEGER NOT NULL
+                );
+                """
             )
-            return None
-
-    def _read_bundled_payload(self) -> Any | None:
-        path = self.bundled_filetree_path
-        if path is None or not path.is_file():
-            return None
-        try:
-            with gzip.open(path, "rt", encoding="utf-8") as handle:
-                return json.load(handle)
-        except Exception as exc:
-            logger.warning(
-                "Failed to read bundled GFriends filetree path={} detail={}",
-                str(path),
-                exc,
+            self._insert_index_entries(connection, grouped)
+            # 全量写入后再建索引，避免逐批维护 B-tree。
+            connection.execute(
+                "CREATE INDEX idx_forms_form ON forms(form, cid, is_alias, is_exact)"
             )
-            return None
+            connection.execute(
+                "INSERT INTO meta(key, value) VALUES ('source_sig', ?)",
+                (source_sig,),
+            )
+            connection.commit()
+            connection.close()
+            connection = None
+            os.replace(temp_path, self.index_path)
+            replaced = True
+            return len(grouped)
+        finally:
+            if connection is not None:
+                connection.close()
+            if not replaced:
+                temp_path.unlink(missing_ok=True)
 
-    def _write_cache_payload(self, payload: Any) -> int:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        content = json.dumps(payload, ensure_ascii=False, indent=2)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=str(self.cache_path.parent),
-            delete=False,
-        ) as temp_file:
-            temp_file.write(content)
-            temp_path = Path(temp_file.name)
-        temp_path.replace(self.cache_path)
-        return len(content.encode("utf-8"))
-
-    def _build_directory(self, payload: Any) -> None:
-        index: dict[str, str] = {}
-        variant_index: dict[str, str] = {}
+    def _insert_index_entries(
+        self,
+        connection: sqlite3.Connection,
+        grouped: dict[str, list[str]],
+    ) -> None:
         variant_cache: dict[str, tuple[str, ...]] = {}
 
         def variants_for(value: str) -> tuple[str, ...]:
@@ -342,12 +451,8 @@ class GfriendsActorImageResolver:
                 variant_cache[value] = variants
             return variants
 
-        grouped: dict[str, list[str]] = {}
-        for display_name, relative_path in self._extract_file_entries(payload):
-            grouped.setdefault(relative_path, []).append(Path(display_name).stem)
-
-        entries: dict[str, _GfriendsDirectoryEntry] = {}
-        candidate_paths: dict[str, str] = {}
+        entry_rows: list[tuple[str, str, str, str]] = []
+        form_rows: list[tuple[str, str, int, int]] = []
         for relative_path, names in grouped.items():
             canonical_name = self._display_name_from_path(relative_path)
             aliases: list[str] = []
@@ -360,38 +465,142 @@ class GfriendsActorImageResolver:
                     continue
                 seen_aliases.add(key)
                 aliases.append(cleaned)
-            for name in (canonical_name, *aliases):
-                normalized_name = self._normalize_name(name)
-                if normalized_name and normalized_name not in index:
-                    index[normalized_name] = relative_path
-                for normalized_variant in variants_for(name):
-                    if normalized_variant and normalized_variant not in variant_index:
-                        variant_index[normalized_variant] = relative_path
-            entries[relative_path] = _GfriendsDirectoryEntry(
-                name=canonical_name,
-                alias_names=tuple(aliases),
-                name_forms=variants_for(canonical_name),
-                alias_forms=tuple(
-                    dict.fromkeys(
-                        variant
-                        for alias in aliases
-                        for variant in variants_for(alias)
-                    )
-                ),
+
+            cid = self._candidate_id(relative_path)
+            entry_rows.append(
+                (
+                    cid,
+                    relative_path,
+                    canonical_name,
+                    json.dumps(aliases, ensure_ascii=False),
+                )
             )
-            candidate_paths[self._candidate_id(relative_path)] = relative_path
 
-        self._index = index
-        self._variant_index = variant_index
-        self._entries = entries
-        self._candidate_paths = candidate_paths
+            forms: dict[tuple[str, int], int] = {}
+            for is_alias, values in ((0, (canonical_name,)), (1, aliases)):
+                for value in values:
+                    normalized_name = self._normalize_name(value)
+                    for form in variants_for(value):
+                        key = (form, is_alias)
+                        is_exact = 1 if form == normalized_name else 0
+                        if is_exact > forms.get(key, -1):
+                            forms[key] = is_exact
+            form_rows.extend(
+                (form, cid, is_alias, is_exact)
+                for (form, is_alias), is_exact in forms.items()
+            )
 
-    def _candidate_from_entry(self, relative_path: str) -> GfriendsActorCandidate:
-        entry = self._entries[relative_path]
+            if len(entry_rows) >= _INDEX_BUILD_BATCH_SIZE:
+                connection.executemany(
+                    "INSERT INTO entries(cid, rel_path, name, aliases_json) VALUES (?, ?, ?, ?)",
+                    entry_rows,
+                )
+                connection.executemany(
+                    "INSERT INTO forms(form, cid, is_alias, is_exact) VALUES (?, ?, ?, ?)",
+                    form_rows,
+                )
+                entry_rows.clear()
+                form_rows.clear()
+
+        if entry_rows:
+            connection.executemany(
+                "INSERT INTO entries(cid, rel_path, name, aliases_json) VALUES (?, ?, ?, ?)",
+                entry_rows,
+            )
+            connection.executemany(
+                "INSERT INTO forms(form, cid, is_alias, is_exact) VALUES (?, ?, ?, ?)",
+                form_rows,
+            )
+
+    def _available_sources(self) -> list[tuple[str, str]]:
+        sources: list[tuple[str, str]] = []
+        for source_kind, source_path in (
+            ("cache", self.cache_path),
+            ("bundled", self.bundled_filetree_path),
+        ):
+            if source_path is None:
+                continue
+            sig = self._source_signature(source_kind, source_path)
+            if sig is not None:
+                sources.append((source_kind, sig))
+        return sources
+
+    @staticmethod
+    def _source_signature(source_kind: str, source_path: Path) -> str | None:
+        try:
+            if not source_path.is_file():
+                return None
+            file_stat = source_path.stat()
+        except OSError:
+            return None
+        return json.dumps(
+            [
+                _INDEX_SCHEMA_VERSION,
+                source_kind,
+                str(source_path),
+                file_stat.st_mtime_ns,
+                file_stat.st_size,
+            ]
+        )
+
+    def _index_matches(self, expected_sig: str) -> bool:
+        if not self.index_path.is_file():
+            return False
+        try:
+            with closing(self._open_read_connection()) as connection:
+                row = connection.execute(
+                    "SELECT value FROM meta WHERE key = 'source_sig'"
+                ).fetchone()
+        except (OSError, sqlite3.Error):
+            return False
+        return row is not None and row[0] == expected_sig
+
+    def _open_read_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            f"{self.index_path.as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        connection.execute("PRAGMA cache_size = -512")
+        return connection
+
+    @staticmethod
+    def _first_form_path(
+        connection: sqlite3.Connection,
+        form: str,
+        *,
+        exact_only: bool,
+    ) -> str | None:
+        exact_clause = " AND f.is_exact = 1" if exact_only else ""
+        row = connection.execute(
+            "SELECT e.rel_path FROM forms AS f "
+            "JOIN entries AS e ON e.cid = f.cid "
+            f"WHERE f.form = ?{exact_clause} "
+            "ORDER BY f.rowid LIMIT 1",
+            (form,),
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def _read_entry_count(self) -> int:
+        if not self.index_path.is_file():
+            return 0
+        try:
+            with closing(self._open_read_connection()) as connection:
+                return int(connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0])
+        except sqlite3.Error:
+            return 0
+
+    def _candidate_from_row(
+        self,
+        cid: str,
+        name: str,
+        aliases_json: str,
+        relative_path: str,
+    ) -> GfriendsActorCandidate:
         return GfriendsActorCandidate(
-            candidate_id=self._candidate_id(relative_path),
-            name=entry.name,
-            alias_names=entry.alias_names,
+            candidate_id=cid,
+            name=name,
+            alias_names=tuple(json.loads(aliases_json)),
             relative_path=relative_path,
             avatar_url=self._avatar_url(relative_path),
         )
@@ -447,6 +656,65 @@ class GfriendsActorImageResolver:
             for child in children:
                 entries.extend(self._extract_tree_entries(child))
         return entries
+
+    def _is_cache_fresh(self) -> bool:
+        mtime = self._cache_mtime()
+        return mtime is not None and (time.time() - mtime) <= self.cache_ttl_seconds
+
+    def _cache_mtime(self) -> float | None:
+        try:
+            return self.cache_path.stat().st_mtime
+        except OSError:
+            return None
+
+    def _read_cache_payload(self) -> Any | None:
+        if not self.cache_path.exists():
+            return None
+        try:
+            with self.cache_path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception as exc:
+            logger.warning(
+                "Failed to read GFriends cache path={} detail={}",
+                str(self.cache_path),
+                exc,
+            )
+            return None
+
+    def _read_bundled_payload(self) -> Any | None:
+        path = self.bundled_filetree_path
+        if path is None or not path.is_file():
+            return None
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception as exc:
+            logger.warning(
+                "Failed to read bundled GFriends filetree path={} detail={}",
+                str(path),
+                exc,
+            )
+            return None
+
+    def _write_cache_payload(self, payload: Any) -> int:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=str(self.cache_path.parent),
+                delete=False,
+            ) as temp_file:
+                temp_path = Path(temp_file.name)
+                json.dump(payload, temp_file, ensure_ascii=False, indent=2)
+            bytes_written = temp_path.stat().st_size
+            temp_path.replace(self.cache_path)
+            temp_path = None
+            return bytes_written
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _normalize_name(value: str) -> str:

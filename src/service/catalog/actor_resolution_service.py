@@ -31,8 +31,8 @@ class ActorLookupIndex:
     def __init__(self) -> None:
         self.lock = RLock()
         self._loaded = False
-        self._primary: dict[str, list[Actor]] = {}
-        self._aliases: dict[str, list[Actor]] = {}
+        self._primary: dict[str, list[int]] = {}
+        self._aliases: dict[str, list[int]] = {}
         self._keys_by_actor: dict[int, tuple[set[str], set[str]]] = {}
 
     @classmethod
@@ -50,6 +50,12 @@ class ActorLookupIndex:
             self._keys_by_actor.clear()
 
     def find_existing(self, names: list[str]) -> Actor | None:
+        actor_id = self.find_existing_id(names)
+        if actor_id is None:
+            return None
+        return Actor.get_or_none(Actor.id == actor_id)
+
+    def find_existing_id(self, names: list[str]) -> int | None:
         wanted = {
             _normalize_actor_name(name)
             for name in names
@@ -60,57 +66,60 @@ class ActorLookupIndex:
         with self.lock:
             self._ensure_loaded_locked()
             primary_matches = [
-                actor
+                actor_id
                 for key in wanted
-                for actor in self._primary.get(key, ())
+                for actor_id in self._primary.get(key, ())
             ]
             if primary_matches:
-                return min(primary_matches, key=lambda actor: actor.id)
+                return min(primary_matches)
             alias_matches = [
-                actor
+                actor_id
                 for key in wanted
-                for actor in self._aliases.get(key, ())
+                for actor_id in self._aliases.get(key, ())
             ]
             if alias_matches:
-                return min(alias_matches, key=lambda actor: actor.id)
+                return min(alias_matches)
             return None
 
     def add_or_refresh(self, actor: Actor) -> None:
         with self.lock:
             self._ensure_loaded_locked()
             self._remove_actor_locked(actor.id)
-            primary_keys, alias_keys = self._actor_keys(actor)
+            primary_keys, alias_keys = self._actor_keys(actor.name, actor.alias_name)
             self._keys_by_actor[actor.id] = (primary_keys, alias_keys)
             for key in primary_keys:
-                self._primary.setdefault(key, []).append(actor)
+                self._primary.setdefault(key, []).append(actor.id)
             for key in alias_keys:
-                self._aliases.setdefault(key, []).append(actor)
+                self._aliases.setdefault(key, []).append(actor.id)
 
     def _ensure_loaded_locked(self) -> None:
         if self._loaded:
             return
-        actors = list(
-            Actor.select().where(Actor.merged_into.is_null()).order_by(Actor.id)
+        actor_rows = (
+            Actor.select(Actor.id, Actor.name, Actor.alias_name)
+            .where(Actor.merged_into.is_null())
+            .order_by(Actor.id)
+            .tuples()
         )
         self._primary.clear()
         self._aliases.clear()
         self._keys_by_actor.clear()
-        for actor in actors:
-            primary_keys, alias_keys = self._actor_keys(actor)
-            self._keys_by_actor[actor.id] = (primary_keys, alias_keys)
+        for actor_id, name, alias_name in actor_rows:
+            primary_keys, alias_keys = self._actor_keys(name, alias_name)
+            self._keys_by_actor[actor_id] = (primary_keys, alias_keys)
             for key in primary_keys:
-                self._primary.setdefault(key, []).append(actor)
+                self._primary.setdefault(key, []).append(actor_id)
             for key in alias_keys:
-                self._aliases.setdefault(key, []).append(actor)
+                self._aliases.setdefault(key, []).append(actor_id)
         self._loaded = True
 
     @staticmethod
-    def _actor_keys(actor: Actor) -> tuple[set[str], set[str]]:
-        primary_key = _normalize_actor_name(actor.name)
+    def _actor_keys(name: str, alias_name: str) -> tuple[set[str], set[str]]:
+        primary_key = _normalize_actor_name(name)
         primary_keys = {primary_key} if primary_key else set()
         alias_keys = {
             key
-            for alias in split_actor_alias_name(actor.alias_name)
+            for alias in split_actor_alias_name(alias_name)
             if (key := _normalize_actor_name(alias))
         }
         return primary_keys, alias_keys
@@ -126,10 +135,10 @@ class ActorLookupIndex:
             self._drop_actor(self._aliases.get(key), actor_id)
 
     @staticmethod
-    def _drop_actor(bucket: list[Actor] | None, actor_id: int) -> None:
+    def _drop_actor(bucket: list[int] | None, actor_id: int) -> None:
         if bucket is None:
             return
-        bucket[:] = [actor for actor in bucket if actor.id != actor_id]
+        bucket[:] = [stored_id for stored_id in bucket if stored_id != actor_id]
 
 
 def resolve_movie_actors(

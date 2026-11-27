@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import http.client
 import os
 import shutil
+import signal
+import threading
 import time
 import uuid
-import xmlrpc.client
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,6 +55,9 @@ from src.service.system.plugin_test_service import (
 )
 
 _UPLOAD_STALE_SECONDS = 24 * 3600
+RESTART_SIGNAL_DELAY_SECONDS = 0.5
+_RESTART_LOCK = threading.Lock()
+_RESTART_SCHEDULED = False
 
 
 class PluginInUseError(ValueError):
@@ -262,7 +265,7 @@ def update_bindings(
     resource = get_bindings()
     return PluginBindingUpdateResource(
         **resource.model_dump(),
-        pending_restart=["api", "aps"],
+        pending_restart=["app"],
     )
 
 
@@ -343,30 +346,26 @@ def _run_staged_zip_operation(
     )
 
 
-def _trigger_supervisor_restart() -> None:
-    proxy = xmlrpc.client.ServerProxy(
-        os.environ.get(
-            "SAKURAMEDIA_SUPERVISOR_RPC_URL", "http://127.0.0.1:9001/RPC2"
-        ),
-        allow_none=True,
-    )
-    try:
-        # 只启动一次性程序；API 的 202 响应返回后由它延迟停启 api/aps。
-        proxy.supervisor.startProcess("apply-restart", False)
-    except xmlrpc.client.Fault as exc:
-        # supervisor Faults.ALREADY_STARTED：上一次应用的重启程序仍在运行。
-        if exc.faultCode != 60:
-            raise ApiError(
-                503,
-                "restart_unavailable",
-                f"无法触发服务重启: {exc.faultString}",
-            ) from exc
-    except (OSError, xmlrpc.client.ProtocolError, http.client.HTTPException) as exc:
+def _send_self_sigterm() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _schedule_self_restart() -> None:
+    global _RESTART_SCHEDULED
+    if os.environ.get("SAKURAMEDIA_MANAGED_RESTART") != "1":
         raise ApiError(
             503,
             "restart_unavailable",
-            f"无法连接服务管理器: {exc}",
-        ) from exc
+            "当前运行环境未启用进程托管，请手动重启服务",
+        )
+    with _RESTART_LOCK:
+        if _RESTART_SCHEDULED:
+            return
+        _RESTART_SCHEDULED = True
+    # 让当前的 202 响应先写回前端，再让 uvicorn 优雅退出，由入口脚本拉起新进程。
+    timer = threading.Timer(RESTART_SIGNAL_DELAY_SECONDS, _send_self_sigterm)
+    timer.daemon = True
+    timer.start()
 
 
 def list_plugins() -> list[PluginSummaryResource]:
@@ -384,7 +383,7 @@ def get_plugin(plugin_id: str) -> PluginDetailResource:
 
 
 def apply_changes() -> dict[str, Any]:
-    """同步插件依赖并重启 api/aps，使配置与插件变更生效。"""
+    """同步插件依赖并重启服务进程，使配置与插件变更生效。"""
     persisted = load_persisted_settings()
     failures = sync_plugin_dependencies(
         persisted.plugins,
@@ -397,8 +396,8 @@ def apply_changes() -> dict[str, Any]:
             "插件依赖同步失败，未触发重启",
             {"failures": failures},
         )
-    _trigger_supervisor_restart()
-    return {"status": "restarting", "processes": ["api", "aps"], "boot_id": BOOT_ID}
+    _schedule_self_restart()
+    return {"status": "restarting", "processes": ["app"], "boot_id": BOOT_ID}
 
 
 def test_plugin(plugin_id: str, capability: str) -> PluginTestResultResource:
@@ -462,7 +461,7 @@ def update_plugin_settings(
         raise ApiError(404, "plugin_not_found", str(exc)) from exc
     return PluginSettingsUpdateResource(
         settings=settings_values,
-        pending_restart=["api", "aps"],
+        pending_restart=["app"],
     )
 
 
@@ -531,5 +530,5 @@ def remove_plugin(plugin_id: str) -> PluginInstallResponse:
     return PluginInstallResponse(
         plugin_id=plugin_id,
         version=detail["version"],
-        pending_restart=["api", "aps"],
+        pending_restart=["app"],
     )

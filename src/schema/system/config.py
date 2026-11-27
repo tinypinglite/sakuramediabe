@@ -10,5 +10,5 @@ class ConfigResource(SchemaModel):
 
 class ConfigUpdateResource(SchemaModel):
     values: dict[str, Any]
-    # 普通配置仅写盘，API 与 APS 两个进程都必须重启后才会读取新快照。
-    restart_required: list[Literal["api", "aps"]]
+    # 普通配置仅写盘，服务进程重启后才会读取新快照。
+    restart_required: list[Literal["app"]]

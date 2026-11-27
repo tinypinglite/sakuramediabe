@@ -71,23 +71,30 @@ from src.api.routers.transfers.media_import import router as media_import_router
 from src.api.routers.transfers.media_transfer import router as media_transfer_router
 from src.api.routers.videos.collections import router as video_collections_router
 from src.api.routers.videos.items import router as videos_router
-from src.common.logging import configure_logging
+from src.common.logging import configure_logging, file_log_enabled
 from src.common.perf import slow_log_enabled
 from src.common.runtime_identity import BOOT_ID
 from src.config.config import ensure_runtime_config, settings
 from src.model.base import ensure_database_ready
 from src.scheduler.registry import bootstrap_plugins
+from src.start.aps import start_embedded_scheduler, stop_embedded_scheduler
 
 
 def _create_lifespan():
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if file_log_enabled():
+            configure_logging(enable_file_log=True)
         logging.getLogger(__name__).info("Starting FastAPI runtime jobs")
         # 服务对外前确保运行配置、数据库与已启用插件就绪。
         ensure_runtime_config()
         ensure_database_ready()
         bootstrap_plugins()
-        yield
+        scheduler_runtime = start_embedded_scheduler()
+        try:
+            yield
+        finally:
+            stop_embedded_scheduler(scheduler_runtime)
 
     return lifespan
 
