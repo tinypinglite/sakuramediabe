@@ -12,7 +12,6 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 
-from src.common.logging import configure_logging, file_log_enabled
 from src.common.runtime_time import (
     get_runtime_timezone,
     get_runtime_timezone_name,
@@ -307,8 +306,6 @@ def aps():
     if not settings.scheduler.enabled:
         logger.info("Scheduler is disabled by configuration")
         return
-    if file_log_enabled():
-        configure_logging(enable_file_log=True)
     database = ensure_database_ready()
     bootstrap_plugins()
     logger.info("Scheduler runtime database ready {}", type(database).__name__)

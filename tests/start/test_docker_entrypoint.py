@@ -9,21 +9,35 @@ def _write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
-_DEFAULT_SETPRIV_STUB = (
-    "#!/usr/bin/env bash\n"
-    "printf 'setpriv:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
-    "printf 'home:%s\\n' \"${HOME:-}\" >> \"$LOG_PATH\"\n"
-    "printf 'file_log:%s\\n' \"${SAKURAMEDIA_FILE_LOG:-}\" >> \"$LOG_PATH\"\n"
-    "printf 'managed_restart:%s\\n' \"${SAKURAMEDIA_MANAGED_RESTART:-}\" >> \"$LOG_PATH\"\n"
-    "kill -TERM \"$PPID\" 2>/dev/null || true\n"
-    "exit 0\n"
+_DEFAULT_SERVER_BODY = (
+    'printf "setpriv:%s\\n" "$*" >> "$LOG_PATH"\n'
+    'printf "home:%s\\n" "${HOME:-}" >> "$LOG_PATH"\n'
+    'printf "managed_restart:%s\\n" "${SAKURAMEDIA_MANAGED_RESTART:-}" >> "$LOG_PATH"\n'
+    'echo "stdout-from-server"\n'
+    'echo "stderr-from-server" >&2\n'
+    'kill -TERM "$PPID" 2>/dev/null || true\n'
+    'exit 0\n'
 )
+
+
+def _make_setpriv_stub(server_body: str = _DEFAULT_SERVER_BODY) -> str:
+    # setpriv 既用于拉起 log-rotator，也用于拉起 uvicorn；按参数分流模拟，
+    # log-rotator 支路直接透传给测试桩，保证真实 FIFO 管道和日志落盘都能被验到。
+    return (
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"log-rotator"* ]]; then\n'
+        '  printf "rotator_setpriv:%s\\n" "$*" >> "$LOG_PATH"\n'
+        "  shift 3\n"
+        '  exec "$@"\n'
+        "fi\n"
+        f"{server_body}"
+    )
 
 
 def _build_fake_bin(
     bin_dir: Path,
     *,
-    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+    server_body: str = _DEFAULT_SERVER_BODY,
     fake_sleep: bool = True,
 ) -> None:
     # 这些桩命令只用于隔离入口脚本的系统副作用，不改动真实用户和进程。
@@ -37,7 +51,7 @@ def _build_fake_bin(
     _write_executable(
         bin_dir / "stat",
         "#!/usr/bin/env bash\n"
-        "if [ \"$1\" = \"-c\" ] && { [ \"$2\" = \"%u\" ] || [ \"$2\" = \"%g\" ]; }; then\n"
+        'if [ "$1" = "-c" ] && { [ "$2" = "%u" ] || [ "$2" = "%g" ]; }; then\n'
         "  echo 0\n"
         "  exit 0\n"
         "fi\n"
@@ -46,8 +60,8 @@ def _build_fake_bin(
     _write_executable(
         bin_dir / "chown",
         "#!/usr/bin/env bash\n"
-        "if [ -n \"${CHOWN_LOG_PATH:-}\" ]; then\n"
-        "  printf 'chown:%s\\n' \"$*\" >> \"$CHOWN_LOG_PATH\"\n"
+        'if [ -n "${CHOWN_LOG_PATH:-}" ]; then\n'
+        '  printf \'chown:%s\\n\' "$*" >> "$CHOWN_LOG_PATH"\n'
         "fi\n"
         "exit 0\n",
     )
@@ -55,20 +69,27 @@ def _build_fake_bin(
         _write_executable(
             bin_dir / "sleep",
             "#!/usr/bin/env bash\n"
-            "printf 'sleep:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
+            'printf \'sleep:%s\\n\' "$*" >> "$LOG_PATH"\n'
             "exit 0\n",
         )
     _write_executable(
         bin_dir / "su",
         "#!/usr/bin/env bash\n"
-        "printf 'su:%s\\n' \"$*\" >> \"$LOG_PATH\"\n"
-        "case \"$*\" in\n"
-        "  *'cli.py\" wait-db'*) [ \"${FAIL_WAIT_DB:-0}\" = \"1\" ] && exit 1 ;;\n"
-        "  *'cli.py\" migrate'*) [ \"${FAIL_MIGRATE:-0}\" = \"1\" ] && exit 1 ;;\n"
+        'printf \'su:%s\\n\' "$*" >> "$LOG_PATH"\n'
+        'case "$*" in\n'
+        '  *\'cli.py" wait-db\'*) [ "${FAIL_WAIT_DB:-0}" = "1" ] && exit 1 ;;\n'
+        '  *\'cli.py" migrate\'*) [ "${FAIL_MIGRATE:-0}" = "1" ] && exit 1 ;;\n'
         "esac\n"
         "exit 0\n",
     )
-    _write_executable(bin_dir / "setpriv", setpriv_stub)
+    # 轻量桩模拟 log-rotator：忽略 TERM，把 stdin 同时写入目标 app.log 并镜像到 stdout。
+    _write_executable(
+        bin_dir / "log-rotator",
+        "#!/usr/bin/env bash\n"
+        "trap '' TERM INT\n"
+        'exec tee -a "$1"\n',
+    )
+    _write_executable(bin_dir / "setpriv", _make_setpriv_stub(server_body))
 
 
 def _prepare_entrypoint_env(
@@ -78,7 +99,7 @@ def _prepare_entrypoint_env(
     fail_wait_db: bool = False,
     create_config: bool = True,
     chown_log: bool = False,
-    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+    server_body: str = _DEFAULT_SERVER_BODY,
     fake_sleep: bool = True,
 ) -> tuple[Path, Path, dict[str, str]]:
     repo_root = Path(__file__).resolve().parents[2]
@@ -93,7 +114,7 @@ def _prepare_entrypoint_env(
         (data_root / "config" / "config.toml").write_text("", encoding="utf-8")
     bin_dir.mkdir(parents=True, exist_ok=True)
     app_root.mkdir(parents=True, exist_ok=True)
-    _build_fake_bin(bin_dir, setpriv_stub=setpriv_stub, fake_sleep=fake_sleep)
+    _build_fake_bin(bin_dir, server_body=server_body, fake_sleep=fake_sleep)
 
     env = os.environ.copy()
     env.update(
@@ -107,6 +128,7 @@ def _prepare_entrypoint_env(
             "SAKURAMEDIA_DATA_ROOT": str(data_root),
             "SAKURAMEDIA_APP_ROOT": str(app_root),
             "SAKURAMEDIA_SETPRIV_BIN": str(bin_dir / "setpriv"),
+            "SAKURAMEDIA_LOG_ROTATOR_BIN": str(bin_dir / "log-rotator"),
             "SAKURAMEDIA_PYTHON_BIN": "python",
         }
     )
@@ -123,7 +145,7 @@ def _run_entrypoint(
     args: list[str] | None = None,
     create_config: bool = True,
     chown_log: bool = False,
-    setpriv_stub: str = _DEFAULT_SETPRIV_STUB,
+    server_body: str = _DEFAULT_SERVER_BODY,
 ):
     script_path, log_path, env = _prepare_entrypoint_env(
         tmp_path,
@@ -131,7 +153,7 @@ def _run_entrypoint(
         fail_wait_db=fail_wait_db,
         create_config=create_config,
         chown_log=chown_log,
-        setpriv_stub=setpriv_stub,
+        server_body=server_body,
     )
     command = ["bash", str(script_path), *(args or ["start"])]
     # 入口脚本的退出码由各用例自行断言，这里显式 check=False 不抛异常。
@@ -140,7 +162,7 @@ def _run_entrypoint(
     return result, lines
 
 
-def test_docker_entrypoint_runs_migrations_and_starts_uvicorn_with_setpriv(tmp_path):
+def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     result, lines = _run_entrypoint(tmp_path)
 
     assert result.returncode == 0, result.stderr
@@ -164,22 +186,26 @@ def test_docker_entrypoint_runs_migrations_and_starts_uvicorn_with_setpriv(tmp_p
         f"--log-config {app_root}/src/api/uvicorn_config.json"
     ) in lines
     assert "home:/home/app" in lines
-    assert "file_log:1" in lines
     assert "managed_restart:1" in lines
+    # stdout 与 stderr 全量落盘 app.log 且镜像回容器 stdout。
+    app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
+    assert "stdout-from-server" in app_log
+    assert "stderr-from-server" in app_log
+    assert "stdout-from-server" in result.stdout
+    assert "stderr-from-server" in result.stdout
 
 
 def test_docker_entrypoint_waits_for_server_graceful_exit_on_sigterm(tmp_path):
-    # 模拟真实 uvicorn：收到 SIGTERM 后耗时收尾才退出，入口脚本不能先一步退出。
+    # 模拟真实 uvicorn：收到 SIGTERM 后耗时收尾并输出最后日志，入口脚本必须等两者刷完再退出。
     ready_file = tmp_path / "server.ready"
     done_file = tmp_path / "server.done"
-    setpriv_stub = (
-        "#!/usr/bin/env bash\n"
-        f"trap 'sleep 0.2; touch \"{done_file}\"; exit 0' TERM\n"
+    server_body = (
+        f"trap 'sleep 0.2; echo final-shutdown-line >&2; touch \"{done_file}\"; exit 0' TERM\n"
         f"touch \"{ready_file}\"\n"
         "while true; do sleep 0.05; done\n"
     )
     script_path, _log_path, env = _prepare_entrypoint_env(
-        tmp_path, setpriv_stub=setpriv_stub, fake_sleep=False
+        tmp_path, server_body=server_body, fake_sleep=False
     )
     proc = subprocess.Popen(["bash", str(script_path), "start"], env=env)
     deadline = time.monotonic() + 5.0
@@ -191,22 +217,24 @@ def test_docker_entrypoint_waits_for_server_graceful_exit_on_sigterm(tmp_path):
 
     assert returncode == 0
     assert done_file.exists()
+    app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
+    assert "final-shutdown-line" in app_log
 
 
 def test_docker_entrypoint_restarts_immediately_after_clean_exit(tmp_path):
     counter = tmp_path / "server.calls"
-    setpriv_stub = (
-        "#!/usr/bin/env bash\n"
+    server_body = (
         "count=0\n"
         f'[ -f "{counter}" ] && count=$(cat "{counter}")\n'
         "count=$((count + 1))\n"
         f'echo "$count" > "{counter}"\n'
         'printf "server:%s\\n" "$count" >> "$LOG_PATH"\n'
+        'echo "boot-$count"\n'
         'if [ "$count" -eq 1 ]; then exit 0; fi\n'
         'kill -TERM "$PPID" 2>/dev/null || true\n'
     )
 
-    result, lines = _run_entrypoint(tmp_path, setpriv_stub=setpriv_stub)
+    result, lines = _run_entrypoint(tmp_path, server_body=server_body)
 
     assert result.returncode == 0, result.stderr
     assert [line for line in lines if line.startswith("server:")] == [
@@ -214,12 +242,15 @@ def test_docker_entrypoint_restarts_immediately_after_clean_exit(tmp_path):
         "server:2",
     ]
     assert not [line for line in lines if line.startswith("sleep:")]
+    # 自重启前后两次启动日志都连续落进同一个 app.log。
+    app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
+    assert "boot-1" in app_log
+    assert "boot-2" in app_log
 
 
 def test_docker_entrypoint_backs_off_before_restart_after_crash(tmp_path):
     counter = tmp_path / "server.calls"
-    setpriv_stub = (
-        "#!/usr/bin/env bash\n"
+    server_body = (
         "count=0\n"
         f'[ -f "{counter}" ] && count=$(cat "{counter}")\n'
         "count=$((count + 1))\n"
@@ -229,10 +260,11 @@ def test_docker_entrypoint_backs_off_before_restart_after_crash(tmp_path):
         'kill -TERM "$PPID" 2>/dev/null || true\n'
     )
 
-    result, lines = _run_entrypoint(tmp_path, setpriv_stub=setpriv_stub)
+    result, lines = _run_entrypoint(tmp_path, server_body=server_body)
 
     assert result.returncode == 0, result.stderr
-    assert "Server exited with status 1, restarting in 1s..." in result.stderr
+    app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
+    assert "Server exited with status 1, restarting in 1s..." in app_log
     assert [line for line in lines if line.startswith("server:")] == [
         "server:1",
         "server:2",

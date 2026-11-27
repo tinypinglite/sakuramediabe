@@ -12,10 +12,10 @@ from typing import BinaryIO
 from src.common.runtime_time import get_runtime_timezone, runtime_now
 from src.schema.system.logs import LogExportRange
 
-# 长驻服务统一把标准库与 loguru 日志写入 app.log；api.log / aps.log 仅用于读取历史归档。
+# 容器入口通过 log-rotator 将主进程 stdout/stderr 轮转写入 app.log；api.log / aps.log 仅用于读取历史归档。
 LOG_DIR = Path("/data/logs")
 LOG_SOURCE_NAMES = ("app.log", "api.log", "aps.log")
-# 与 RotatingFileHandler 的 backupCount=10 保持一致。
+# 与 docker-entrypoint.sh 传入 log-rotator 的 backup_count=10 保持一致。
 LOG_BACKUP_COUNT = 10
 MAX_FILTERED_CONTENT_BYTES = 128 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024

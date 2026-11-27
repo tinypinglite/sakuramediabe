@@ -7,7 +7,11 @@ DATA_ROOT="${SAKURAMEDIA_DATA_ROOT:-/data}"
 APP_ROOT="${SAKURAMEDIA_APP_ROOT:-/app}"
 PYTHON_BIN="${SAKURAMEDIA_PYTHON_BIN:-python}"
 SETPRIV_BIN="${SAKURAMEDIA_SETPRIV_BIN:-$(command -v setpriv || echo /usr/bin/setpriv)}"
+LOG_ROTATOR_BIN="${SAKURAMEDIA_LOG_ROTATOR_BIN:-/usr/local/bin/log-rotator}"
+LOG_MAX_BYTES="${SAKURAMEDIA_LOG_MAX_BYTES:-52428800}"
+LOG_BACKUP_COUNT="${SAKURAMEDIA_LOG_BACKUP_COUNT:-10}"
 SERVER_PID=""
+LOG_ROTATOR_PID=""
 STOP_REQUESTED=0
 
 ensure_app_identity() {
@@ -118,7 +122,6 @@ request_stop() {
 start_server() {
     HOME="/home/${APP_USER}" \
         PYTHONPATH="${APP_ROOT}" \
-        SAKURAMEDIA_FILE_LOG=1 \
         SAKURAMEDIA_MANAGED_RESTART=1 \
         "${SETPRIV_BIN}" \
         --reuid="${PUID:-1000}" \
@@ -128,12 +131,26 @@ start_server() {
         --workers 1 \
         --host 0.0.0.0 \
         --port 8000 \
-        --log-config "${APP_ROOT}/src/api/uvicorn_config.json" &
+        --log-config "${APP_ROOT}/src/api/uvicorn_config.json" >&3 2>&1 3>&- &
     SERVER_PID=$!
 }
 
 run_server_loop() {
     cd "${APP_ROOT}"
+    local log_fifo_dir log_fifo
+    log_fifo_dir="$(mktemp -d)"
+    log_fifo="${log_fifo_dir}/app.log.fifo"
+    mkfifo "${log_fifo}"
+    # 整个服务进程的 stdout/stderr 经 FIFO 交给低内存 C 轮转器写 /data/logs/app.log 并镜像到 stdout。
+    "${SETPRIV_BIN}" \
+        --reuid="${PUID:-1000}" \
+        --regid="${PGID:-1000}" \
+        --clear-groups \
+        "${LOG_ROTATOR_BIN}" "${DATA_ROOT}/logs/app.log" "${LOG_MAX_BYTES}" "${LOG_BACKUP_COUNT}" < "${log_fifo}" &
+    LOG_ROTATOR_PID=$!
+    exec 3> "${log_fifo}"
+    rm -rf "${log_fifo_dir}"
+
     trap request_stop TERM INT
     while [ "${STOP_REQUESTED}" -eq 0 ]; do
         start_server
@@ -150,10 +167,16 @@ run_server_loop() {
         SERVER_PID=""
         # 正常退出视为「立即生效」触发的自重启；异常崩溃短暂退避后再拉起。
         if [ "${status}" -ne 0 ]; then
-            echo "Server exited with status ${status}, restarting in 1s..." >&2
+            echo "Server exited with status ${status}, restarting in 1s..." >&3
             sleep 1 || true
         fi
     done
+
+    exec 3>&-
+    if [ -n "${LOG_ROTATOR_PID}" ]; then
+        wait "${LOG_ROTATOR_PID}" 2>/dev/null || true
+        LOG_ROTATOR_PID=""
+    fi
 }
 
 if [ "${1:-}" = "start" ]; then

@@ -14,6 +14,8 @@ RUN pip install --no-cache-dir nuitka==4.3.5
 WORKDIR /build
 COPY src /build/src
 COPY docker/backend/gen_migration_manifest.py /opt/gen_migration_manifest.py
+COPY docker/backend/log_rotator.c /opt/log_rotator.c
+RUN gcc -O2 -Wall -Wextra -Werror -o /build/log-rotator /opt/log_rotator.c
 RUN python /opt/gen_migration_manifest.py \
         /build/src/start/migrations/versions \
         /build/src/start/migrations/versions.json
@@ -116,7 +118,8 @@ RUN find /usr/local/lib/python3.10/site-packages \
 # 说明：wheel 里的 .so 已由上游 strip 过，runtime 也没有 binutils；这里不再做 strip。
 
 COPY docker/backend/docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh \
+COPY --from=nuitka /build/log-rotator /usr/local/bin/log-rotator
+RUN chmod +x /docker-entrypoint.sh /usr/local/bin/log-rotator \
     && groupadd --system app \
     && useradd --create-home --shell /bin/bash --gid app app
 # GFriends 构建期 seed：位于 /app 下，不会被 /data 运行时卷遮蔽。

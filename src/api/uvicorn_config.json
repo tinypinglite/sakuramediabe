@@ -4,7 +4,7 @@
   "formatters": {
     "default": {
       "()": "uvicorn.logging.DefaultFormatter",
-      "fmt": "%(levelprefix)s %(message)s",
+      "fmt": "%(asctime)s - %(levelprefix)s %(message)s",
       "use_colors": null
     },
     "access": {
