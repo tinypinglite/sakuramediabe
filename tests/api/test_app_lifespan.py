@@ -40,13 +40,15 @@ def _run_lifespan_with_embedded_scheduler(monkeypatch, *, enabled: bool):
     monkeypatch.setattr(
         "src.api.app.bootstrap_plugins", lambda: calls.append("bootstrap_plugins")
     )
-    monkeypatch.setattr("src.start.aps.BackgroundScheduler", FakeScheduler)
-    monkeypatch.setattr("src.start.aps.TaskWorker", FakeWorker)
+    monkeypatch.setattr("src.scheduler.runtime.BackgroundScheduler", FakeScheduler)
+    monkeypatch.setattr("src.scheduler.runtime.TaskWorker", FakeWorker)
     monkeypatch.setattr(
-        "src.start.aps._bootstrap_gfriends_filetree_refresh", lambda scheduler: None
+        "src.scheduler.runtime._bootstrap_gfriends_filetree_refresh",
+        lambda scheduler: None,
     )
     monkeypatch.setattr(
-        "src.start.aps._bootstrap_movie_similarity_index", lambda scheduler: None
+        "src.scheduler.runtime._bootstrap_movie_similarity_index",
+        lambda scheduler: None,
     )
 
     with TestClient(create_app()):

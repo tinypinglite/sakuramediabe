@@ -77,7 +77,7 @@ from src.common.runtime_identity import BOOT_ID
 from src.config.config import ensure_runtime_config, settings
 from src.model.base import ensure_database_ready
 from src.scheduler.registry import bootstrap_plugins
-from src.start.aps import start_embedded_scheduler, stop_embedded_scheduler
+from src.scheduler.runtime import start_embedded_scheduler, stop_embedded_scheduler
 
 
 def _create_lifespan():

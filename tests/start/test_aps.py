@@ -224,8 +224,8 @@ def test_build_scheduler_registers_all_jobs(monkeypatch):
     from src.service.system import telemetry_service
 
     monkeypatch.delenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, raising=False)
-    monkeypatch.setattr("src.start.aps.get_runtime_timezone", lambda: ZoneInfo("Asia/Shanghai"))
-    monkeypatch.setattr("src.start.aps.get_runtime_timezone_name", lambda: "Asia/Shanghai")
+    monkeypatch.setattr("src.scheduler.runtime.get_runtime_timezone", lambda: ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr("src.scheduler.runtime.get_runtime_timezone_name", lambda: "Asia/Shanghai")
     monkeypatch.setattr("src.start.aps.settings.scheduler.subscribed_movie_auto_download_cron", "30 2 * * *")
     monkeypatch.setattr("src.start.aps.settings.scheduler.actor_subscription_sync_cron", "0 2 * * *")
     monkeypatch.setattr("src.start.aps.settings.scheduler.movie_stats_sync_cron", "0 5 * * *")
@@ -319,7 +319,7 @@ def test_similarity_bootstrap_enqueues_startup_run_and_worker_executes_handler(
         "movie_similarity_recompute",
         fake_def,
     )
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
         scheduler,
@@ -366,7 +366,7 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
         calls.append(force)
         return {"entries": 1}
 
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     monkeypatch.setattr(
         "src.start.aps.settings.metadata.gfriends_filetree_cache_path",
         str(tmp_path / "missing-gfriends-filetree.json"),
@@ -428,7 +428,7 @@ def test_bootstrap_recovers_expired_running_blocker_and_executes_replacement(
             update={"handler": lambda _reporter, _params: calls.append("handler") or {}}
         ),
     )
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     stale = task_queue_service.enqueue(
         task_key=job_def.task_key,
         trigger_type="startup",
@@ -491,7 +491,7 @@ def test_bootstrap_guard_does_not_duplicate_healthy_running_blocker(
     from src.model import BackgroundTaskRun, SystemNotification
     from src.service.system import task_queue_service
 
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     task_key = "movie_similarity_recompute"
     healthy = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
     task_queue_service.claim_next(lease_seconds=3600)
@@ -535,7 +535,7 @@ def test_bootstrap_pending_blocker_executes_once_and_completed_guard_stops(
             update={"handler": lambda _reporter, _params: calls.append("handler") or {}}
         ),
     )
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     pending = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
     scheduler = build_scheduler()
     _schedule_bootstrap_job(
@@ -590,7 +590,7 @@ def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(
             update={"handler": lambda _reporter, _params: calls.append("handler") or {}}
         ),
     )
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     interrupted = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
     task_queue_service.claim_next(lease_seconds=3600)
     scheduler = build_scheduler()
@@ -640,7 +640,7 @@ def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
     from src.service.system.activity import task_runs
     from src.service.system.task_queue_service import LEASE_EXPIRED_ERROR_MESSAGE
 
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     task_key = "movie_similarity_recompute"
     running = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
     task_queue_service.claim_next(lease_seconds=3600)
@@ -699,9 +699,9 @@ def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
             if attempts["count"] == 1:
                 raise RuntimeError("database unavailable")
 
-        monkeypatch.setattr("src.start.aps.ensure_database_ready", flaky_database_ready)
+        monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", flaky_database_ready)
     else:
-        monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+        monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
 
     if failure_point == "enqueue":
         original_enqueue = task_queue_service.enqueue
@@ -788,7 +788,7 @@ def test_run_job_manual_returns_pending_task_run(test_db):
 def test_run_job_scheduled_delegates_to_enqueue(monkeypatch):
     captured = []
     marker = object()
-    monkeypatch.setattr("src.start.aps.ensure_database_ready", lambda: None)
+    monkeypatch.setattr("src.service.system.job_service.ensure_database_ready", lambda: None)
     monkeypatch.setattr(
         "src.service.system.job_service.enqueue_scheduled_job",
         lambda job_def: captured.append(job_def.task_key) or marker,
