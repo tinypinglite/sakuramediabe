@@ -195,6 +195,8 @@ class PluginMediaSnapshot:
     duration_seconds: int
     valid: bool
     video_info: Mapping[str, Any] | None = None
+    # 产出这条媒体的下载任务；手工导入或非下载来源的媒体为 None。
+    download_task_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,8 @@ class PluginDownloadTarget:
     library_id: int
     library_name: str
     provider_key: str
+    # 该下载器支持的来源类型（ed2k / magnet / torrent 等），由 provider 声明。
+    supported_source_kinds: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -241,6 +245,20 @@ class PluginDownloadResult:
 
     task_id: int
     created: bool
+
+
+@dataclass(frozen=True)
+class PluginDownloadTask:
+    """插件可见的下载任务状态快照。
+
+    ``is_active`` 已在宿主侧算好（在跑，或已完成但导入还没结束），插件不需要
+    认识导入状态枚举。
+    """
+
+    task_id: int
+    movie_number: str
+    state: str
+    is_active: bool
 
 
 @dataclass(frozen=True)

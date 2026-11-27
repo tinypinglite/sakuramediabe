@@ -32,6 +32,7 @@ _PUBLIC_EXPORTS = {
     "PluginDownloadCandidate": "src.plugins.types",
     "PluginDownloadResult": "src.plugins.types",
     "PluginDownloadTarget": "src.plugins.types",
+    "PluginDownloadTask": "src.plugins.types",
     "PluginBrowseEntry": "src.plugins.types",
     "PluginBrowsePage": "src.plugins.types",
     "PluginCollection": "src.plugins.types",
@@ -48,6 +49,10 @@ _PUBLIC_EXPORTS = {
     "PluginVideoSnapshot": "src.plugins.types",
     "TagSnapshot": "src.plugins.types",
     "PluginRegistration": "src.plugins.contracts",
+    "ProviderOperationError": "src.plugins.provider_protocol",
+    # 番号归一化：插件自己实现容易与宿主查库语义漂移，正式导出。
+    "normalize_movie_number": "src.common.movie_numbers",
+    "parse_movie_number_from_text": "src.common.movie_numbers",
     "PluginExtension": "src.plugins.contracts",
     "PluginContext": "src.plugins.context",
     "PluginRankingBoard": "src.plugins.extensions.ranking",
@@ -79,6 +84,7 @@ __all__ = [
     "PluginDownloadCandidate",
     "PluginDownloadResult",
     "PluginDownloadTarget",
+    "PluginDownloadTask",
     "PluginExtension",
     "PluginImportBatch",
     "PluginImportStatus",
@@ -102,7 +108,10 @@ __all__ = [
     "PluginSubscriptionStatusCounts",
     "PluginVideoPage",
     "PluginVideoSnapshot",
+    "ProviderOperationError",
     "TagSnapshot",
+    "normalize_movie_number",
+    "parse_movie_number_from_text",
 ]
 
 

@@ -4,7 +4,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from src.model import Media, MediaLibrary, Movie
+from src.api.exception.errors import ApiError
+from src.model import Media, MediaLibrary, MediaMediaTag, MediaTag, Movie
 from src.plugins import PluginContext, PluginMediaPresence, PluginMediaSnapshot
 
 
@@ -113,3 +114,37 @@ def test_presence_for_movies_distinguishes_any_and_playable_media_by_library(
     )
     assert all_libraries[first.id].has_playable is True
     assert len(all_libraries[first.id].items) == 2
+
+
+def test_tags_for_movies_covers_every_requested_movie(test_db, tmp_path):
+    tagged = _movie("ABC-011")
+    plain = _movie("ABC-012")
+    library = MediaLibrary.create(name="主媒体库", provider_key="local", provider_config={})
+    media = Media.create(movie=tagged, library=library, file_name="ABC-011.mp4")
+    Media.create(movie=plain, library=library, file_name="ABC-012.mp4")
+    MediaMediaTag.create(media=media, tag=MediaTag.create(name="LTX破解"))
+    MediaMediaTag.create(media=media, tag=MediaTag.create(name="4K"))
+
+    tags = PluginContext("media_demo", {}, tmp_path).media.tags_for_movies(
+        [tagged.id, plain.id]
+    )
+
+    assert tags[tagged.id] == ("4K", "LTX破解")
+    assert tags[plain.id] == ()
+
+
+def test_add_tag_is_idempotent_and_rejects_unknown_tag(test_db, tmp_path):
+    movie = _movie("ABC-013")
+    library = MediaLibrary.create(name="媒体库", provider_key="local", provider_config={})
+    media = Media.create(movie=movie, library=library, file_name="ABC-013.mp4")
+    MediaTag.create(name="LTX破解")
+    api = PluginContext("media_demo", {}, tmp_path).media
+
+    assert api.add_tag([media.id], "LTX破解") == 1
+    assert api.add_tag([media.id], "LTX破解") == 0
+
+    with pytest.raises(ApiError) as error:
+        api.add_tag([media.id], "不存在的标签")
+
+    assert error.value.code == "plugin_media_tag_not_found"
+    assert Media.get_by_id(media.id).is_media_tags_manually_managed is False

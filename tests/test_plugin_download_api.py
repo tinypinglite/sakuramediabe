@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from src.api.exception.errors import ApiError
-from src.model import DownloadClient, MediaLibrary
+from src.model import DownloadClient, DownloadTask, MediaLibrary
 from src.plugins import (
     PluginContext,
     PluginDownloadCandidate,
     PluginDownloadResult,
     PluginDownloadTarget,
+    PluginDownloadTask,
 )
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.schema.transfers.downloads import DownloadCandidateResource
@@ -60,6 +61,7 @@ def test_search_candidates_are_bound_to_requested_client(test_db, tmp_path, monk
         library_id=client.library_id,
         library_name=client.library.name,
         provider_key="local",
+        supported_source_kinds=(),
     )
 
     candidates = downloads.search_candidates(
@@ -329,3 +331,103 @@ def test_search_rejects_host_target_mismatch(test_db, tmp_path, monkeypatch):
             movie_number="ABC-001", download_client_id=first.id,
         )
     assert caught.value.code == "plugin_download_candidate_target_mismatch"
+
+
+def test_submit_source_creates_manual_download(test_db, tmp_path, monkeypatch):
+    client = _client()
+    captured = {}
+
+    def fake_create_manual_request(self, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
+
+    monkeypatch.setattr(
+        DownloadRequestService,
+        "create_manual_request",
+        fake_create_manual_request,
+    )
+
+    result = PluginContext("download_demo", {}, tmp_path).downloads.submit_source(
+        movie_number="ABC-001",
+        source_uri="ed2k://|file|ABC-001.mkv|1024|ABCDEF|/",
+        source_kind="ed2k",
+        download_client_id=client.id,
+        display_name="ABC-001 破解版",
+    )
+
+    assert result == PluginDownloadResult(task_id=42, created=True)
+    assert captured["movie_number"] == "ABC-001"
+    assert captured["source_kind"] == "ed2k"
+    assert captured["display_name"] == "ABC-001 破解版"
+
+
+def test_submit_source_reuses_active_task_without_submitting(
+    test_db, tmp_path, monkeypatch
+):
+    client = _client()
+    task = DownloadTask.create(
+        client=client,
+        remote_id="remote-1",
+        name="ABC-002",
+        state="downloading",
+        progress=0,
+        import_status="pending",
+        movie="ABC-002",
+    )
+    submitted = []
+    monkeypatch.setattr(
+        DownloadRequestService,
+        "create_manual_request",
+        lambda self, **kwargs: submitted.append(kwargs),
+    )
+
+    result = PluginContext("download_demo", {}, tmp_path).downloads.submit_source(
+        movie_number="abc-002",
+        source_uri="magnet:?xt=urn:btih:ABCDEF",
+        source_kind="magnet",
+        download_client_id=client.id,
+    )
+
+    assert result == PluginDownloadResult(task_id=task.id, created=False)
+    assert submitted == []
+
+
+def test_list_tasks_reports_active_state(test_db, tmp_path):
+    client = _client()
+    active = DownloadTask.create(
+        client=client,
+        remote_id="remote-active",
+        name="ABC-003",
+        state="queued",
+        progress=0,
+        import_status="pending",
+        movie="ABC-003",
+    )
+    finished = DownloadTask.create(
+        client=client,
+        remote_id="remote-done",
+        name="ABC-004",
+        state="completed",
+        progress=100,
+        import_status="succeeded",
+        movie="ABC-004",
+    )
+
+    tasks = PluginContext("download_demo", {}, tmp_path).downloads.list_tasks(
+        ["abc-003", "ABC-004", "ABC-999"]
+    )
+
+    assert tasks == (
+        PluginDownloadTask(
+            task_id=active.id,
+            movie_number="ABC-003",
+            state="queued",
+            is_active=True,
+        ),
+        PluginDownloadTask(
+            task_id=finished.id,
+            movie_number="ABC-004",
+            state="completed",
+            is_active=False,
+        ),
+    )

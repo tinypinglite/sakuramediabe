@@ -125,6 +125,7 @@ class PluginMediaSnapshot:
     duration_seconds: int
     valid: bool
     video_info: Mapping[str, Any] | None = ...
+    download_task_id: int | None = ...
 
 @dataclass(frozen=True)
 class PluginMediaPresence:
@@ -139,6 +140,7 @@ class PluginDownloadTarget:
     library_id: int
     library_name: str
     provider_key: str
+    supported_source_kinds: tuple[str, ...] = ...
 
 @dataclass(frozen=True)
 class PluginDownloadCandidate:
@@ -159,6 +161,13 @@ class PluginDownloadCandidate:
 class PluginDownloadResult:
     task_id: int
     created: bool
+
+@dataclass(frozen=True)
+class PluginDownloadTask:
+    task_id: int
+    movie_number: str
+    state: str
+    is_active: bool
 
 @dataclass(frozen=True)
 class PluginLibrary:

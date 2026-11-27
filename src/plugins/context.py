@@ -26,6 +26,7 @@ from src.plugins.types import (
     PluginDownloadCandidate,
     PluginDownloadResult,
     PluginDownloadTarget,
+    PluginDownloadTask,
     PluginImportBatch,
     PluginImportStatus,
     PluginLibrary,
@@ -520,6 +521,7 @@ class MediaApi:
             duration_seconds=media.duration_seconds,
             valid=media.valid,
             video_info=video_info,
+            download_task_id=media.download_task_id,
         )
 
     def list_for_movie(
@@ -610,6 +612,71 @@ class MediaApi:
             for movie_id, items in items_by_movie_id.items()
         })
 
+    def tags_for_movies(
+        self,
+        movie_ids: Collection[int],
+    ) -> Mapping[int, tuple[str, ...]]:
+        """批量读影片全部媒体上的标签名；每部请求的影片都给一条（没有标签就是空元组）。"""
+        from src.model import Media, MediaMediaTag, MediaTag, Movie
+
+        tags_by_movie: dict[int, set[str]] = {movie_id: set() for movie_id in movie_ids}
+        if not tags_by_movie:
+            return MappingProxyType({})
+
+        rows = (
+            MediaTag.select(Movie.id, MediaTag.name)
+            .join(MediaMediaTag, on=(MediaMediaTag.tag == MediaTag.id))
+            .join(Media, on=(MediaMediaTag.media == Media.id))
+            .join(Movie, on=(Media.movie == Movie.movie_number))
+            .where(Movie.id.in_(tuple(tags_by_movie)))
+            .distinct()
+            .tuples()
+        )
+        for movie_id, tag_name in rows:
+            tags_by_movie[movie_id].add(tag_name)
+        return MappingProxyType(
+            {movie_id: tuple(sorted(names)) for movie_id, names in tags_by_movie.items()}
+        )
+
+    def add_tag(self, media_ids: Collection[int], tag_name: str) -> int:
+        """给一批媒体打上已存在的媒体标签，返回这次新增了几条。
+
+        标签不存在就报错（不自动创建）；已经打过的媒体跳过。
+        """
+        from src.api.exception.errors import ApiError
+        from src.model import Media, MediaMediaTag, MediaTag, get_database
+        from src.service.playback.operation_locks import (
+            MEDIA_LOCK,
+            MediaOperationBusy,
+            media_operation_lock,
+        )
+
+        if not media_ids:
+            return 0
+        tag = MediaTag.get_or_none(MediaTag.name == tag_name.strip())
+        if tag is None:
+            raise ApiError(
+                422,
+                "plugin_media_tag_not_found",
+                "媒体标签不存在",
+                {"tag_name": tag_name},
+            )
+
+        media_id_list = [
+            row.id
+            for row in Media.select(Media.id).where(Media.id.in_(tuple(media_ids)))
+        ]
+        added = 0
+        for media_id in media_id_list:
+            try:
+                with media_operation_lock(MEDIA_LOCK, media_id), get_database().atomic():
+                    _, created = MediaMediaTag.get_or_create(media=media_id, tag=tag.id)
+                    if created:
+                        added += 1
+            except MediaOperationBusy:
+                continue
+        return added
+
 
 class PluginDownloadService:
     """``context.downloads``：按目标下载器调用宿主搜索与提交链路。"""
@@ -621,12 +688,21 @@ class PluginDownloadService:
 
     @staticmethod
     def _to_target(client) -> PluginDownloadTarget:
+        from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
+
         return PluginDownloadTarget(
             download_client_id=client.id,
             download_client_name=client.name,
             library_id=client.library_id,
             library_name=client.library.name,
             provider_key=client.library.provider_key,
+            supported_source_kinds=tuple(
+                sorted(
+                    MEDIA_PROVIDER_REGISTRY.supported_source_kinds(
+                        client.library.provider_key
+                    )
+                )
+            ),
         )
 
     @classmethod
@@ -817,6 +893,83 @@ class PluginDownloadService:
             display_name=normalized_title,
         )
         return PluginDownloadResult(task_id=response.task.id, created=response.created)
+
+    def submit_source(
+        self,
+        *,
+        movie_number: str,
+        source_uri: str,
+        source_kind: str,
+        download_client_id: int,
+        display_name: str | None = None,
+    ) -> PluginDownloadResult:
+        """把插件拿到的 ed2k / 磁力外链提交成下载任务；已有活跃任务就直接返回它。"""
+        from src.api.exception.errors import ApiError
+        from src.service.transfers.downloads.request_service import (
+            DownloadRequestService,
+        )
+
+        active_task_id = self._active_task_id(movie_number)
+        if active_task_id is not None:
+            return PluginDownloadResult(task_id=active_task_id, created=False)
+
+        try:
+            response = DownloadRequestService().create_manual_request(
+                client_id=download_client_id,
+                media_kind="jav",
+                source_uri=source_uri,
+                source_kind=source_kind,
+                movie_number=movie_number,
+                display_name=display_name,
+            )
+        except ApiError as error:
+            if error.code == "download_task_already_imported":
+                details = error.details or {}
+                if details.get("task_id") is not None:
+                    return PluginDownloadResult(
+                        task_id=int(details["task_id"]), created=False
+                    )
+            raise
+        return PluginDownloadResult(task_id=response.task.id, created=response.created)
+
+    def _active_task_id(self, movie_number: str) -> int | None:
+        active_ids = [
+            task.task_id for task in self.list_tasks([movie_number]) if task.is_active
+        ]
+        return active_ids[-1] if active_ids else None
+
+    def list_tasks(
+        self,
+        movie_numbers: Collection[str],
+    ) -> tuple[PluginDownloadTask, ...]:
+        """按番号批量读下载任务；is_active 表示在跑，或者已完成但导入还没结束。"""
+        from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
+        from src.common.movie_numbers import normalize_movie_number
+        from src.model import DownloadTask
+
+        numbers = {normalize_movie_number(str(value)) for value in movie_numbers}
+        if not numbers:
+            return ()
+
+        tasks = []
+        for task in (
+            DownloadTask.select()
+            .where(DownloadTask.movie.in_(tuple(numbers)))
+            .order_by(DownloadTask.id)
+        ):
+            is_active = task.state in ("queued", "downloading") or (
+                task.state == "completed"
+                and task.import_status in UNFINISHED_IMPORT_STATUSES
+            )
+            tasks.append(
+                PluginDownloadTask(
+                    task_id=task.id,
+                    movie_number=str(task.movie),
+                    state=str(task.state),
+                    is_active=is_active,
+                )
+            )
+        return tuple(tasks)
 
 
 class SubscriptionApi:
