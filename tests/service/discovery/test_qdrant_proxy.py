@@ -31,6 +31,7 @@ def test_thumbnail_store_disables_environment_proxy(monkeypatch):
         "api_key": "secret",
         "timeout": 7,
         "trust_env": False,
+        "check_compatibility": False,
     }
 
 
@@ -52,6 +53,7 @@ def test_movie_similarity_store_disables_environment_proxy(monkeypatch):
         "api_key": "secret",
         "timeout": qdrant_base.CLIENT_TIMEOUT_SECONDS,
         "trust_env": False,
+        "check_compatibility": False,
     }
 
 

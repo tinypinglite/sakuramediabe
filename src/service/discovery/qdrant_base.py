@@ -83,6 +83,8 @@ class QdrantConnection:
             api_key=(self.api_key or None),
             timeout=timeout_seconds,
             trust_env=False,
+            # 新版 SDK 需同时兼容未升级的 Qdrant v1.12.x 服务端，关闭跨次版本告警。
+            check_compatibility=False,
         )
 
     def get_client(self):
