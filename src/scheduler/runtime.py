@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,14 +17,12 @@ from src.common.runtime_time import (
     get_runtime_timezone,
     get_runtime_timezone_name,
     runtime_now,
-    utc_now_for_db,
 )
 from src.config.config import settings
 from src.config.optional_services import (
     job_disabled_reason,
     movie_similarity_enabled,
 )
-from src.model import BackgroundTaskRun
 from src.model.base import ensure_database_ready
 from src.scheduler.registry import (
     JOB_REGISTRY,
@@ -40,128 +37,6 @@ from src.service.system.job_service import (
     resolve_job_cron_expr,
 )
 from src.service.system.language_service import task_language_scope
-from src.service.system.task_queue_service import (
-    BOOTSTRAP_QUEUE_TASK_KEYS,
-    DEFAULT_LEASE_SECONDS,
-    FAILURE_CODE_QUEUE_LEASE_EXPIRED,
-    INTERNAL_FAILURE_CODE_KEY,
-    TaskQueueConflictError,
-)
-
-BOOTSTRAP_RETRY_GRACE_SECONDS = 1
-BOOTSTRAP_ERROR_RETRY_SECONDS = 5
-
-
-class _BootstrapJobRunner:
-    """把一次性启动引导任务的入队、租约守卫与短重试逻辑平铺成可追踪状态机。"""
-
-    def __init__(
-        self,
-        scheduler: BaseScheduler,
-        job_def,
-        *,
-        job_id: str,
-        params: dict[str, Any] | None = None,
-    ) -> None:
-        self.scheduler = scheduler
-        self.job_def = job_def
-        self.job_id = job_id
-        self.retry_job_id = f"{job_id}_completion_guard"
-        self.params = params
-
-    def _remove_completion_guard(self) -> None:
-        if self.scheduler.get_job(self.retry_job_id) is not None:
-            self.scheduler.remove_job(self.retry_job_id)
-
-    def _schedule_retry_at(self, delay_seconds: float, blocking_task_run_id: int | None) -> None:
-        self._remove_completion_guard()
-        self.scheduler.add_job(
-            self.run,
-            args=[blocking_task_run_id],
-            trigger="date",
-            run_date=runtime_now() + timedelta(seconds=delay_seconds),
-            id=self.retry_job_id,
-            replace_existing=True,
-            misfire_grace_time=None,
-        )
-
-    def _schedule_completion_guard(self, task_run: BackgroundTaskRun) -> None:
-        current_db_time = utc_now_for_db()
-        if task_run.state == "running" and task_run.lease_expires_at is not None:
-            target_db_time = task_run.lease_expires_at + timedelta(
-                seconds=BOOTSTRAP_RETRY_GRACE_SECONDS
-            )
-        else:
-            target_db_time = current_db_time + timedelta(
-                seconds=DEFAULT_LEASE_SECONDS + BOOTSTRAP_RETRY_GRACE_SECONDS
-            )
-        delay_seconds = max(
-            (target_db_time - current_db_time).total_seconds(),
-            BOOTSTRAP_RETRY_GRACE_SECONDS,
-        )
-        self._schedule_retry_at(delay_seconds, task_run.id)
-
-    def _enqueue(self) -> None:
-        try:
-            with task_language_scope():
-                task_run = task_queue_service.enqueue(
-                    task_key=self.job_def.task_key,
-                    task_name=resolve_job_task_name(self.job_def),
-                    trigger_type="startup",
-                    params=self.params,
-                    conflict="raise",
-                )
-        except TaskQueueConflictError as exc:
-            if exc.blocking_task_run_id is None:
-                self._schedule_retry_at(BOOTSTRAP_ERROR_RETRY_SECONDS, None)
-                return
-            self._follow_blocker(exc.blocking_task_run_id)
-            return
-        if task_run is not None:
-            self._schedule_completion_guard(task_run)
-
-    def _follow_blocker(self, blocking_task_run_id: int) -> None:
-        blocker = task_queue_service.settle_bootstrap_blocker(
-            task_key=self.job_def.task_key,
-            task_run_id=blocking_task_run_id,
-        )
-        if blocker is None:
-            self._enqueue()
-            return
-        if blocker.state == "completed":
-            self._remove_completion_guard()
-            return
-        if blocker.state == "failed":
-            failure_code = (blocker.result_summary or {}).get(INTERNAL_FAILURE_CODE_KEY)
-            if (
-                blocker.trigger_type == "startup"
-                and failure_code != FAILURE_CODE_QUEUE_LEASE_EXPIRED
-            ):
-                # 业务失败保持原有单次执行语义；完成守卫只补偿进程/租约中断。
-                self._remove_completion_guard()
-                return
-            self._enqueue()
-            return
-        if blocker.state in {"pending", "running"}:
-            self._schedule_completion_guard(blocker)
-            return
-        self._enqueue()
-
-    def run(self, blocking_task_run_id: int | None = None) -> None:
-        try:
-            ensure_database_ready()
-            if blocking_task_run_id is None:
-                self._enqueue()
-            else:
-                self._follow_blocker(blocking_task_run_id)
-        except Exception:
-            logger.exception("Bootstrap job enqueue failed job_key={}", self.job_def.task_key)
-            try:
-                self._schedule_retry_at(BOOTSTRAP_ERROR_RETRY_SECONDS, blocking_task_run_id)
-            except Exception:
-                logger.exception(
-                    "Bootstrap job retry scheduling failed job_key={}", self.job_def.task_key
-                )
 
 
 def _schedule_bootstrap_job(
@@ -171,16 +46,28 @@ def _schedule_bootstrap_job(
     job_id: str,
     params: dict[str, Any] | None = None,
 ) -> None:
-    """把一次性引导任务挂成立刻入队的 date job。"""
-    if job_key not in BOOTSTRAP_QUEUE_TASK_KEYS:
-        raise ValueError(f"unsupported_bootstrap_task_key: {job_key}")
+    """把一次性引导任务挂成立刻入队的 date job；同 key 已有活跃任务时按 skip 忽略。"""
     job_def = JOB_REGISTRY_BY_KEY.get(job_key)
     if job_def is None:
         logger.warning("引导任务未在注册表中，跳过 job_key={}", job_key)
         return
-    runner = _BootstrapJobRunner(scheduler, job_def, job_id=job_id, params=params)
+
+    def _enqueue_bootstrap() -> None:
+        try:
+            ensure_database_ready()
+            with task_language_scope():
+                task_queue_service.enqueue(
+                    task_key=job_def.task_key,
+                    task_name=resolve_job_task_name(job_def),
+                    trigger_type="startup",
+                    params=params,
+                    conflict="skip",
+                )
+        except Exception:
+            logger.exception("Bootstrap job enqueue failed job_key={}", job_def.task_key)
+
     scheduler.add_job(
-        runner.run,
+        _enqueue_bootstrap,
         trigger="date",
         id=job_id,
         replace_existing=True,
@@ -271,11 +158,12 @@ def build_scheduler(
 def prepare_scheduler_runtime(
     scheduler_cls: type[BaseScheduler],
 ) -> tuple[BaseScheduler, TaskWorker]:
+    # 先启动 worker 回收旧进程遗留的 running 行，再挂引导任务，避免被历史残留阻塞。
+    worker = TaskWorker()
+    worker.start()
     scheduler = build_scheduler(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
-    worker = TaskWorker()
-    worker.start()
     cron_info = " ".join(
         f"{get_job_cron_setting(j)}={resolve_job_cron_expr(j)}"
         for j in JOB_REGISTRY

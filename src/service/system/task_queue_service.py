@@ -30,25 +30,23 @@ from src.service.system.activity import task_runs
 QUEUE_MUTEX_PREFIX = "aps:"
 DEFAULT_LEASE_SECONDS = 300
 LEASE_EXPIRED_ERROR_MESSAGE = "任务租约过期，执行进程已中断，任务按失败回收"
-BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE = "启动引导任务租约过期，已回收并重新入队"
 INTERRUPTED_ERROR_MESSAGE = "任务执行进程重启，执行已中断"
-INTERNAL_FAILURE_CODE_KEY = "_failure_code"
-FAILURE_CODE_QUEUE_LEASE_EXPIRED = "queue_lease_expired"
-BOOTSTRAP_QUEUE_TASK_KEYS = frozenset(
-    {
-        "gfriends_filetree_refresh",
-        "movie_similarity_recompute",
-    }
-)
 
 
 class TaskQueueConflictError(RuntimeError):
     """入队冲突：同 task_key 已有 pending/running 行持有 mutex。"""
 
-    def __init__(self, task_key: str, blocking_task_run_id: int | None):
+    def __init__(
+        self,
+        task_key: str,
+        blocking_task_run_id: int | None,
+        *,
+        blocking_task_run: BackgroundTaskRun | None = None,
+    ):
         super().__init__(f"task_queue_conflict task_key={task_key}")
         self.task_key = task_key
         self.blocking_task_run_id = blocking_task_run_id
+        self.blocking_task_run = blocking_task_run
 
 
 def build_mutex_key(task_key: str) -> str:
@@ -64,7 +62,7 @@ def enqueue(
     conflict: str = "skip",
 ) -> BackgroundTaskRun | None:
     """入队一次执行。conflict="skip" 返回 None（scheduled 的 coalesce 语义），
-    conflict="raise" 抛 TaskQueueConflictError 并带上阻塞方 run id（manual 用）。"""
+    conflict="raise" 抛 TaskQueueConflictError 并带上阻塞方 run（manual 用）。"""
     if conflict not in ("skip", "raise"):
         raise ValueError(f"unsupported_conflict_policy: {conflict}")
     mutex_key = build_mutex_key(task_key)
@@ -82,54 +80,10 @@ def enqueue(
             return None
         blocking = task_runs.find_task_run_by_mutex_key(mutex_key)
         raise TaskQueueConflictError(
-            task_key, blocking.id if blocking is not None else None
+            task_key,
+            blocking.id if blocking is not None else None,
+            blocking_task_run=blocking,
         ) from None
-
-
-def settle_bootstrap_blocker(
-    *,
-    task_key: str,
-    task_run_id: int,
-) -> BackgroundTaskRun | None:
-    """锁定并收敛 bootstrap 冲突行，只回收两个内建引导任务的过期租约。
-
-    返回锁内最新快照；行不存在或已不属于目标 task_key 时返回 None。过期判断与
-    失败终态写入位于同一 PostgreSQL 行锁事务，避免先扫 lease、后强制回收时误伤
-    已续租任务的 TOCTOU 窗口。
-    """
-    if task_key not in BOOTSTRAP_QUEUE_TASK_KEYS:
-        raise ValueError(f"unsupported_bootstrap_task_key: {task_key}")
-
-    current = utc_now_for_db()
-    with get_database().atomic():
-        task_run = (
-            BackgroundTaskRun.select()
-            .where(
-                BackgroundTaskRun.id == task_run_id,
-                BackgroundTaskRun.task_key == task_key,
-            )
-            .for_update()
-            .first()
-        )
-        if task_run is None:
-            return None
-        if (
-            task_run.state == "running"
-            and task_run.lease_expires_at is not None
-            and task_run.lease_expires_at < current
-        ):
-            # 已持有行锁，直接在锁内完成失败收口。
-            task_runs.fail_locked_task_run(
-                task_run,
-                error_message=translate(
-                    "system.queue.bootstrap_lease_expired",
-                    default=BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
-                ),
-                result_summary={
-                    INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
-                },
-            )
-        return task_run
 
 
 def claim_next(
@@ -271,12 +225,6 @@ def recover_expired_leases(
             .for_update("FOR UPDATE SKIP LOCKED")
         )
         for task_run in candidates:
-            if task_runs.fail_locked_task_run(
-                task_run,
-                error_message=message,
-                result_summary={
-                    INTERNAL_FAILURE_CODE_KEY: FAILURE_CODE_QUEUE_LEASE_EXPIRED
-                },
-            ):
+            if task_runs.fail_locked_task_run(task_run, error_message=message):
                 recovered.append(task_run)
     return recovered

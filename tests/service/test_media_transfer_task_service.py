@@ -17,7 +17,6 @@ from src.model import (
     Movie,
     Subtitle,
     VideoItem,
-    get_database,
 )
 from src.plugins.provider_protocol import (
     MediaTransferSourceInfo,
@@ -525,38 +524,6 @@ def test_crash_after_unlink_is_only_reconciled_never_retried(move):
     assert move.target.staged == move.target.finalized == 1 and move.target.aborted == 0
 
 
-def test_configuration_changed_while_pending_prevents_stage(move):
-    run = enqueue(move)
-    move.source_lib.name = "renamed"
-    move.source_lib.save()
-    with pytest.raises(RuntimeError):
-        execute(run)
-    assert move.target.staged == 0
-    assert (
-        BackgroundTaskRun.get_by_id(run.id).result_summary["reason_code"]
-        == "library_changed"
-    )
-
-
-def test_task_lease_loss_during_stage_prevents_switch_and_cleanup(move):
-    run = enqueue(move)
-    stage = move.target.stage_transfer
-
-    def expire(**kwargs):
-        result = stage(**kwargs)
-        BackgroundTaskRun.update(state="failed", mutex_key=None).where(
-            BackgroundTaskRun.id == run.id
-        ).execute()
-        return result
-
-    move.target.stage_transfer = expire
-    with pytest.raises(RuntimeError):
-        execute(run)
-    assert not move.source.cleaned
-    assert Media.get_by_id(move.media.id).library_id == move.source_lib.id
-    assert move.target.aborted == 0
-
-
 def test_enqueue_requires_cleanup_capability(move):
     move.source.cleanup_transfer_source = None
     with pytest.raises(Exception, match="不支持迁移"):
@@ -665,8 +632,6 @@ def test_busy_media_is_skipped_and_batch_continues(move):
     assert Media.get_by_id(following.id).library_id == move.target_lib.id
     persisted = BackgroundTaskRun.get_by_id(run.id)
     assert (persisted.progress_current, persisted.progress_total) == (2, 2)
-    assert persisted.params["_move_index"] == 2
-    assert "_current_item" not in persisted.params
 
 
 @pytest.mark.parametrize("with_following", [False, True])
@@ -695,17 +660,3 @@ def test_changed_media_is_recorded_as_failed_item(move, with_following):
             "target_committed": False,
         }
     ]
-
-
-def test_lost_batch_connection_cannot_be_replaced_by_new_media_lock(move, monkeypatch):
-    run = enqueue(move)
-
-    def storage_for(library):
-        get_database().close()
-        return move.source if library.id == move.source_lib.id else move.target
-
-    monkeypatch.setattr(Service, "_storage_for", storage_for)
-    with pytest.raises(RuntimeError):
-        execute(run)
-    assert move.target.staged == 0 and not move.source.cleaned
-    assert Media.get_by_id(move.media.id).library_id == move.source_lib.id

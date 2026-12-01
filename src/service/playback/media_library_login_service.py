@@ -73,7 +73,7 @@ def _validate_cookie_values(
     allowed = set(capture.capture_names)
     if any(not name or name not in allowed for name in values):
         raise _invalid_capture()
-    if any(not isinstance(value, str) or not value for value in values.values()):
+    if any(not value for value in values.values()):
         raise _invalid_capture()
     if any(name not in values for name in capture.required_names):
         raise _invalid_capture()
@@ -83,12 +83,7 @@ def _validate_storage_items(
     items: dict[str, str],
     capture: WebLoginLocalStorageCapture,
 ) -> None:
-    if len(items) > MAX_CAPTURE_ITEMS:
-        raise _invalid_capture()
-    if any(
-        not isinstance(key, str) or not key or not isinstance(value, str)
-        for key, value in items.items()
-    ):
+    if len(items) > MAX_CAPTURE_ITEMS or any(not key for key in items):
         raise _invalid_capture()
     found: set[str] = set()
     for value in items.values():
@@ -125,8 +120,6 @@ def _capture_payload(payload, *, login_spec) -> dict[str, Any]:
 
     captured_cookies: list[dict[str, Any]] = []
     for capture in login_spec.cookie_captures:
-        if not isinstance(capture, WebLoginCookieCapture):
-            raise _invalid_capture()
         values = cookie_sets.get(capture.url)
         if values is None:
             raise _invalid_capture()
@@ -142,8 +135,6 @@ def _capture_payload(payload, *, login_spec) -> dict[str, Any]:
 
     captured_storage: list[dict[str, Any]] = []
     for capture in login_spec.local_storage_captures:
-        if not isinstance(capture, WebLoginLocalStorageCapture):
-            raise _invalid_capture()
         origin = capture.origin.rstrip("/")
         items = storage_sets.get(origin)
         if items is None:
@@ -155,14 +146,11 @@ def _capture_payload(payload, *, login_spec) -> dict[str, Any]:
         "cookies": captured_cookies,
         "local_storage": captured_storage,
     }
-    try:
-        encoded = json.dumps(
-            captured,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise _invalid_capture() from exc
+    encoded = json.dumps(
+        captured,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
     if len(encoded) > MAX_CAPTURE_BYTES:
         raise _invalid_capture()
     return captured

@@ -53,9 +53,7 @@ def resolve_job_cron_expr(job_def: JobDefinition) -> str | None:
         raise RuntimeError(f"插件任务缺少 cron task_key={job_def.task_key}")
 
     if job_def.cron_setting is None:
-        if job_def.default_cron is not None:
-            return job_def.default_cron
-        raise RuntimeError(f"内建任务缺少 cron task_key={job_def.task_key}")
+        return job_def.default_cron
     return getattr(settings.scheduler, job_def.cron_setting)
 
 
@@ -115,28 +113,18 @@ def submit_manual_job(
     ensure_database_ready()
     task_name = resolve_job_task_name(job_def)
     with language_scope_if_needed():
-        for attempt in range(2):
-            try:
-                return task_queue_service.enqueue(
-                    task_key=job_def.task_key,
-                    task_name=task_name,
-                    trigger_type="manual",
-                    params=params,
-                    conflict="raise",
-                )
-            except TaskQueueConflictError as exc:
-                blocking_task_run = (
-                    BackgroundTaskRun.get_or_none(
-                        BackgroundTaskRun.id == exc.blocking_task_run_id
-                    )
-                    if exc.blocking_task_run_id is not None
-                    else None
-                )
-                if blocking_task_run is not None:
-                    raise TaskRunConflictError(blocking_task_run) from exc
-                # 阻塞方在撞唯一索引到反查之间恰好结束释放锁时，仅重试一次入队。
-                if attempt == 1:
-                    raise
+        try:
+            return task_queue_service.enqueue(
+                task_key=job_def.task_key,
+                task_name=task_name,
+                trigger_type="manual",
+                params=params,
+                conflict="raise",
+            )
+        except TaskQueueConflictError as exc:
+            if exc.blocking_task_run is not None:
+                raise TaskRunConflictError(exc.blocking_task_run) from exc
+            raise
 
 
 def run_job(
@@ -146,41 +134,39 @@ def run_job(
     params: dict[str, Any] | None = None,
 ) -> BackgroundTaskRun | None:
     """统一任务入口：只入队，实际执行始终由 worker 完成。"""
-    ensure_database_ready()
     if trigger_type == "scheduled":
         return enqueue_scheduled_job(job_def)
     return submit_manual_job(job_def, params=params)
 
 
-def _build_metadata(
-    job_def: JobDefinition,
-    last_run: BackgroundTaskRun | None,
-) -> JobMetadataResource:
-    disabled_reason = job_disabled_reason(job_def.task_key)
-    return JobMetadataResource(
-        task_key=job_def.task_key,
-        log_name=job_def.log_name,
-        cli_name=job_def.cli_name,
-        cli_help=resolve_job_task_name(job_def),
-        plugin_id=job_def.plugin_id,
-        cron_setting=get_job_cron_setting(job_def),
-        cron_expr=resolve_job_cron_expr(job_def),
-        disabled_reason=disabled_reason,
-        manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
-        params_schema=(
-            localize_json_schema(job_def.params_schema.model_json_schema())
-            if job_def.params_schema is not None
-            else None
-        ),
-        last_task_run=(
-            task_runs.to_task_run_resource(last_run) if last_run else None
-        ),
-    )
-
-
 def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
     latest = task_runs.latest_task_runs_by_keys([job.task_key for job in jobs])
-    return [_build_metadata(job_def, latest.get(job_def.task_key)) for job_def in jobs]
+    resources: list[JobMetadataResource] = []
+    for job_def in jobs:
+        disabled_reason = job_disabled_reason(job_def.task_key)
+        last_run = latest.get(job_def.task_key)
+        resources.append(
+            JobMetadataResource(
+                task_key=job_def.task_key,
+                log_name=job_def.log_name,
+                cli_name=job_def.cli_name,
+                cli_help=resolve_job_task_name(job_def),
+                plugin_id=job_def.plugin_id,
+                cron_setting=get_job_cron_setting(job_def),
+                cron_expr=resolve_job_cron_expr(job_def),
+                disabled_reason=disabled_reason,
+                manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
+                params_schema=(
+                    localize_json_schema(job_def.params_schema.model_json_schema())
+                    if job_def.params_schema is not None
+                    else None
+                ),
+                last_task_run=(
+                    task_runs.to_task_run_resource(last_run) if last_run else None
+                ),
+            )
+        )
+    return resources
 
 
 def trigger_job(

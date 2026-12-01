@@ -36,7 +36,7 @@ from src.service.discovery.ranking_service import (
     RANKING_SOURCE_OWNERS,
     RANKING_SOURCES,
 )
-from src.start.aps import get_job_cron_setting, resolve_job_cron_expr
+from src.service.system.job_service import get_job_cron_setting, resolve_job_cron_expr
 
 
 def _write_plugin_dir(

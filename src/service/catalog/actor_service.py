@@ -604,16 +604,6 @@ def update_profile(
     if payload.birthday is not None and payload.birthday > utc_now_for_db().date():
         raise ApiError(422, "invalid_actor_profile", "birthday 不能晚于今天")
 
-    editable_fields = ACTOR_PROFILE_EDITABLE_FIELDS | LOCAL_ACTOR_IDENTITY_FIELDS
-    unsupported_fields = set(changes) - editable_fields
-    if unsupported_fields:
-        raise ApiError(
-            422,
-            "invalid_actor_update",
-            "包含不支持修改的女优字段",
-            {"fields": sorted(unsupported_fields)},
-        )
-
     identity_fields = set(changes) & LOCAL_ACTOR_IDENTITY_FIELDS
     if identity_fields:
         effective_name = changes.get("name") or actor.name
@@ -868,11 +858,7 @@ def get_actor_years(actor_id: int) -> list[YearResource]:
         .group_by(release_year)
         .order_by(release_year.desc())
     )
-    years = []
-    for row in query:
-        # 不同数据库对年份表达式的返回类型不完全一致，统一转成 int 再交给 schema。
-        year = row.year
-        if year is None:
-            continue
-        years.append(YearResource(year=int(year), movie_count=int(row.movie_count)))
-    return years
+    return [
+        YearResource(year=int(row.year), movie_count=int(row.movie_count))
+        for row in query
+    ]

@@ -23,11 +23,6 @@ _EXACT_ALIASES = {
     "en": "en",
 }
 
-_LANGUAGE_BASES = {
-    "zh": "zh-CN",
-    "en": "en",
-}
-
 
 def normalize_language(value: str | None) -> str | None:
     """把常见 BCP-47 变体归一化为受支持的语言标签；不支持时返回 None。"""
@@ -47,7 +42,7 @@ def normalize_language(value: str | None) -> str | None:
         if any(part in normalized.split("-")[1:] for part in ("hans", "cn", "sg")):
             return "zh-CN"
         return None
-    return _LANGUAGE_BASES.get(base)
+    return None
 
 
 def parse_accept_language(header: str | None) -> str | None:

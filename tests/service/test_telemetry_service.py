@@ -48,13 +48,13 @@ def test_report_posts_valid_media_metrics_and_persists_instance_id(
     telemetry_service.report()
     telemetry_service.report()
 
-    expected_count = len(telemetry_service.TELEMETRY_ENDPOINTS)
-    assert len(sent) == expected_count * 2
+    assert len(sent) == 2
     first = sent[0]["json"]
-    second = sent[expected_count]["json"]
-    assert [entry["url"] for entry in sent[:expected_count]] == list(
-        telemetry_service.TELEMETRY_ENDPOINTS
-    )
+    second = sent[1]["json"]
+    assert [entry["url"] for entry in sent] == [
+        telemetry_service.TELEMETRY_ENDPOINT,
+        telemetry_service.TELEMETRY_ENDPOINT,
+    ]
     assert all(entry["timeout"] == 10.0 for entry in sent)
     assert first["schema_version"] == 2
     assert first["instance_id"] == second["instance_id"]

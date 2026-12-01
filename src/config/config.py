@@ -301,10 +301,6 @@ class Settings(BaseSettings):
         )
 
 
-def get_settings() -> Settings:
-    return Settings()
-
-
 settings = Settings()
 _SETTINGS_WRITE_LOCK = RLock()
 _SETTINGS_RELOAD_HOOKS: list[Callable[[], None]] = []
@@ -385,9 +381,9 @@ def update_settings(new_settings: Settings) -> bool:
         persist_settings(persisted_settings)
 
         # 保持普通配置的运行时旧快照，仅让插件配置沿用原有即时可见行为。
-        runtime_settings = Settings.model_validate(settings.model_dump())
-        runtime_settings.plugins = new_settings.plugins.model_copy(deep=True)
-        refresh_runtime_settings(runtime_settings)
+        settings.plugins = new_settings.plugins.model_copy(deep=True)
+        for hook in tuple(_SETTINGS_RELOAD_HOOKS):
+            hook()
     return True
 
 

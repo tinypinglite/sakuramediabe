@@ -53,11 +53,7 @@ TASK_RUN_SORT_FIELDS = {
 def merge_summary(
     base_summary: dict[str, Any], summary_patch: dict[str, Any] | None
 ) -> dict[str, Any]:
-    if not summary_patch:
-        return dict(base_summary)
-    merged = dict(base_summary)
-    merged.update(summary_patch)
-    return merged
+    return {**base_summary, **summary_patch} if summary_patch else dict(base_summary)
 
 
 def _format_scalar(value: Any) -> str:
@@ -203,24 +199,16 @@ def create_task_run(
     scope_key: str | None = None,
     params: dict[str, Any] | None = None,
 ) -> BackgroundTaskRun:
-    normalized_trigger_type = normalize_allowed_filter(
-        trigger_type,
-        field_name="trigger_type",
-        allowed_values=ALLOWED_TASK_TRIGGER_TYPES,
-    )
-    normalized_state = normalize_allowed_filter(
-        state, field_name="state", allowed_values=ALLOWED_TASK_STATES
-    )
     current = utc_now_for_db()
     with get_database().atomic():
         return BackgroundTaskRun.create(
             task_key=task_key,
             task_name=resolve_task_name(task_key, task_name),
-            trigger_type=normalized_trigger_type or "internal",
+            trigger_type=trigger_type,
             mutex_key=normalize_string_filter(mutex_key),
             scope_key=normalize_string_filter(scope_key),
-            state=normalized_state or "pending",
-            started_at=current if normalized_state == "running" else None,
+            state=state,
+            started_at=current if state == "running" else None,
             result_summary={},
             params=params,
             scheduled_at=current,
@@ -255,22 +243,24 @@ def update_task_run_progress(
         task_run = _lock_task_run(task_run_id)
         if task_run.state not in ACTIVE_TASK_RUN_STATES:
             return task_run
-        updates: dict[Any, Any] = {BackgroundTaskRun.updated_at: utc_now_for_db()}
+        changed_fields = [BackgroundTaskRun.updated_at]
+        task_run.updated_at = utc_now_for_db()
         if current is not None:
-            updates[BackgroundTaskRun.progress_current] = int(current)
+            task_run.progress_current = current
+            changed_fields.append(BackgroundTaskRun.progress_current)
         if total is not None:
-            updates[BackgroundTaskRun.progress_total] = int(total)
+            task_run.progress_total = total
+            changed_fields.append(BackgroundTaskRun.progress_total)
         if text is not None:
-            updates[BackgroundTaskRun.progress_text] = text
+            task_run.progress_text = text
+            changed_fields.append(BackgroundTaskRun.progress_text)
         if summary_patch:
-            updates[BackgroundTaskRun.result_summary] = merge_summary(
+            task_run.result_summary = merge_summary(
                 task_run.result_summary or {}, summary_patch
             )
-        BackgroundTaskRun.update(updates).where(
-            BackgroundTaskRun.id == task_run_id,
-            BackgroundTaskRun.state.in_(ACTIVE_TASK_RUN_STATES),
-        ).execute()
-        return BackgroundTaskRun.get_by_id(task_run_id)
+            changed_fields.append(BackgroundTaskRun.result_summary)
+        task_run.save(only=changed_fields)
+        return task_run
 
 
 def complete_task_run_transition(

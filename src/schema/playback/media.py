@@ -131,8 +131,7 @@ class MediaListItemResource(SchemaModel):
     updated_at: datetime
 
 
-class DuplicateMediaListItemResource(MediaListItemResource):
-    pass
+DuplicateMediaListItemResource = MediaListItemResource
 
 
 class DuplicateMediaGroupResource(SchemaModel):

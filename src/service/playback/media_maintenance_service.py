@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -16,7 +17,7 @@ from src.common.media_formats import normalize_media_resolution
 from src.common.media_paths import image_pack_relative_path, media_image_root_path
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
-from src.model import Image, Media, MediaLibrary, MediaThumbnail, get_database
+from src.model import Image, Media, MediaLibrary, MediaThumbnail
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
@@ -48,6 +49,36 @@ def _should_log_progress(completed: int, total: int) -> bool:
     return completed == 1 or completed % step == 0
 
 
+def _run_locked_media_batch(
+    media_ids: list[int],
+    *,
+    task_label: str,
+    stats: dict[str, Any],
+    busy_key: str,
+    process: Callable[[int], None],
+    emit_progress: Callable[[int], None],
+    emit_initial: bool = False,
+) -> dict[str, Any]:
+    """按 media_id 串行持 MEDIA_LOCK 批跑，统一处理锁忙、异常统计与进度日志。"""
+    total = len(media_ids)
+    logger.info("{} started total={}", task_label, total)
+    if emit_initial:
+        emit_progress(0)
+    for completed, media_id in enumerate(media_ids, start=1):
+        try:
+            with media_operation_lock(MEDIA_LOCK, media_id):
+                process(media_id)
+        except MediaOperationBusy:
+            stats[busy_key] += 1
+        except Exception as exc:
+            stats["failed_media"] += 1
+            logger.warning("{} failed media_id={} detail={}", task_label, media_id, exc)
+        emit_progress(completed)
+        if _should_log_progress(completed, total):
+            logger.info("{} progress completed={}/{} stats={}", task_label, completed, total, stats)
+    return stats
+
+
 # ---------------------------------------------------------------------------
 # 1. 空文件哈希补算
 # ---------------------------------------------------------------------------
@@ -59,7 +90,7 @@ def _missing_file_hash_condition():
 
 def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
     media_ids = [
-        int(media_id)
+        media_id
         for (media_id,) in (
             Media.select(Media.id)
             .where(_missing_file_hash_condition())
@@ -74,43 +105,26 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
         "skipped_media": 0,
     }
     storage_by_library: dict[int, Any] = {}
-    logger.info("Media file hash backfill started missing_media={}", len(media_ids))
 
-    for completed, media_id in enumerate(media_ids, start=1):
-        if _should_log_progress(completed, len(media_ids)):
-            logger.info(
-                "Media file hash backfill progress completed={}/{} updated={} skipped={} failed={}",
-                completed,
-                len(media_ids),
-                stats["updated_media"],
-                stats["skipped_media"],
-                stats["failed_media"],
-            )
-        try:
-            with media_operation_lock(MEDIA_LOCK, media_id):
-                media = (
-                    Media.select(Media, MediaLibrary)
-                    .join(MediaLibrary)
-                    .where(Media.id == media_id, _missing_file_hash_condition())
-                    .get_or_none()
-                )
-                if media is None:
-                    stats["skipped_media"] += 1
-                else:
-                    handle = media_handle_for(media)
-                    storage = _cached_storage(storage_by_library, handle)
-                    file_hash = storage.compute_file_hash(media=handle)
-                    if not isinstance(file_hash, str) or not file_hash:
-                        raise ValueError("provider returned an invalid media file hash")
-                    media.file_hash = file_hash
-                    media.save(only=[Media.file_hash])
-                    stats["updated_media"] += 1
-        except MediaOperationBusy:
+    def process(media_id: int) -> None:
+        media = (
+            Media.select(Media, MediaLibrary)
+            .join(MediaLibrary)
+            .where(Media.id == media_id, _missing_file_hash_condition())
+            .get_or_none()
+        )
+        if media is None:
             stats["skipped_media"] += 1
-        except Exception as exc:
-            stats["failed_media"] += 1
-            logger.warning("Media file hash backfill failed media_id={} detail={}", media_id, exc)
+            return
+        handle = media_handle_for(media)
+        file_hash = _cached_storage(storage_by_library, handle).compute_file_hash(media=handle)
+        if not isinstance(file_hash, str) or not file_hash:
+            raise ValueError("provider returned an invalid media file hash")
+        media.file_hash = file_hash
+        media.save(only=[Media.file_hash])
+        stats["updated_media"] += 1
 
+    def emit_progress(completed: int) -> None:
         reporter.emit(
             current=completed,
             total=len(media_ids),
@@ -125,7 +139,14 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
             summary_patch=stats,
         )
 
-    return stats
+    return _run_locked_media_batch(
+        media_ids,
+        task_label="Media file hash backfill",
+        stats=stats,
+        busy_key="skipped_media",
+        process=process,
+        emit_progress=emit_progress,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -133,19 +154,12 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _missing_duration_condition():
-    return Media.duration_seconds <= 0
-
-
-def _missing_resolution_condition():
-    return Media.resolution.is_null(True) | (fn.TRIM(Media.resolution) == "")
-
-
 def _missing_info_condition():
     return (
         Media.video_info.is_null(True)
-        | _missing_duration_condition()
-        | _missing_resolution_condition()
+        | (Media.duration_seconds <= 0)
+        | Media.resolution.is_null(True)
+        | (fn.TRIM(Media.resolution) == "")
     )
 
 
@@ -161,7 +175,8 @@ def _info_fields(value: Any) -> set[tuple]:
     return set()
 
 
-def _save_missing_info(media: Media, info: dict) -> bool:
+def _save_missing_info(media: Media, info: dict) -> tuple[bool, bool]:
+    """在 MEDIA_LOCK 保护下写入缺失的视频技术信息，返回 (是否有更新, 是否仍缺字段)。"""
     container = info.get("container")
     video = info.get("video")
     duration = container.get("duration_seconds") if isinstance(container, dict) else None
@@ -170,33 +185,38 @@ def _save_missing_info(media: Media, info: dict) -> bool:
         if isinstance(video, dict)
         else None
     )
-    values = []
-    if media.video_info is None:
-        values.append((Media.video_info, Media.video_info.is_null(True), info))
-    elif _info_fields(info) > _info_fields(media.video_info):
-        values.append((Media.video_info, Media.video_info == media.video_info, info))
-    if type(duration) is int and duration > 0:
-        values.append((Media.duration_seconds, _missing_duration_condition(), duration))
-    if resolution is not None:
-        values.append((Media.resolution, _missing_resolution_condition(), resolution))
 
-    updated = False
-    # 技术信息须与探测前一致，其他字段须仍缺失，避免覆盖并发写入。
-    with get_database().atomic():
-        for field, condition, value in values:
-            count = (
-                Media.update({field: value, Media.updated_at: utc_now_for_db()})
-                .where(Media.id == media.id, Media.valid == True, condition)
-                .execute()
-            )
-            updated = updated or count > 0
-    return updated
+    updates: dict[Any, Any] = {}
+    new_video_info = media.video_info
+    new_duration = media.duration_seconds
+    new_resolution = media.resolution
+
+    if media.video_info is None or _info_fields(info) > _info_fields(media.video_info):
+        updates[Media.video_info] = info
+        new_video_info = info
+    if media.duration_seconds <= 0 and type(duration) is int and duration > 0:
+        updates[Media.duration_seconds] = duration
+        new_duration = duration
+    if not (media.resolution or "").strip() and resolution is not None:
+        updates[Media.resolution] = resolution
+        new_resolution = resolution
+
+    if updates:
+        updates[Media.updated_at] = utc_now_for_db()
+        Media.update(updates).where(Media.id == media.id).execute()
+
+    incomplete = (
+        new_video_info is None
+        or new_duration <= 0
+        or not (new_resolution or "").strip()
+    )
+    return bool(updates), incomplete
 
 
 def backfill_missing_video_infos(*, reporter) -> dict[str, Any]:
     """补齐时长和分辨率，并用更完整的探测结果更新媒体技术信息。"""
     media_ids = [
-        int(media_id)
+        media_id
         for (media_id,) in (
             Media.select(Media.id)
             .where(Media.valid == True, _missing_info_condition())
@@ -212,9 +232,38 @@ def backfill_missing_video_infos(*, reporter) -> dict[str, Any]:
         "incomplete_media": 0,
     }
     storage_by_library: dict[int, Any] = {}
-    logger.info("Media video info backfill started missing_media={}", len(media_ids))
 
-    def emit_completed(completed: int) -> None:
+    def process(media_id: int) -> None:
+        media = (
+            Media.select(Media, MediaLibrary)
+            .join(MediaLibrary)
+            .where(Media.id == media_id, Media.valid == True, _missing_info_condition())
+            .get_or_none()
+        )
+        if media is None:
+            stats["skipped_media"] += 1
+            return
+        handle = media_handle_for(media)
+        probe_video_info = getattr(
+            _cached_storage(storage_by_library, handle), "probe_video_info", None
+        )
+        if not callable(probe_video_info):
+            stats["skipped_media"] += 1
+            return
+        provider_video_info = probe_video_info(media=handle)
+        if not isinstance(provider_video_info, dict) or not provider_video_info:
+            raise ValueError("provider returned no valid media video info")
+        updated, incomplete = _save_missing_info(media, provider_video_info)
+        if updated:
+            stats["updated_media"] += 1
+            if incomplete:
+                stats["incomplete_media"] += 1
+        elif incomplete:
+            raise ValueError("provider returned no usable missing media info")
+        else:
+            stats["skipped_media"] += 1
+
+    def emit_progress(completed: int) -> None:
         reporter.emit(
             current=completed,
             total=len(media_ids),
@@ -230,81 +279,15 @@ def backfill_missing_video_infos(*, reporter) -> dict[str, Any]:
             summary_patch=stats,
         )
 
-    emit_completed(0)
-    for completed, media_id in enumerate(media_ids, start=1):
-        if _should_log_progress(completed, len(media_ids)):
-            logger.info(
-                "Media video info backfill progress completed={}/{} updated={} skipped={} failed={}",
-                completed,
-                len(media_ids),
-                stats["updated_media"],
-                stats["skipped_media"],
-                stats["failed_media"],
-            )
-        reporter.emit(
-            current=completed - 1,
-            total=len(media_ids),
-            text=translate(
-                "tasks.media_video_info_backfill.progress.probing",
-                current=completed,
-                total=len(media_ids),
-                updated=stats["updated_media"],
-                failed=stats["failed_media"],
-                skipped=stats["skipped_media"],
-            ),
-            summary_patch=stats,
-        )
-        try:
-            with media_operation_lock(MEDIA_LOCK, media_id):
-                media = (
-                    Media.select(Media, MediaLibrary)
-                    .join(MediaLibrary)
-                    .where(
-                        Media.id == media_id,
-                        Media.valid == True,
-                        _missing_info_condition(),
-                    )
-                    .get_or_none()
-                )
-                if media is None:
-                    stats["skipped_media"] += 1
-                else:
-                    handle = media_handle_for(media)
-                    storage = _cached_storage(storage_by_library, handle)
-                    probe_video_info = getattr(storage, "probe_video_info", None)
-                    if not callable(probe_video_info):
-                        stats["skipped_media"] += 1
-                    else:
-                        provider_video_info = probe_video_info(media=handle)
-                        if not isinstance(provider_video_info, dict) or not provider_video_info:
-                            raise ValueError("provider returned no valid media video info")
-                        updated = _save_missing_info(media, provider_video_info)
-                        incomplete = (
-                            Media.select()
-                            .where(
-                                Media.id == media.id,
-                                Media.valid == True,
-                                _missing_info_condition(),
-                            )
-                            .exists()
-                        )
-                        if updated:
-                            stats["updated_media"] += 1
-                            if incomplete:
-                                stats["incomplete_media"] += 1
-                        elif incomplete:
-                            raise ValueError("provider returned no usable missing media info")
-                        else:
-                            stats["skipped_media"] += 1
-        except MediaOperationBusy:
-            stats["skipped_media"] += 1
-        except Exception as exc:
-            stats["failed_media"] += 1
-            logger.warning("Media video_info backfill failed media_id={} detail={}", media_id, exc)
-
-        emit_completed(completed)
-
-    return stats
+    return _run_locked_media_batch(
+        media_ids,
+        task_label="Media video info backfill",
+        stats=stats,
+        busy_key="skipped_media",
+        process=process,
+        emit_progress=emit_progress,
+        emit_initial=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -312,10 +295,10 @@ def backfill_missing_video_infos(*, reporter) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read_pack_sizes(pack_path: Path) -> dict[str, int] | None:
+def _read_pack_names(pack_path: Path) -> set[str] | None:
     try:
         with zipfile.ZipFile(pack_path) as archive:
-            return {info.filename: info.file_size for info in archive.infolist()}
+            return set(archive.namelist())
     except (zipfile.BadZipFile, OSError):
         return None
 
@@ -331,21 +314,20 @@ def _remove_legacy_thumbnail_files(thumbnails_dir: Path) -> None:
 
 
 def _pack_media_thumbnails(media_id: int, stats: dict[str, Any]) -> None:
-    rows = [
-        (int(offset), origin)
-        for offset, origin in (
-            MediaThumbnail.select(MediaThumbnail.offset, Image.origin)
+    origins = [
+        origin
+        for (origin,) in (
+            MediaThumbnail.select(Image.origin)
             .join(Image)
             .where(MediaThumbnail.media == media_id)
             .order_by(MediaThumbnail.offset.asc())
             .tuples()
         )
     ]
-    if not rows:
+    if not origins:
         return
 
     image_root = media_image_root_path()
-    origins = [origin for _, origin in rows]
     thumbnails_dir = image_root / PurePosixPath(origins[0]).parent
     pack_relative = image_pack_relative_path(origins[0])
     if pack_relative is None:
@@ -356,9 +338,9 @@ def _pack_media_thumbnails(media_id: int, stats: dict[str, Any]) -> None:
         if not thumbnails_dir.is_dir():
             stats["already_packed_media"] += 1
             return
-        pack_sizes = _read_pack_sizes(pack_path)
-        if pack_sizes is None or not all(
-            PurePosixPath(origin).name in pack_sizes for origin in origins
+        pack_names = _read_pack_names(pack_path)
+        if pack_names is None or not all(
+            PurePosixPath(origin).name in pack_names for origin in origins
         ):
             logger.warning(
                 "Media thumbnail pack incomplete, keep legacy files media_id={} pack={}",
@@ -372,7 +354,7 @@ def _pack_media_thumbnails(media_id: int, stats: dict[str, Any]) -> None:
         return
 
     entries: list[tuple[str, Path]] = []
-    for _, origin in rows:
+    for origin in origins:
         source = image_root / origin
         if not source.is_file() or source.stat().st_size <= 0:
             logger.warning(
@@ -387,18 +369,10 @@ def _pack_media_thumbnails(media_id: int, stats: dict[str, Any]) -> None:
     tmp_path = pack_path.with_name(f"{pack_path.name}.tmp-{uuid.uuid4().hex}")
     try:
         write_pack(tmp_path, entries)
-        pack_sizes = _read_pack_sizes(tmp_path)
-        if pack_sizes is None or not all(
-            pack_sizes.get(entry_name) == source.stat().st_size
-            for entry_name, source in entries
-        ):
-            raise RuntimeError("thumbnail_pack_self_check_failed")
         os.replace(tmp_path, pack_path)
-    except Exception as exc:
+    except Exception:
         tmp_path.unlink(missing_ok=True)
-        logger.warning("Media thumbnail pack backfill failed media_id={} detail={}", media_id, exc)
-        stats["failed_media"] += 1
-        return
+        raise
 
     _remove_legacy_thumbnail_files(thumbnails_dir)
     stats["packed_media"] += 1
@@ -407,7 +381,7 @@ def _pack_media_thumbnails(media_id: int, stats: dict[str, Any]) -> None:
 def backfill_media_thumbnail_packs(*, reporter) -> dict[str, Any]:
     """把存量单文件缩略图回填为包（手动任务）。"""
     media_ids = [
-        int(media_id)
+        media_id
         for (media_id,) in (
             MediaThumbnail.select(MediaThumbnail.media)
             .distinct()
@@ -425,9 +399,8 @@ def backfill_media_thumbnail_packs(*, reporter) -> dict[str, Any]:
         "skipped_busy": 0,
         "failed_media": 0,
     }
-    logger.info("Media thumbnail pack backfill started candidate_media={}", len(media_ids))
 
-    def emit_completed(completed: int) -> None:
+    def emit_progress(completed: int) -> None:
         reporter.emit(
             current=completed,
             total=len(media_ids),
@@ -443,43 +416,15 @@ def backfill_media_thumbnail_packs(*, reporter) -> dict[str, Any]:
             summary_patch=stats,
         )
 
-    emit_completed(0)
-    for completed, media_id in enumerate(media_ids, start=1):
-        if _should_log_progress(completed, len(media_ids)):
-            logger.info(
-                "Media thumbnail pack backfill progress completed={}/{} packed={} cleaned={} skipped_missing={} skipped_busy={} failed={}",
-                completed,
-                len(media_ids),
-                stats["packed_media"],
-                stats["cleaned_media"],
-                stats["skipped_missing_files"],
-                stats["skipped_busy"],
-                stats["failed_media"],
-            )
-        reporter.emit(
-            current=completed - 1,
-            total=len(media_ids),
-            text=translate(
-                "tasks.media_thumbnail_pack_backfill.progress.processing",
-                current=completed,
-                total=len(media_ids),
-                packed=stats["packed_media"],
-                failed=stats["failed_media"],
-            ),
-            summary_patch=stats,
-        )
-        try:
-            with media_operation_lock(MEDIA_LOCK, media_id):
-                _pack_media_thumbnails(media_id, stats)
-        except MediaOperationBusy:
-            stats["skipped_busy"] += 1
-        except Exception as exc:
-            stats["failed_media"] += 1
-            logger.warning("Media thumbnail pack backfill failed media_id={} detail={}", media_id, exc)
-
-        emit_completed(completed)
-
-    return stats
+    return _run_locked_media_batch(
+        media_ids,
+        task_label="Media thumbnail pack backfill",
+        stats=stats,
+        busy_key="skipped_busy",
+        process=lambda media_id: _pack_media_thumbnails(media_id, stats),
+        emit_progress=emit_progress,
+        emit_initial=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -528,8 +473,7 @@ def _reconcile_media(
         )
         return
 
-    valid_before = bool(media.valid)
-    if valid_before == exists:
+    if media.valid == exists:
         stats["unchanged_media"] += 1
         return
 
@@ -545,14 +489,7 @@ def _reconcile_media(
         )
         updates.update(Media.thumbnail_reset_values(thumb_state))
 
-    updated = (
-        Media.update(**updates)
-        .where(Media.id == media.id, Media.valid == valid_before)
-        .execute()
-    )
-    if updated != 1:
-        stats["skipped_media"] += 1
-        return
+    Media.update(**updates).where(Media.id == media.id).execute()
     stats["updated_media"] += 1
     stats["revived_media" if exists else "invalidated_media"] += 1
 

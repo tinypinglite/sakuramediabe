@@ -181,35 +181,6 @@ def test_partial_metadata_is_reported_and_missing_fields_can_be_retried(
 
 
 @pytest.mark.parametrize(
-    "changed",
-    [
-        {"video_info": {"video": {"codec_name": "hevc"}}},
-        {"duration_seconds": 77},
-        {"resolution": "720x480"},
-        {"video_info": INFO, "duration_seconds": 77, "resolution": "720x480"},
-        {"valid": False},
-    ],
-)
-def test_probe_concurrent_changes_are_preserved(library, monkeypatch, changed):
-    original = _media(library, "CONCURRENT")
-
-    def probe(*, media):
-        Media.update(**changed).where(Media.id == media.media_id).execute()
-        return INFO
-
-    _storage(monkeypatch, probe)
-    stats = _run()
-    saved = Media.get_by_id(original.id)
-    for field, value in changed.items():
-        assert getattr(saved, field) == value
-    if not saved.valid or len(changed) == 3:
-        assert stats["skipped_media"] == 1
-    else:
-        assert stats["updated_media"] == 1
-        assert saved.duration_seconds > 0 and saved.resolution and saved.video_info
-
-
-@pytest.mark.parametrize(
     "old,new,replace",
     [
         ({"video": {"width": 1280}}, INFO, True),
@@ -244,18 +215,3 @@ def test_video_info_replaced_only_when_effective_fields_are_a_strict_superset(
     _storage(monkeypatch, lambda **_kwargs: new)
     _run()
     assert Media.get_by_id(media.id).video_info == (new if replace else old)
-
-
-def test_richer_video_info_does_not_overwrite_concurrent_replacement(library, monkeypatch):
-    media = _media(library, "CONCURRENT-INFO", video_info={"video": {"width": 1920}})
-    concurrent = {"video": {"width": 3840, "codec_name": "hevc"}}
-
-    def probe(**_kwargs):
-        Media.update(video_info=concurrent).where(Media.id == media.id).execute()
-        return INFO
-
-    _storage(monkeypatch, probe)
-    assert _run()["updated_media"] == 1
-    saved = Media.get_by_id(media.id)
-    assert saved.video_info == concurrent
-    assert saved.duration_seconds == 120 and saved.resolution == "1920x1080"

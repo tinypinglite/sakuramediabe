@@ -1,4 +1,3 @@
-from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import click
@@ -7,8 +6,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from click.testing import CliRunner
 from pydantic import BaseModel
 
-from src.common.runtime_time import utc_now_for_db
-from src.model import BackgroundTaskRun, SystemNotification
+from src.model import BackgroundTaskRun
 from src.scheduler.contracts import JobDefinition
 from src.scheduler.registry import (
     JOB_REGISTRY,
@@ -17,6 +15,12 @@ from src.scheduler.registry import (
     lane_task_keys,
     non_default_lane_task_keys,
 )
+from src.scheduler.runtime import (
+    _bootstrap_gfriends_filetree_refresh,
+    _bootstrap_movie_similarity_index,
+    _schedule_bootstrap_job,
+    build_scheduler,
+)
 from src.scheduler.worker import TaskWorker
 from src.service.system import (
     TaskRunConflictError,
@@ -24,21 +28,11 @@ from src.service.system import (
     telemetry_service,
 )
 from src.service.system.activity import task_runs
-from src.service.system.task_queue_service import (
-    BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE,
-    FAILURE_CODE_QUEUE_LEASE_EXPIRED,
-    INTERNAL_FAILURE_CODE_KEY,
-    LEASE_EXPIRED_ERROR_MESSAGE,
-)
-from src.start import commands as commands_module
-from src.start.aps import (
-    _bootstrap_gfriends_filetree_refresh,
-    _bootstrap_movie_similarity_index,
-    _schedule_bootstrap_job,
-    build_scheduler,
+from src.service.system.job_service import (
     enqueue_scheduled_job,
     submit_manual_job,
 )
+from src.start import commands as commands_module
 from src.start.commands import main
 
 
@@ -55,14 +49,6 @@ def _isolate_task_log_dir(monkeypatch, tmp_path):
         "src.common.logging.settings.scheduler.log_dir",
         str(tmp_path / "logs"),
     )
-
-
-def _run_count(task_key: str) -> int:
-    return BackgroundTaskRun.select().where(BackgroundTaskRun.task_key == task_key).count()
-
-
-def _notif_count(*run_ids: int) -> int:
-    return SystemNotification.select().where(SystemNotification.related_task_run.in_(run_ids)).count()
 
 
 def _patch_bootstrap_similarity_handler(monkeypatch) -> list[str]:
@@ -221,8 +207,8 @@ def test_build_scheduler_registers_scheduled_jobs_timezone_and_overrides(monkeyp
     monkeypatch.delenv(telemetry_service.TELEMETRY_ENABLED_ENV_KEY, raising=False)
     monkeypatch.setattr("src.scheduler.runtime.get_runtime_timezone", lambda: ZoneInfo("Asia/Shanghai"))
     monkeypatch.setattr("src.scheduler.runtime.get_runtime_timezone_name", lambda: "Asia/Shanghai")
-    monkeypatch.setattr("src.start.aps.settings.scheduler.movie_stats_sync_cron", "15 5 * * *")
-    monkeypatch.setattr("src.start.aps.settings.scheduler.download_task_sync_cron", "*/15 * * * *")
+    monkeypatch.setattr("src.scheduler.runtime.settings.scheduler.movie_stats_sync_cron", "15 5 * * *")
+    monkeypatch.setattr("src.scheduler.runtime.settings.scheduler.download_task_sync_cron", "*/15 * * * *")
 
     scheduler = build_scheduler()
     jobs = scheduler.get_jobs()
@@ -325,7 +311,7 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
 
     monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
     monkeypatch.setattr(
-        "src.start.aps.settings.metadata.gfriends_filetree_cache_path",
+        "src.scheduler.runtime.settings.metadata.gfriends_filetree_cache_path",
         str(tmp_path / "missing-gfriends-filetree.json"),
     )
     monkeypatch.setattr(
@@ -357,204 +343,6 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
     assert calls == [False, True]
     assert BackgroundTaskRun.get_by_id(scheduled.id).state == "completed"
     assert BackgroundTaskRun.get_by_id(scheduled.id).mutex_key is None
-
-
-def test_bootstrap_recovers_expired_running_blocker_and_executes_replacement(
-    test_db, monkeypatch
-):
-    calls = _patch_bootstrap_similarity_handler(monkeypatch)
-    task_key = "movie_similarity_recompute"
-    stale = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
-    task_queue_service.claim_next(lease_seconds=60)
-    BackgroundTaskRun.update(
-        lease_expires_at=utc_now_for_db() - timedelta(seconds=1)
-    ).where(BackgroundTaskRun.id == stale.id).execute()
-
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(scheduler, task_key, job_id="test_expired_bootstrap")
-    scheduler.get_job("test_expired_bootstrap").func()
-
-    runs = list(
-        BackgroundTaskRun.select()
-        .where(BackgroundTaskRun.task_key == task_key)
-        .order_by(BackgroundTaskRun.id)
-    )
-    assert len(runs) == 2
-    recovered, replacement = runs
-    assert recovered.id == stale.id
-    assert recovered.state == "failed"
-    assert recovered.error_message == BOOTSTRAP_LEASE_EXPIRED_ERROR_MESSAGE
-    assert (
-        recovered.result_summary[INTERNAL_FAILURE_CODE_KEY]
-        == FAILURE_CODE_QUEUE_LEASE_EXPIRED
-    )
-    assert recovered.mutex_key is None
-    assert replacement.state == "pending"
-    assert replacement.trigger_type == "startup"
-    assert replacement.params is None
-    assert replacement.mutex_key == f"aps:{task_key}"
-    assert _notif_count(recovered.id) == 1
-
-    TaskWorker()._execute(task_queue_service.claim_next())
-    guard = scheduler.get_job("test_expired_bootstrap_completion_guard")
-    guard.func(*guard.args, **guard.kwargs)
-
-    assert calls == ["handler"]
-    assert BackgroundTaskRun.get_by_id(replacement.id).state == "completed"
-    assert BackgroundTaskRun.get_by_id(replacement.id).mutex_key is None
-    assert _run_count(task_key) == 2
-    # 过期回收只发一条失败通知；正常成功按现有通知策略不额外提醒。
-    assert _notif_count(recovered.id, replacement.id) == 1
-
-
-def test_bootstrap_guard_does_not_duplicate_healthy_running_blocker(test_db, monkeypatch):
-    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
-    task_key = "movie_similarity_recompute"
-    healthy = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
-    task_queue_service.claim_next(lease_seconds=3600)
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(scheduler, task_key, job_id="test_healthy_bootstrap")
-
-    scheduler.get_job("test_healthy_bootstrap").func()
-    first_guard = scheduler.get_job("test_healthy_bootstrap_completion_guard")
-    first_guard.func(*first_guard.args, **first_guard.kwargs)
-
-    stored = BackgroundTaskRun.get_by_id(healthy.id)
-    assert stored.state == "running" and stored.mutex_key == f"aps:{task_key}"
-    assert _run_count(task_key) == 1
-    assert _notif_count(healthy.id) == 0
-    assert scheduler.get_job("test_healthy_bootstrap_completion_guard") is not None
-
-
-def test_bootstrap_pending_blocker_executes_once_and_completed_guard_stops(
-    test_db, monkeypatch
-):
-    calls = _patch_bootstrap_similarity_handler(monkeypatch)
-    task_key = "movie_similarity_recompute"
-    pending = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(scheduler, task_key, job_id="test_pending_bootstrap")
-
-    scheduler.get_job("test_pending_bootstrap").func()
-    assert _run_count(task_key) == 1
-
-    TaskWorker()._execute(task_queue_service.claim_next())
-    guard = scheduler.get_job("test_pending_bootstrap_completion_guard")
-    guard.func(*guard.args, **guard.kwargs)
-
-    stored = BackgroundTaskRun.get_by_id(pending.id)
-    assert calls == ["handler"]
-    assert stored.state == "completed" and stored.mutex_key is None
-    assert _run_count(task_key) == 1
-    assert _notif_count(pending.id) == 0
-    assert scheduler.get_job("test_pending_bootstrap_completion_guard") is None
-
-
-def test_bootstrap_guard_requeues_run_failed_by_lease_housekeeper(test_db, monkeypatch):
-    calls = _patch_bootstrap_similarity_handler(monkeypatch)
-    task_key = "movie_similarity_recompute"
-    interrupted = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
-    task_queue_service.claim_next(lease_seconds=3600)
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(scheduler, task_key, job_id="test_housekeeper_bootstrap")
-    scheduler.get_job("test_housekeeper_bootstrap").func()
-    BackgroundTaskRun.update(
-        lease_expires_at=utc_now_for_db() - timedelta(seconds=1)
-    ).where(BackgroundTaskRun.id == interrupted.id).execute()
-    recovered = task_queue_service.recover_expired_leases(
-        error_message="租约提示文案已经变化"
-    )
-    assert [run.id for run in recovered] == [interrupted.id]
-    assert (
-        BackgroundTaskRun.get_by_id(interrupted.id).result_summary[
-            INTERNAL_FAILURE_CODE_KEY
-        ]
-        == FAILURE_CODE_QUEUE_LEASE_EXPIRED
-    )
-
-    guard = scheduler.get_job("test_housekeeper_bootstrap_completion_guard")
-    guard.func(*guard.args, **guard.kwargs)
-
-    replacement = (
-        BackgroundTaskRun.select()
-        .where(
-            BackgroundTaskRun.task_key == task_key,
-            BackgroundTaskRun.id != interrupted.id,
-        )
-        .get()
-    )
-    assert replacement.state == "pending"
-    assert replacement.mutex_key == f"aps:{task_key}"
-    TaskWorker()._execute(task_queue_service.claim_next())
-    assert calls == ["handler"]
-    assert BackgroundTaskRun.get_by_id(replacement.id).state == "completed"
-
-
-def test_bootstrap_guard_does_not_requeue_business_failure_with_lease_message(
-    test_db, monkeypatch
-):
-    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
-    task_key = "movie_similarity_recompute"
-    running = task_queue_service.enqueue(task_key=task_key, trigger_type="startup")
-    task_queue_service.claim_next(lease_seconds=3600)
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(
-        scheduler, task_key, job_id="test_business_failed_bootstrap"
-    )
-    scheduler.get_job("test_business_failed_bootstrap").func()
-    task_runs.fail_task_run(running.id, error_message=LEASE_EXPIRED_ERROR_MESSAGE)
-
-    guard = scheduler.get_job("test_business_failed_bootstrap_completion_guard")
-    guard.func(*guard.args, **guard.kwargs)
-
-    stored = BackgroundTaskRun.get_by_id(running.id)
-    assert stored.state == "failed" and stored.result_summary == {}
-    assert _run_count(task_key) == 1
-    assert _notif_count(running.id) == 1
-    assert scheduler.get_job("test_business_failed_bootstrap_completion_guard") is None
-
-
-def test_bootstrap_transient_failure_schedules_retry_and_eventually_completes(
-    test_db, monkeypatch
-):
-    calls = _patch_bootstrap_similarity_handler(monkeypatch)
-    task_key = "movie_similarity_recompute"
-    attempts = {"count": 0}
-
-    def flaky_database_ready():
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            raise RuntimeError("database unavailable")
-
-    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", flaky_database_ready)
-    scheduler = build_scheduler()
-    _schedule_bootstrap_job(scheduler, task_key, job_id="test_transient_bootstrap")
-    scheduler.get_job("test_transient_bootstrap").func()
-
-    retry_id = "test_transient_bootstrap_completion_guard"
-    retry = scheduler.get_job(retry_id)
-    assert retry is not None
-    retry.func(*retry.args, **retry.kwargs)
-
-    runs = list(BackgroundTaskRun.select().where(BackgroundTaskRun.task_key == task_key))
-    assert len(runs) == 1
-    assert runs[0].state == "pending"
-    TaskWorker()._execute(task_queue_service.claim_next())
-    completion_guard = scheduler.get_job(retry_id)
-    completion_guard.func(*completion_guard.args, **completion_guard.kwargs)
-
-    stored = BackgroundTaskRun.get_by_id(runs[0].id)
-    assert calls == ["handler"]
-    assert stored.state == "completed"
-    assert stored.mutex_key is None
-    assert scheduler.get_job(retry_id) is None
-
-
-def test_schedule_bootstrap_job_rejects_non_bootstrap_task_key():
-    scheduler = build_scheduler()
-
-    with pytest.raises(ValueError, match="unsupported_bootstrap_task_key"):
-        _schedule_bootstrap_job(scheduler, "movie_stats_sync", job_id="invalid_bootstrap")
 
 
 # ---------------------------------------------------------------------------

@@ -145,7 +145,7 @@ def _to_media_list_item_resources(media_rows: Sequence[Media]) -> list[MediaList
                 cover_image=cover_image,
                 thin_cover_image=thin_cover_image,
                 library_id=media.library_id,
-                library_name=media.library.name if media.library_id is not None else None,
+                library_name=media.library.name,
                 file_name=media.file_name,
                 file_size_bytes=media.file_size_bytes,
                 duration_seconds=media.duration_seconds,
@@ -397,9 +397,7 @@ def list_duplicate_media_groups(
     )
     media_items = _to_media_list_item_resources(media_rows)
     for media, item in zip(media_rows, media_items, strict=True):
-        media_by_hash[media.file_hash].append(
-            DuplicateMediaListItemResource(**item.model_dump())
-        )
+        media_by_hash[media.file_hash].append(item)
     return PageResponse[DuplicateMediaGroupResource](
         items=[
             DuplicateMediaGroupResource(
@@ -474,7 +472,6 @@ def _delete_media_record(
     with get_database().atomic():
         media_thumbnail_storage.archive_media_thumbnails(media)
         if movie_id is not None:
-            Movie.select(Movie.id).where(Movie.id == movie_id).for_update().get()
             target = media_state_migration_service.resolve_target_media(
                 media,
                 excluded_media_ids=migration_excluded_media_ids,
@@ -572,7 +569,7 @@ def _to_invalid_media_resource(media: Media) -> InvalidMediaResource:
         thin_cover_image=thin_cover_image,
         file_name=media.file_name,
         library_id=media.library_id,
-        library_name=media.library.name if media.library_id is not None else None,
+        library_name=media.library.name,
         file_size_bytes=media.file_size_bytes,
         updated_at=media.updated_at,
     )

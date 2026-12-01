@@ -22,7 +22,7 @@ SUPPORTED_VIDEO_EXTENSIONS = frozenset(
     }
 )
 _MAX_MEDIA_RESOLUTION_LENGTH = 32
-_MAX_MEDIA_RESOLUTION_DIMENSION = "2147483647"
+_MAX_MEDIA_RESOLUTION_DIMENSION = 2_147_483_647
 
 
 def is_supported_video_file_name(file_name: str) -> bool:
@@ -36,16 +36,7 @@ def normalize_media_resolution(value: object) -> str | None:
     parts = value.strip().lower().split("x")
     if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
         return None
-    dimensions = tuple(part.lstrip("0") for part in parts)
-    if any(not dimension for dimension in dimensions):
+    width, height = int(parts[0]), int(parts[1])
+    if not (0 < width <= _MAX_MEDIA_RESOLUTION_DIMENSION and 0 < height <= _MAX_MEDIA_RESOLUTION_DIMENSION):
         return None
-    if any(
-        len(dimension) > len(_MAX_MEDIA_RESOLUTION_DIMENSION)
-        or (
-            len(dimension) == len(_MAX_MEDIA_RESOLUTION_DIMENSION)
-            and dimension > _MAX_MEDIA_RESOLUTION_DIMENSION
-        )
-        for dimension in dimensions
-    ):
-        return None
-    return "x".join(dimensions)
+    return f"{width}x{height}"

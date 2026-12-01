@@ -56,21 +56,12 @@ class GfriendsActorImageResolver:
     ):
         self.filetree_url = filetree_url
         self.cdn_base_url = cdn_base_url.rstrip("/")
-        self.cache_path = Path(cache_path).expanduser()
-        if not self.cache_path.is_absolute():
-            self.cache_path = (Path.cwd() / self.cache_path).resolve()
+        self.cache_path = Path(cache_path).expanduser().resolve()
         self.bundled_filetree_path = (
-            Path(bundled_filetree_path).expanduser()
+            Path(bundled_filetree_path).expanduser().resolve()
             if bundled_filetree_path is not None
             else None
         )
-        if (
-            self.bundled_filetree_path is not None
-            and not self.bundled_filetree_path.is_absolute()
-        ):
-            self.bundled_filetree_path = (
-                Path.cwd() / self.bundled_filetree_path
-            ).resolve()
         self.cache_ttl_seconds = max(cache_ttl_hours, 1) * 3600
         self.index_path = self.cache_path.with_suffix(".sqlite")
         self._index_usable = False
@@ -619,7 +610,7 @@ class GfriendsActorImageResolver:
     def _extract_file_entries(self, payload: Any) -> list[tuple[str, str]]:
         if isinstance(payload, dict) and isinstance(payload.get("Content"), dict):
             return self._extract_content_mapping_entries(payload["Content"], ["Content"])
-        return self._extract_tree_entries(payload)
+        return []
 
     def _extract_content_mapping_entries(
         self, node: Any, path_parts: list[str]
@@ -636,25 +627,6 @@ class GfriendsActorImageResolver:
             entries.extend(
                 self._extract_content_mapping_entries(value, path_parts + [key])
             )
-        return entries
-
-    def _extract_tree_entries(self, node: Any) -> list[tuple[str, str]]:
-        entries: list[tuple[str, str]] = []
-        if isinstance(node, list):
-            for item in node:
-                entries.extend(self._extract_tree_entries(item))
-            return entries
-        if not isinstance(node, dict):
-            return entries
-        if node.get("type") == "file":
-            full_path = node.get("fullPath") or node.get("path") or ""
-            if full_path and Path(full_path).suffix.lower() in self.IMAGE_EXTENSIONS:
-                entries.append((Path(full_path).name, str(full_path).lstrip("/")))
-            return entries
-        children = node.get("children")
-        if isinstance(children, list):
-            for child in children:
-                entries.extend(self._extract_tree_entries(child))
         return entries
 
     def _is_cache_fresh(self) -> bool:

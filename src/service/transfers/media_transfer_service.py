@@ -1,10 +1,9 @@
-"""Move an existing Media; interrupted work never resumes destructive provider calls."""
+"""将已有媒体文件在媒体库之间迁移（两阶段：stage → switch → finalize → cleanup）。"""
 
 from __future__ import annotations
 
 import time
 from contextlib import ExitStack
-from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +13,7 @@ from peewee import DatabaseError
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
-from src.model import BackgroundTaskRun, Media, MediaLibrary, get_database
+from src.model import BackgroundTaskRun, Media, MediaLibrary
 from src.plugins.operation_lock import plugin_operation_lock
 from src.plugins.provider_protocol import (
     ImportPlacement,
@@ -51,27 +50,13 @@ from src.service.system.activity import task_runs
 MEDIA_TRANSFER_TASK_KEY = "media_storage_transfer"
 STAGE_TRANSFER_ATTEMPTS = 3
 STAGE_TRANSFER_RETRY_DELAYS = (0.5, 1.0)
-BATCH_FATAL_REASONS = frozenset(
-    {
-        "media_operation_connection_lost",
-        "media_transfer_not_running",
-        "media_transfer_cannot_resume",
-        "media_transfer_wrong_item",
-        "media_transfer_wrong_task",
-    }
-)
 
 
-class _LibraryChangedError(RuntimeError):
-    """入队后媒体库配置发生变化，需要用户重新发起迁移。"""
+class _BatchFatalError(Exception):
+    """致命错误（鉴权失效/提供方不可用/数据库异常），终止整批剩余文件。"""
 
-
-class _BatchFatalTransferError(Exception):
-    """封装整批终止异常及其所处阶段原因码，避免外层依赖可变 reason 变量。"""
-
-    def __init__(self, reason: str, cause: Exception):
+    def __init__(self, reason: str):
         self.reason = reason
-        self.cause = cause
         super().__init__(reason)
 
 
@@ -108,8 +93,7 @@ def _validated_source(media_ids: list[int]) -> tuple[list[Media], MediaLibrary]:
             "media_transfer_source_library_mismatch",
             "源媒体必须属于同一媒体库",
         )
-    source_library = MediaLibrary.get_by_id(next(iter(source_library_ids)))
-    return medias, source_library
+    return medias, MediaLibrary.get_by_id(next(iter(source_library_ids)))
 
 
 def _validated_request(
@@ -138,33 +122,11 @@ def _is_safe_file_name(value: object) -> bool:
 
 
 def _placement_for(media: Media) -> str:
-    file_name = media.file_name
-    if not _is_safe_file_name(file_name):
+    if not _is_safe_file_name(media.file_name):
         raise RuntimeError("media_transfer_source_file_name_invalid")
     if media.movie_number is not None:
-        return f"jav/{media.movie_number}/{file_name}"
-    return f"videos/{file_name}"
-
-
-def _valid_hex(value: object, length: int) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == length
-        and all(character in "0123456789abcdefABCDEF" for character in value)
-    )
-
-
-def _validate_not_available(staged: StagedMediaTransfer) -> None:
-    if any(
-        value is not None
-        for value in (
-            staged.storage_ref,
-            staged.receipt,
-            staged.file_name,
-            staged.size_bytes,
-        )
-    ):
-        raise RuntimeError("media_transfer_provider_invalid_not_available")
+        return f"jav/{media.movie_number}/{media.file_name}"
+    return f"videos/{media.file_name}"
 
 
 def _validate_source(
@@ -178,22 +140,20 @@ def _validate_source(
         raise TypeError("media_transfer_source_invalid_info")
     if (
         info.file_name != expected_file_name
-        or not isinstance(info.size_bytes, int)
-        or isinstance(info.size_bytes, bool)
         or info.size_bytes < 0
         or info.size_bytes != expected_size_bytes
     ):
         raise RuntimeError("media_transfer_source_snapshot_mismatch")
-    if not callable(getattr(source, "open_reader", None)) or not callable(
-        getattr(source, "assert_unchanged", None)
-    ):
-        raise TypeError("media_transfer_source_invalid_session")
     for value, expected_len in (
         (info.content_md5, 32),
         (info.content_sha1, 40),
         (info.content_gcid, 40),
     ):
-        if value is not None and not _valid_hex(value, expected_len):
+        if value is not None and (
+            not isinstance(value, str)
+            or len(value) != expected_len
+            or not all(ch in "0123456789abcdefABCDEF" for ch in value)
+        ):
             raise TypeError("media_transfer_source_invalid_hashes")
 
 
@@ -214,7 +174,10 @@ def _persist_source_hashes(media: Media, info: MediaTransferSourceInfo) -> None:
 
 
 def _validate_staged(
-    staged: StagedMediaTransfer, *, source_size_bytes: int
+    staged: StagedMediaTransfer,
+    *,
+    expected_file_name: str,
+    source_size_bytes: int,
 ) -> None:
     if staged.status != "staged":
         raise RuntimeError("media_transfer_provider_invalid_status")
@@ -222,233 +185,61 @@ def _validate_staged(
         raise RuntimeError("media_transfer_provider_missing_storage_ref")
     if not isinstance(staged.receipt, dict) or not staged.receipt:
         raise RuntimeError("media_transfer_provider_missing_receipt")
-    if not _is_safe_file_name(staged.file_name):
+    if not _is_safe_file_name(staged.file_name) or staged.file_name != expected_file_name:
         raise RuntimeError("media_transfer_provider_invalid_file_name")
-    if (
-        not isinstance(staged.size_bytes, int)
-        or isinstance(staged.size_bytes, bool)
-        or staged.size_bytes < 0
-        or staged.size_bytes != source_size_bytes
-    ):
+    if staged.size_bytes != source_size_bytes:
         raise RuntimeError("media_transfer_provider_invalid_size")
 
 
-def _require_running(task_id: int) -> BackgroundTaskRun:
-    run = BackgroundTaskRun.get_by_id(task_id)
-    if run.task_key != MEDIA_TRANSFER_TASK_KEY or run.state != "running":
-        raise RuntimeError("media_transfer_not_running")
-    return run
-
-
-def _locked_run(task_id: int, *, require_running: bool = False) -> BackgroundTaskRun:
-    run = (
-        BackgroundTaskRun.select()
-        .where(BackgroundTaskRun.id == task_id)
-        .for_update()
-        .get()
-    )
-    if run.task_key != MEDIA_TRANSFER_TASK_KEY:
-        raise RuntimeError("media_transfer_wrong_task")
-    if require_running and run.state != "running":
-        raise RuntimeError("media_transfer_not_running")
-    return run
-
-
-def _save_run_progress(
-    run: BackgroundTaskRun,
-    params: dict[str, Any],
+def _save_progress(
+    task_id: int,
     summary: dict[str, Any],
     *,
-    index: int,
+    completed: int,
+    reporter=None,
 ) -> None:
-    summary["unexecuted_media_ids"] = params["media_ids"][index:]
-    run.params, run.result_summary = params, summary
-    run.progress_current, run.progress_total = index, len(params["media_ids"])
-    run.save(
-        only=[
-            BackgroundTaskRun.params,
-            BackgroundTaskRun.result_summary,
-            BackgroundTaskRun.progress_current,
-            BackgroundTaskRun.progress_total,
-        ]
-    )
+    files = summary.get("files") or []
+    summary["unexecuted_media_ids"] = [item["media_id"] for item in files[completed:]]
+    BackgroundTaskRun.update(
+        result_summary=summary,
+        progress_current=completed,
+        progress_total=len(files),
+    ).where(BackgroundTaskRun.id == task_id).execute()
+    if reporter is not None:
+        reporter.summary = summary
 
 
-def _update_file_result(
+def _record_issue(
     summary: dict[str, Any],
     index: int,
     *,
-    status: str,
-    reason_code: str | None = None,
-    target_committed: bool = False,
+    media_id: int,
+    reason_code: str,
+    switched: bool = False,
 ) -> None:
-    raw_files = summary.get("files")
-    if not isinstance(raw_files, list) or index < 0 or index >= len(raw_files):
-        return
-    files = [dict(item) for item in raw_files]
-    files[index].update(
+    count_key = "cleanup_incomplete_count" if switched else "failed_count"
+    status = "cleanup_incomplete" if switched else "failed"
+    summary[count_key] = summary.get(count_key, 0) + 1
+    summary["issues"] = [
+        *summary.get("issues", []),
         {
-            "status": status,
+            "media_id": media_id,
             "reason_code": reason_code,
-            "target_committed": target_committed,
-        }
+            "target_committed": switched,
+        },
+    ]
+    summary["files"][index].update(
+        status=status,
+        reason_code=reason_code,
+        target_committed=switched,
     )
-    summary["files"] = files
+    summary["reason_code"] = reason_code
 
 
 def _mark_remaining_unexecuted(summary: dict[str, Any], start_index: int) -> None:
-    raw_files = summary.get("files")
-    if not isinstance(raw_files, list):
-        return
-    files = [dict(item) for item in raw_files]
-    for item in files[start_index:]:
+    for item in (summary.get("files") or [])[start_index:]:
         if item.get("status") == "pending":
-            item.update(
-                {
-                    "status": "unexecuted",
-                    "reason_code": None,
-                    "target_committed": False,
-                }
-            )
-    summary["files"] = files
-
-
-def _begin_item(task_id: int, index: int, media_id: int) -> None:
-    with get_database().atomic():
-        run = _locked_run(task_id, require_running=True)
-        params = dict(run.params)
-        if params.get("_move_index", 0) != index or params.get("_current_item"):
-            raise RuntimeError("media_transfer_cannot_resume")
-        params["_current_item"] = {"media_id": media_id, "phase": "processing"}
-        run.params = params
-        run.save(only=[BackgroundTaskRun.params])
-
-
-def _switch_media(task_id: int, original: Media, target_library: MediaLibrary, staged) -> None:
-    with get_database().atomic():
-        current = Media.select().where(Media.id == original.id).for_update().get()
-        fields = (
-            "library_id",
-            "storage_ref",
-            "file_name",
-            "file_size_bytes",
-            "valid",
-        )
-        if any(getattr(current, name) != getattr(original, name) for name in fields):
-            raise RuntimeError("media_transfer_source_changed")
-        run = _locked_run(task_id, require_running=True)
-        params = deepcopy(run.params)
-        if params.get("_current_item") != {
-            "media_id": original.id,
-            "phase": "processing",
-        }:
-            raise RuntimeError("media_transfer_wrong_item")
-        Media.update(
-            library=target_library.id,
-            storage_ref=staged.storage_ref,
-            file_name=staged.file_name,
-            file_size_bytes=staged.size_bytes,
-            import_source_identity=None,
-            updated_at=utc_now_for_db(),
-        ).where(Media.id == original.id).execute()
-        params["_current_item"]["phase"] = "media_switched"
-        run.params = params
-        run.save(only=[BackgroundTaskRun.params])
-
-
-def _finish_item(task_id: int, reporter, count_key: str) -> None:
-    with get_database().atomic():
-        run = _locked_run(task_id, require_running=True)
-        params = dict(run.params)
-        index = params["_move_index"]
-        params.pop("_current_item")
-        params["_move_index"] = index + 1
-        summary = dict(run.result_summary)
-        summary[count_key] += 1
-        if count_key == "transferred_count":
-            _update_file_result(
-                summary, index, status="transferred", target_committed=True
-            )
-        else:
-            _update_file_result(
-                summary, index, status="skipped", reason_code="target_not_available"
-            )
-        _save_run_progress(run, params, summary, index=index + 1)
-    reporter.summary = summary
-
-
-def _skip_busy_item(task_id: int, reporter, index: int, media_id: int) -> None:
-    """媒体被其他任务占用：记为失败并推进游标，避免单条冲突终止整批。"""
-    with get_database().atomic():
-        run = _locked_run(task_id, require_running=True)
-        params = dict(run.params)
-        if params.get("_move_index", 0) != index or params.get("_current_item"):
-            raise RuntimeError("media_transfer_cannot_resume")
-        params["_move_index"] = index + 1
-        summary = dict(run.result_summary)
-        summary["failed_count"] = summary.get("failed_count", 0) + 1
-        summary["issues"] = [
-            *summary.get("issues", []),
-            {
-                "media_id": media_id,
-                "reason_code": "media_busy",
-                "target_committed": False,
-            },
-        ]
-        _update_file_result(
-            summary, index, status="failed", reason_code="media_busy"
-        )
-        summary["reason_code"] = "media_busy"
-        _save_run_progress(run, params, summary, index=index + 1)
-    reporter.summary = summary
-    logger.info(
-        "Media storage transfer skipped busy media task_run_id={} media_id={}",
-        task_id,
-        media_id,
-    )
-
-
-def _record_failure(task_id: int, reason: str, *, reporter=None, terminal: bool = True) -> None:
-    run = BackgroundTaskRun.get_by_id(task_id)
-    item = (run.params or {}).get("_current_item")
-    with ExitStack() as stack:
-        if item:
-            stack.enter_context(media_operation_lock(MEDIA_LOCK, item["media_id"]))
-        with get_database().atomic():
-            run = _locked_run(task_id)
-            params = dict(run.params or {})
-            if "_library_versions" not in params or run.state == "completed":
-                return
-            summary = dict(run.result_summary or {})
-            item = params.pop("_current_item", None)
-            index = params.get("_move_index", 0)
-            if item:
-                switched = item["phase"] == "media_switched"
-                key = "cleanup_incomplete_count" if switched else "failed_count"
-                summary[key] = summary.get(key, 0) + 1
-                summary["issues"] = [
-                    *summary.get("issues", []),
-                    {
-                        "media_id": item["media_id"],
-                        "reason_code": reason,
-                        "target_committed": switched,
-                    },
-                ]
-                _update_file_result(
-                    summary,
-                    index,
-                    status="cleanup_incomplete" if switched else "failed",
-                    reason_code=reason,
-                    target_committed=switched,
-                )
-                index += 1
-                params["_move_index"] = index
-            if terminal:
-                _mark_remaining_unexecuted(summary, index)
-            summary["reason_code"] = reason
-            _save_run_progress(run, params, summary, index=index)
-    if reporter is not None:
-        reporter.summary = summary
+            item.update(status="unexecuted", reason_code=None, target_committed=False)
 
 
 def _stage_transfer_with_retry(
@@ -490,41 +281,11 @@ def _stage_transfer_with_retry(
 
 
 def _is_batch_fatal(exc: Exception) -> bool:
-    if isinstance(exc, ProviderUnavailableError | DatabaseError | _LibraryChangedError):
+    if isinstance(exc, ProviderUnavailableError | DatabaseError):
         return True
     if isinstance(exc, ProviderOperationError):
         return exc.code == "authentication_failed"
-    if isinstance(exc, ApiError) and exc.status_code != 409:
-        return True
-    return isinstance(exc, RuntimeError) and str(exc) in BATCH_FATAL_REASONS
-
-
-def _abort_staged_if_safe(
-    *,
-    task_id: int,
-    media_id: int,
-    switch_attempted: bool,
-    staged: object,
-    check_connection,
-    target_storage,
-) -> None:
-    if (
-        switch_attempted
-        or not isinstance(staged, StagedMediaTransfer)
-        or staged.status != "staged"
-        or not staged.receipt
-    ):
-        return
-    try:
-        check_connection()
-        _require_running(task_id)
-        target_storage.abort_transfer(receipt=staged.receipt)
-    except Exception:
-        logger.warning(
-            "媒体迁移补偿未完成 task_run_id={} media_id={}",
-            task_id,
-            media_id,
-        )
+    return isinstance(exc, ApiError) and exc.status_code != 409
 
 
 def _transfer_single_media(
@@ -536,34 +297,35 @@ def _transfer_single_media(
     source_storage,
     target_library: MediaLibrary,
     target_storage,
-    check_connection,
+    summary: dict[str, Any],
     reporter,
 ) -> None:
     """在单媒体锁内执行一条媒体的两阶段迁移（stage → switch → finalize → cleanup）。"""
-    phase_reason = "media_unavailable"
     with ExitStack() as item_scope:
         try:
             item_scope.enter_context(media_operation_lock(MEDIA_LOCK, media_id))
         except MediaOperationBusy:
-            # 单媒体被其他任务占用只跳过当前条目，不能终止整批。
-            _skip_busy_item(task_id, reporter, index, media_id)
-            return
-        try:
-            check_connection()
-            _begin_item(task_id, index, media_id)
-        except Exception as exc:
-            raise _BatchFatalTransferError(phase_reason, exc) from exc
-
-        media = Media.get_or_none(Media.id == media_id)
-        if media is None or not media.valid or media.library_id != source_id:
-            _record_failure(
-                task_id, "media_unavailable", reporter=reporter, terminal=False
+            _record_issue(summary, index, media_id=media_id, reason_code="media_busy")
+            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            logger.info(
+                "Media storage transfer skipped busy media task_run_id={} media_id={}",
+                task_id,
+                media_id,
             )
             return
 
+        media = Media.get_or_none(Media.id == media_id)
+        if media is None or not media.valid or media.library_id != source_id:
+            _record_issue(
+                summary, index, media_id=media_id, reason_code="media_unavailable"
+            )
+            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            return
+
         original = media_handle_for(media)
-        staged = None
-        switch_attempted = False
+        staged: StagedMediaTransfer | None = None
+        switched = False
+        phase_reason = "media_unavailable"
         try:
             with source_storage.open_transfer_source(media=original) as source:
                 _validate_source(
@@ -581,55 +343,79 @@ def _transfer_single_media(
                     target_storage=target_storage,
                     placement=ImportPlacement(relative_path=_placement_for(media)),
                 )
-                check_connection()
-                _require_running(task_id)
                 if not isinstance(staged, StagedMediaTransfer):
                     raise TypeError("invalid transfer response")
                 if staged.status == "not_available":
-                    _validate_not_available(staged)
-                    _finish_item(task_id, reporter, "skipped_count")
+                    summary["skipped_count"] += 1
+                    summary["files"][index].update(
+                        status="skipped",
+                        reason_code="target_not_available",
+                        target_committed=False,
+                    )
+                    _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
                     return
-                _validate_staged(staged, source_size_bytes=source.info.size_bytes)
-                if staged.file_name != original.file_name:
-                    raise ValueError("target name changed")
+                _validate_staged(
+                    staged,
+                    expected_file_name=original.file_name,
+                    source_size_bytes=source.info.size_bytes,
+                )
                 phase_reason = "source_changed"
                 source.assert_unchanged()
-                check_connection()
                 phase_reason = "switch_failed"
-                # Attempted, not committed: commit ACK loss must never authorize abort.
-                switch_attempted = True
-                _switch_media(task_id, media, target_library, staged)
+                Media.update(
+                    library=target_library.id,
+                    storage_ref=staged.storage_ref,
+                    file_name=staged.file_name,
+                    file_size_bytes=staged.size_bytes,
+                    import_source_identity=None,
+                    updated_at=utc_now_for_db(),
+                ).where(Media.id == media.id).execute()
+                switched = True
                 phase_reason = "target_verification_failed"
                 target_storage.finalize_transfer(receipt=staged.receipt)
-                check_connection()
-                _require_running(task_id)
                 phase_reason = "source_cleanup_failed"
                 source_storage.cleanup_transfer_source(media=original, source=source)
-                phase_reason = "cleanup_unconfirmed"
-                check_connection()
-                _finish_item(task_id, reporter, "transferred_count")
+                summary["transferred_count"] += 1
+                summary["files"][index].update(
+                    status="transferred",
+                    reason_code=None,
+                    target_committed=True,
+                )
+                _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
         except Exception as exc:
-            _abort_staged_if_safe(
-                task_id=task_id,
+            if (
+                not switched
+                and isinstance(staged, StagedMediaTransfer)
+                and staged.status == "staged"
+                and staged.receipt
+            ):
+                try:
+                    target_storage.abort_transfer(receipt=staged.receipt)
+                except Exception:
+                    logger.warning(
+                        "媒体迁移补偿未完成 task_run_id={} media_id={}",
+                        task_id,
+                        media_id,
+                    )
+            _record_issue(
+                summary,
+                index,
                 media_id=media_id,
-                switch_attempted=switch_attempted,
-                staged=staged,
-                check_connection=check_connection,
-                target_storage=target_storage,
+                reason_code=phase_reason,
+                switched=switched,
             )
             if _is_batch_fatal(exc):
-                raise _BatchFatalTransferError(phase_reason, exc) from exc
-            _record_failure(
-                task_id, phase_reason, reporter=reporter, terminal=False
-            )
+                _mark_remaining_unexecuted(summary, index + 1)
+                _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+                raise _BatchFatalError(phase_reason) from exc
+            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
 
 
 def list_candidates(
     request: MediaStorageTransferCandidatesRequest,
 ) -> MediaStorageTransferCandidatesResponse:
     _, source_library = _validated_source(request.media_ids)
-    source_storage = _storage_for(source_library)
-    _require_source_capability(source_storage)
+    _require_source_capability(_storage_for(source_library))
     targets = []
     for target_library in MediaLibrary.select().order_by(
         MediaLibrary.created_at.desc(), MediaLibrary.id.desc()
@@ -659,45 +445,10 @@ def list_candidates(
 def enqueue(
     request: MediaStorageTransferRequest,
 ) -> MediaStorageTransferAcceptedResponse:
-    # 旧复制任务/未清理暂存凭证必须显式处理，不得按新迁移语义解释；SQL 预筛避免扫历史完成行。
-    legacy_candidates = BackgroundTaskRun.select(
-        BackgroundTaskRun.id,
-        BackgroundTaskRun.state,
-        BackgroundTaskRun.params,
-    ).where(
-        (BackgroundTaskRun.task_key == MEDIA_TRANSFER_TASK_KEY)
-        & (
-            BackgroundTaskRun.params.contains('"_staged_transfers"')
-            | (
-                BackgroundTaskRun.state.in_(("pending", "running"))
-                & (
-                    BackgroundTaskRun.params.is_null(True)
-                    | ~BackgroundTaskRun.params.contains('"_library_versions"')
-                )
-            )
-        )
-    )
-    for run in legacy_candidates:
-        params = run.params or {}
-        if params.get("_staged_transfers") or (
-            run.state in {"pending", "running"} and "_library_versions" not in params
-        ):
-            raise ApiError(
-                409,
-                "media_transfer_legacy_task",
-                "请先处理旧媒体复制任务",
-                {"task_run_id": run.id},
-            )
     medias, source, target = _validated_request(request)
     _require_capabilities(_storage_for(source), _storage_for(target))
     params = request.model_dump()
-    params.update(
-        _source_library_id=source.id,
-        _library_versions={
-            str(lib.id): lib.updated_at.isoformat() for lib in (source, target)
-        },
-        _move_index=0,
-    )
+    params["_source_library_id"] = source.id
     files = [
         MediaStorageTransferFileResource(
             media_id=media.id,
@@ -708,19 +459,18 @@ def enqueue(
         for media in medias
     ]
     summary = MediaStorageTransferResult(
-        unexecuted_media_ids=[m.id for m in medias],
+        unexecuted_media_ids=[media.id for media in medias],
         files=files,
     ).model_dump()
-    with get_database().atomic():
-        task = task_runs.create_task_run(
-            task_key=MEDIA_TRANSFER_TASK_KEY,
-            task_name="媒体存储迁移",
-            trigger_type="manual",
-            scope_key=library_import_scope_key(library=target),
-            params=params,
-        )
-        task.result_summary = summary
-        task.save(only=[BackgroundTaskRun.result_summary])
+    task = task_runs.create_task_run(
+        task_key=MEDIA_TRANSFER_TASK_KEY,
+        task_name="媒体存储迁移",
+        trigger_type="manual",
+        scope_key=library_import_scope_key(library=target),
+        params=params,
+    )
+    task.result_summary = summary
+    task.save(only=[BackgroundTaskRun.result_summary])
     return MediaStorageTransferAcceptedResponse(
         task_run_id=task.id, task_key=task.task_key, state=task.state
     )
@@ -734,23 +484,16 @@ def list_files(task_run_id: int) -> list[MediaStorageTransferFileResource]:
     if not isinstance(raw_files, list):
         return []
     return [
-        MediaStorageTransferFileResource.model_validate(item)
-        for item in raw_files
+        MediaStorageTransferFileResource.model_validate(item) for item in raw_files
     ]
 
 
 def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
     request = MediaStorageTransferRequest.model_validate(params)
     task_id = reporter.task_run_id
-    if (
-        not params.get("_library_versions")
-        or params.get("_staged_transfers")
-        or params.get("_move_index", 0)
-        or params.get("_current_item")
-    ):
-        raise RuntimeError("旧任务或中断任务不能作为新迁移执行")
-    reporter.summary = dict(BackgroundTaskRun.get_by_id(task_id).result_summary or {})
-    setup_reason = "transfer_setup_failed"
+    summary = dict(BackgroundTaskRun.get_by_id(task_id).result_summary or {})
+    summary["files"] = [dict(item) for item in summary.get("files") or []]
+    reporter.summary = summary
     try:
         with ExitStack() as batch:
             batch.enter_context(
@@ -758,18 +501,9 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
             )
             source_id = params["_source_library_id"]
             for library_id in sorted({source_id, request.target_library_id}):
-                check_connection = batch.enter_context(
-                    media_operation_lock(LIBRARY_LOCK, library_id)
-                )
+                batch.enter_context(media_operation_lock(LIBRARY_LOCK, library_id))
             source_library = MediaLibrary.get_by_id(source_id)
             target_library = MediaLibrary.get_by_id(request.target_library_id)
-            setup_reason = "library_changed"
-            for lib in (source_library, target_library):
-                if (
-                    params["_library_versions"].get(str(lib.id))
-                    != lib.updated_at.isoformat()
-                ):
-                    raise _LibraryChangedError("媒体库配置已变化，请重新发起")
             source_storage = _storage_for(source_library)
             target_storage = _storage_for(target_library)
             _require_capabilities(source_storage, target_storage)
@@ -788,49 +522,46 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     source_storage=source_storage,
                     target_library=target_library,
                     target_storage=target_storage,
-                    check_connection=check_connection,
+                    summary=summary,
                     reporter=reporter,
                 )
-            summary = dict(reporter.summary or {})
-            if (
-                summary.get("transferred_count", 0) == 0
-                and summary.get("skipped_count", 0) == 0
-                and (
-                    summary.get("failed_count", 0)
-                    or summary.get("cleanup_incomplete_count", 0)
-                )
-            ):
-                setup_reason = summary.get("reason_code") or "transfer_setup_failed"
-                raise RuntimeError("媒体迁移未全部完成，请查看任务结果")
-        reporter.summary = BackgroundTaskRun.get_by_id(task_id).result_summary
-        return dict(reporter.summary)
+        if (
+            summary.get("transferred_count", 0) == 0
+            and summary.get("skipped_count", 0) == 0
+            and (
+                summary.get("failed_count", 0)
+                or summary.get("cleanup_incomplete_count", 0)
+            )
+        ):
+            raise _BatchFatalError(summary.get("reason_code") or "transfer_setup_failed")
+        return summary
     except Exception as exc:
-        if isinstance(exc, _BatchFatalTransferError):
+        if isinstance(exc, _BatchFatalError):
             reason = exc.reason
-            cause = exc.cause
         else:
-            reason = setup_reason
-            cause = exc
-        if isinstance(cause, ApiError) and cause.status_code == 409:
-            reason = "media_busy"
+            reason = (
+                "media_busy"
+                if isinstance(exc, ApiError) and exc.status_code == 409
+                else "transfer_setup_failed"
+            )
+            _mark_remaining_unexecuted(summary, 0)
+            summary["reason_code"] = reason
+            try:
+                _save_progress(task_id, summary, completed=0, reporter=reporter)
+            except Exception:
+                logger.warning("媒体迁移结果未确认 task_run_id={}", task_id)
         # 只记 reason，不落 provider 异常细节，避免凭据进入日志。
         logger.warning(
             "Media storage transfer failed task_run_id={} reason={}",
             task_id,
             reason,
         )
-        try:
-            _record_failure(task_id, reason, reporter=reporter)
-            reporter.summary = BackgroundTaskRun.get_by_id(task_id).result_summary
-        except Exception:
-            logger.warning("媒体迁移结果未确认 task_run_id={}", task_id)
-        # Do not expose provider exceptions, credentials or frame locals to activity logs.
         raise RuntimeError("媒体迁移未全部完成，请查看任务结果") from None
 
 
 def recover_interrupted_transfers() -> dict[str, int]:
+    """对进程中断留下的失败迁移任务做终态收口：按媒体库归属区分是否已切换目标。"""
     count = 0
-    # 仅拉取可能未收口的 failed 迁移任务，避免全表反序列化历史失败记录。
     runs = BackgroundTaskRun.select(
         BackgroundTaskRun.id,
         BackgroundTaskRun.params,
@@ -838,30 +569,34 @@ def recover_interrupted_transfers() -> dict[str, int]:
     ).where(
         (BackgroundTaskRun.task_key == MEDIA_TRANSFER_TASK_KEY)
         & (BackgroundTaskRun.state == "failed")
-        & BackgroundTaskRun.params.contains('"_library_versions"')
-        & (
-            BackgroundTaskRun.params.contains('"_current_item"')
-            | BackgroundTaskRun.result_summary.is_null(True)
-            | ~BackgroundTaskRun.result_summary.contains('"reason_code"')
-            | BackgroundTaskRun.result_summary.contains('"reason_code": null')
-            | BackgroundTaskRun.result_summary.contains('"reason_code": ""')
-        )
+        & BackgroundTaskRun.result_summary.cast("TEXT").contains('"pending"')
     )
     for run in runs:
-        params = run.params or {}
-        summary = run.result_summary or {}
-        if "_library_versions" not in params or (
-            not params.get("_current_item") and summary.get("reason_code")
-        ):
+        summary = dict(run.result_summary or {})
+        files = [dict(item) for item in summary.get("files") or []]
+        first_pending = next(
+            (idx for idx, item in enumerate(files) if item.get("status") == "pending"),
+            None,
+        )
+        if first_pending is None:
             continue
-        try:
-            _record_failure(
-                run.id,
-                "cleanup_unconfirmed"
-                if params.get("_current_item", {}).get("phase") == "media_switched"
-                else "interrupted",
+        summary["files"] = files
+        target_library_id = (run.params or {}).get("target_library_id")
+        pending_media_id = files[first_pending]["media_id"]
+        media = Media.get_or_none(Media.id == pending_media_id)
+        if media is not None and media.library_id == target_library_id:
+            _record_issue(
+                summary,
+                first_pending,
+                media_id=pending_media_id,
+                reason_code="cleanup_unconfirmed",
+                switched=True,
             )
-            count += 1
-        except MediaOperationBusy:
-            continue
+            completed = first_pending + 1
+        else:
+            summary["reason_code"] = "interrupted"
+            completed = first_pending
+        _mark_remaining_unexecuted(summary, completed)
+        _save_progress(run.id, summary, completed=completed)
+        count += 1
     return {"interrupted_runs": count}

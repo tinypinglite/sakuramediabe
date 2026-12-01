@@ -194,33 +194,20 @@ def list_media_thumbnails(media_id: int) -> list[MediaThumbnailResource]:
     ]
 
 
-def _image_readable(image_id: int) -> bool:
-    image = Image.get_or_none(Image.id == image_id)
-    if image is None or not image.origin:
+def _origin_readable(image_id: int, origin: str | None) -> bool:
+    if not origin:
         return False
     try:
-        read_image_bytes(image.origin)
+        read_image_bytes(origin)
     except Exception as exc:
         logger.warning(
             "Adoptable thumbnail image unreadable image_id={} origin={} detail={}",
             image_id,
-            image.origin,
+            origin,
             exc,
         )
         return False
     return True
-
-
-def _thumbnail_entries(media_id: int) -> list[tuple[int, int]]:
-    return [
-        (int(offset), int(image_id))
-        for offset, image_id in (
-            MediaThumbnail.select(MediaThumbnail.offset, MediaThumbnail.image_id)
-            .where(MediaThumbnail.media == media_id)
-            .order_by(MediaThumbnail.offset.asc())
-            .tuples()
-        )
-    ]
 
 
 def _adoptable_entries(media: Media) -> list[tuple[int, int]]:
@@ -236,33 +223,37 @@ def _adoptable_entries(media: Media) -> list[tuple[int, int]]:
         .tuples()
     )
     same_owner = [
-        int(sibling_id)
+        sibling_id
         for sibling_id, movie_number, video_item_id in sibling_rows
         if movie_number == media.movie_number and video_item_id == media.video_item_id
     ]
     others = [
-        int(sibling_id)
+        sibling_id
         for sibling_id, movie_number, video_item_id in sibling_rows
         if not (movie_number == media.movie_number and video_item_id == media.video_item_id)
     ]
     for sibling_id in (*same_owner, *others):
-        entries = _thumbnail_entries(sibling_id)
-        if entries and _image_readable(entries[0][1]):
-            return entries
-
-    archived = [
-        (int(offset), int(image_id))
-        for offset, image_id in (
-            MediaThumbnailArchive.select(
-                MediaThumbnailArchive.offset, MediaThumbnailArchive.image_id
-            )
-            .where(MediaThumbnailArchive.file_hash == media.file_hash)
-            .order_by(MediaThumbnailArchive.offset.asc())
+        rows = list(
+            MediaThumbnail.select(MediaThumbnail.offset, MediaThumbnail.image_id, Image.origin)
+            .join(Image)
+            .where(MediaThumbnail.media == sibling_id)
+            .order_by(MediaThumbnail.offset.asc())
             .tuples()
         )
-    ]
-    if archived and _image_readable(archived[0][1]):
-        return archived
+        if rows and _origin_readable(rows[0][1], rows[0][2]):
+            return [(offset, image_id) for offset, image_id, _origin in rows]
+
+    archived = list(
+        MediaThumbnailArchive.select(
+            MediaThumbnailArchive.offset, MediaThumbnailArchive.image_id, Image.origin
+        )
+        .join(Image)
+        .where(MediaThumbnailArchive.file_hash == media.file_hash)
+        .order_by(MediaThumbnailArchive.offset.asc())
+        .tuples()
+    )
+    if archived and _origin_readable(archived[0][1], archived[0][2]):
+        return [(offset, image_id) for offset, image_id, _origin in archived]
     return []
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +23,6 @@ from src.schema.playback.media_tags import (
 )
 from src.service.helpers import (
     build_ordered_expressions,
-    ensure_unique_name,
     require_by_id,
     resolve_sort_expression,
 )
@@ -59,57 +58,14 @@ def _normalized_term_key(value: str) -> str:
     return normalize_media_tag_text(value.strip())
 
 
-def _normalize_terms(
-    terms: Iterable[str],
-    *,
-    field_name: str,
-    required: bool = False,
-) -> list[str]:
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for raw_term in terms:
-        term = str(raw_term).strip()
-        if not term:
-            raise ApiError(
-                422,
-                "invalid_media_tag_filter",
-                "媒体标签词条不能为空",
-                {field_name: list(terms)},
-            )
-        if len(term) > 100:
-            raise ApiError(
-                422,
-                "invalid_media_tag_filter",
-                "媒体标签词条不能超过 100 个字符",
-                {field_name: term},
-            )
-        key = _normalized_term_key(term)
-        if key in seen:
-            continue
-        seen.add(key)
-        normalized.append(term)
-    if required and not normalized:
-        raise ApiError(
-            422,
-            "invalid_media_tag_filter",
-            "媒体标签至少需要一个命中词",
-            {field_name: []},
-        )
-    if len(normalized) > 50:
-        raise ApiError(
-            422,
-            "invalid_media_tag_filter",
-            "媒体标签词条不能超过 50 条",
-            {field_name: len(normalized)},
-        )
-    return normalized
-
-
 def _require_tag(tag_id: int) -> MediaTag:
-    tag = MediaTag.get_or_none(MediaTag.id == tag_id)
-    if tag is None:
-        raise ApiError(404, "media_tag_not_found", "媒体标签不存在", {"tag_id": tag_id})
-    return tag
+    return require_by_id(
+        MediaTag,
+        tag_id,
+        "media_tag",
+        error_message="媒体标签不存在",
+        error_details_key="tag_id",
+    )
 
 
 def _require_jav_media(media_id: int) -> Media:
@@ -189,21 +145,11 @@ def list_tags(
 
 
 def create_tag(payload: MediaTagUpsertRequest) -> MediaTagResource:
-    include_terms = _normalize_terms(
-        payload.include_terms, field_name="include_terms", required=True
-    )
-    exclude_terms = _normalize_terms(payload.exclude_terms, field_name="exclude_terms")
-    ensure_unique_name(
-        MediaTag,
-        payload.name,
-        error_code="media_tag_name_conflict",
-        error_message="媒体标签名称已存在",
-    )
     try:
         tag = MediaTag.create(
             name=payload.name,
-            include_terms=include_terms,
-            exclude_terms=exclude_terms,
+            include_terms=payload.include_terms,
+            exclude_terms=payload.exclude_terms,
             enabled=payload.enabled,
         )
     except peewee.IntegrityError as exc:
@@ -215,20 +161,9 @@ def create_tag(payload: MediaTagUpsertRequest) -> MediaTagResource:
 
 def update_tag(tag_id: int, payload: MediaTagUpsertRequest) -> MediaTagResource:
     tag = _require_tag(tag_id)
-    include_terms = _normalize_terms(
-        payload.include_terms, field_name="include_terms", required=True
-    )
-    exclude_terms = _normalize_terms(payload.exclude_terms, field_name="exclude_terms")
-    ensure_unique_name(
-        MediaTag,
-        payload.name,
-        exclude_id=tag.id,
-        error_code="media_tag_name_conflict",
-        error_message="媒体标签名称已存在",
-    )
     tag.name = payload.name
-    tag.include_terms = include_terms
-    tag.exclude_terms = exclude_terms
+    tag.include_terms = payload.include_terms
+    tag.exclude_terms = payload.exclude_terms
     tag.enabled = payload.enabled
     try:
         tag.save(
@@ -288,18 +223,10 @@ def match_rules(
     )
     matches: list[MediaTagMatch] = []
     for rule in rules:
-        if any(
-            _normalized_term_key(term) in match_text
-            for term in rule.exclude_terms
-            if term.strip()
-        ):
+        if any(_normalized_term_key(term) in match_text for term in rule.exclude_terms):
             continue
         matched_term = next(
-            (
-                term
-                for term in rule.include_terms
-                if term.strip() and _normalized_term_key(term) in match_text
-            ),
+            (term for term in rule.include_terms if _normalized_term_key(term) in match_text),
             None,
         )
         if matched_term is not None:
@@ -334,32 +261,11 @@ def preview(
     ]
 
 
-def replace_media_tags(
-    media: Media,
-    rules: Sequence[MediaTagRule],
-    *,
-    release_title: str | None = None,
-    release_description: str | None = None,
-) -> set[int]:
-    matches = match_rules(
-        rules,
-        file_name=media.file_name,
-        release_title=release_title,
-        release_description=release_description,
-    )
-    MediaMediaTag.delete().where(MediaMediaTag.media == media.id).execute()
-    if not matches:
-        return set()
-    MediaMediaTag.insert_many(
-        [{"media": media.id, "tag": match.tag_id} for match in matches]
-    ).execute()
-    return {match.tag_id for match in matches}
-
-
 def attach_matching_tags(
     media: Media,
     rules: Sequence[MediaTagRule],
     *,
+    replace: bool = False,
     release_title: str | None = None,
     release_description: str | None = None,
 ) -> set[int]:
@@ -369,11 +275,16 @@ def attach_matching_tags(
         release_title=release_title,
         release_description=release_description,
     )
+    if replace:
+        MediaMediaTag.delete().where(MediaMediaTag.media == media.id).execute()
     if not matches:
         return set()
-    MediaMediaTag.insert_many(
+    query = MediaMediaTag.insert_many(
         [{"media": media.id, "tag": match.tag_id} for match in matches]
-    ).on_conflict_ignore().execute()
+    )
+    if not replace:
+        query = query.on_conflict_ignore()
+    query.execute()
     return {match.tag_id for match in matches}
 
 
@@ -443,9 +354,10 @@ def reset_media_assignment_to_auto(media_id: int) -> MediaTagAssignmentResource:
         with get_database().atomic():
             media.is_media_tags_manually_managed = False
             media.save(only=[Media.is_media_tags_manually_managed])
-            replace_media_tags(
+            attach_matching_tags(
                 media,
                 rules,
+                replace=True,
                 release_title=media.release_title,
                 release_description=media.release_description,
             )
@@ -516,9 +428,10 @@ def retag_all_jav_media(*, reporter) -> dict[str, Any]:
                             .tuples()
                         )
                     }
-                    new_tag_ids = replace_media_tags(
+                    new_tag_ids = attach_matching_tags(
                         media,
                         rules,
+                        replace=True,
                         release_title=media.release_title,
                         release_description=media.release_description,
                     )
@@ -563,7 +476,6 @@ __all__ = [
     "match_rules",
     "normalize_media_tag_text",
     "preview",
-    "replace_media_tags",
     "reset_media_assignment_to_auto",
     "retag_all_jav_media",
     "set_manual_assignment",

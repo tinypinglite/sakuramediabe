@@ -138,23 +138,6 @@ def _resolve_source_uri(*raw_links) -> str:
     return magnet_url
 
 
-def _extract_indexer_metadata(item: dict, channel_title: str) -> dict[str, str]:
-    jackett_indexer = _coerce_mapping(item.get("jackettindexer"))
-    plain_indexer = _coerce_mapping(item.get("indexer"))
-    return {
-        "id": _coerce_text(
-            jackett_indexer.get("@id") or plain_indexer.get("@id")
-        ),
-        "name": (
-            _coerce_text(jackett_indexer.get("#text"))
-            or _coerce_text(plain_indexer.get("#text"))
-            or _coerce_text(item.get("jackettindexer"))
-            or _coerce_text(item.get("indexer"))
-            or channel_title
-        ),
-    }
-
-
 def _load_clients_by_indexer() -> dict[int, list[DownloadClient]]:
     clients_by_indexer: dict[int, list[DownloadClient]] = {}
     for link in (
@@ -182,12 +165,10 @@ def _build_candidate(
     indexer: Indexer,
     item: dict,
     *,
-    channel_title: str = "",
     resolved_client: DownloadClient,
     download_clients: list[DownloadClient],
 ) -> DownloadCandidateResource:
     attr_map = _coerce_attr_map(item.get("torznab:attr"))
-    remote_indexer = _extract_indexer_metadata(item, channel_title)
     title = _clean_candidate_text(item.get("title"))
     description = _clean_candidate_text(item.get("description"))
     full_title = " ".join(part for part in (title, description) if part)
@@ -196,7 +177,7 @@ def _build_candidate(
     )
     return DownloadCandidateResource(
         source_uri=source_uri,
-        indexer_name=indexer.name or remote_indexer["id"] or remote_indexer["name"],
+        indexer_name=indexer.name,
         indexer_kind=indexer.kind,
         resolved_client_id=resolved_client.id,
         resolved_client_name=resolved_client.name,
@@ -217,30 +198,11 @@ def _build_candidate(
 class TorznabClient:
     def __init__(self, *, client: httpx.Client | None = None):
         self._injected_client = client
-        self._owned_client: httpx.Client | None = None
-
-    @property
-    def client(self) -> httpx.Client:
-        if self._injected_client is not None:
-            return self._injected_client
-        if self._owned_client is None:
-            self._owned_client = httpx.Client(
-                timeout=settings.downloads.torznab_timeout_seconds,
-                trust_env=False,
-            )
-        return self._owned_client
-
-    def close(self) -> None:
-        if self._owned_client is not None:
-            self._owned_client.close()
-            self._owned_client = None
 
     def _request_client(self):
         """未注入外部 client 时按次建短生命周期连接池并在结束时自动关闭，避免连接泄漏。"""
         if self._injected_client is not None:
             return nullcontext(self._injected_client)
-        if self._owned_client is not None:
-            return nullcontext(self._owned_client)
         return httpx.Client(
             timeout=settings.downloads.torznab_timeout_seconds,
             trust_env=False,
@@ -304,14 +266,12 @@ class TorznabClient:
 
                 successful_indexer_count += 1
                 channel = _coerce_mapping((payload.get("rss") or {}).get("channel"))
-                channel_title = _coerce_text(channel.get("title"))
                 for item in _coerce_items(channel.get("item")):
                     candidates.append(
                         _build_candidate(
                             movie_number,
                             indexer,
                             item,
-                            channel_title=channel_title,
                             resolved_client=resolved_client,
                             download_clients=download_clients,
                         )
@@ -353,11 +313,11 @@ def _filter_title_mismatched_candidates(
     candidates: list[DownloadCandidateResource],
     movie_number: str,
 ) -> list[DownloadCandidateResource]:
-    requested = (movie_number or "").strip().upper()
+    requested = movie_number.strip().upper()
     filtered: list[DownloadCandidateResource] = []
     dropped_count = 0
     for candidate in candidates:
-        parsed = parse_movie_number_from_text(candidate.title or "")
+        parsed = parse_movie_number_from_text(candidate.title)
         if parsed and parsed.upper() != requested:
             dropped_count += 1
             logger.info(
@@ -410,7 +370,7 @@ def search_candidates_with_stats(
     candidates = [
         candidate
         for candidate in candidates
-        if (candidate.source_uri or "").strip() and (candidate.title or "").strip()
+        if candidate.source_uri.strip() and candidate.title.strip()
     ]
     candidates = _filter_title_mismatched_candidates(
         candidates, normalized_movie_number

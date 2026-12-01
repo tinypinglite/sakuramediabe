@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import platform
-import subprocess
 import uuid
 from pathlib import Path
 
@@ -19,9 +18,8 @@ from src.service.system.status_service import resolve_backend_version
 
 CPU_MODEL_MAX_LENGTH = 128
 CPUINFO_PATH = Path("/proc/cpuinfo")
-DEVICE_TREE_MODEL_PATH = Path("/proc/device-tree/model")
-TELEMETRY_ENDPOINTS = (
-    "https://pswhnebzlzdcdljzvrqa.supabase.co/functions/v1/telemetry/v1/heartbeats",
+TELEMETRY_ENDPOINT = (
+    "https://pswhnebzlzdcdljzvrqa.supabase.co/functions/v1/telemetry/v1/heartbeats"
 )
 TELEMETRY_ENABLED_ENV_KEY = "SAKURAMEDIA_TELEMETRY_ENABLED"
 
@@ -42,75 +40,20 @@ def _linux_cpu_model() -> str | None:
     return None
 
 
-def _device_tree_model() -> str | None:
-    try:
-        value = DEVICE_TREE_MODEL_PATH.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    return value.rstrip("\x00").strip() or None
-
-
-def _sysctl(name: str) -> str | None:
-    try:
-        result = subprocess.run(
-            ["sysctl", "-n", name],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() or None
-
-
-def _windows_cpu_model() -> str | None:
-    try:
-        import winreg
-    except ImportError:
-        return None
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-        ) as key:
-            value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
-    except OSError:
-        return None
-    return str(value).strip() or None
-
-
-def _cpu_model_candidates() -> list[str | None]:
-    system = platform.system()
-    if system == "Linux":
-        return [_linux_cpu_model(), _device_tree_model(), platform.processor()]
-    if system == "Darwin":
-        return [
-            _sysctl("machdep.cpu.brand_string"),
-            _sysctl("hw.model"),
-            platform.processor(),
-        ]
-    if system == "Windows":
-        return [_windows_cpu_model(), platform.processor()]
-    return [platform.processor()]
-
-
 def _cpu_model() -> str | None:
-    for candidate in _cpu_model_candidates():
-        if not candidate:
-            continue
-        model = " ".join(candidate.split())[:CPU_MODEL_MAX_LENGTH]
-        if model:
-            return model
+    for candidate in (_linux_cpu_model(), platform.processor()):
+        if candidate:
+            model = " ".join(candidate.split())[:CPU_MODEL_MAX_LENGTH]
+            if model:
+                return model
     return None
 
 
 def _memory_total_bytes() -> int | None:
     try:
-        total = int(psutil.virtual_memory().total)
-    except (psutil.Error, OSError, TypeError, ValueError):
+        return psutil.virtual_memory().total or None
+    except (psutil.Error, OSError):
         return None
-    return total or None
 
 
 def _managed_media_metrics() -> tuple[int, int]:
@@ -169,10 +112,12 @@ def report() -> None:
     if not is_enabled():
         return
     payload = _build_payload()
-
-    for endpoint in TELEMETRY_ENDPOINTS:
-        try:
-            response = httpx.post(endpoint, json=payload, timeout=10.0)
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            logger.warning("Telemetry heartbeat failed endpoint={} detail={}", endpoint, exc)
+    try:
+        response = httpx.post(TELEMETRY_ENDPOINT, json=payload, timeout=10.0)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Telemetry heartbeat failed endpoint={} detail={}",
+            TELEMETRY_ENDPOINT,
+            exc,
+        )

@@ -1,15 +1,13 @@
-"""媒体缩略图生成、心跳进度、重置与列表查询。"""
+"""媒体缩略图生成、重置与待处理状态统计。"""
 
 from __future__ import annotations
 
 import tempfile
 import time
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from inspect import signature
 from pathlib import Path
-from threading import Event, Lock, Thread
 from typing import Any
 
 from loguru import logger
@@ -17,9 +15,8 @@ from peewee import fn
 
 from src.common.runtime_time import utc_now_for_db
 from src.config.optional_services import image_search_enabled
-from src.i18n import current_language, translate
+from src.i18n import translate
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, get_database
-from src.model.base import ensure_database_ready
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
@@ -38,6 +35,7 @@ from src.service.playback.operation_locks import (
 from src.service.playback.provider_helpers import media_handle_for
 
 MEDIA_THUMBNAIL_GENERATION_TASK_KEY = "media_thumbnail_generation"
+PROGRESS_THROTTLE_SECONDS = 2.0
 MAX_FAILURE_ATTEMPTS = 2
 MAX_DEFERRED_ATTEMPTS = 3
 DEFERRED_BACKOFF_BASE_SECONDS = 15 * 60
@@ -56,86 +54,6 @@ TERMINAL_ERROR_CODES = frozenset(
 )
 
 
-class ThumbnailTaskProgress:
-    """Keep thumbnail work visible while provider calls block."""
-
-    INTERVAL_SECONDS = 2
-
-    def __init__(self, reporter):
-        self.reporter = reporter
-        # 心跳线程不继承任务线程的语言上下文，这里固定用任务开始时的语言。
-        self.locale = current_language()
-        self.payload = None
-        self.changed_at = time.monotonic()
-        self.last_emit_at = 0.0
-        self.lock = Lock()
-        self.stop = Event()
-        self.thread = Thread(target=self._heartbeat, daemon=True)
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_exc):
-        self.stop.set()
-        self.thread.join()
-
-    def emit(self, *, force=True, **payload):
-        with self.lock:
-            if self.payload != payload:
-                self.changed_at = time.monotonic()
-            self.payload = deepcopy(payload)
-            if force or time.monotonic() - self.last_emit_at >= self.INTERVAL_SECONDS:
-                self._emit()
-
-    def _emit(self):
-        payload = dict(self.payload)
-        elapsed = int(time.monotonic() - self.changed_at)
-        if elapsed >= self.INTERVAL_SECONDS:
-            payload["text"] += " · " + translate(
-                "tasks.media_thumbnail_generation.progress.waiting",
-                locale=self.locale,
-                seconds=elapsed,
-                default=f"本步骤已等待 {elapsed} 秒",
-            )
-        self.reporter.emit(**payload)
-        self.last_emit_at = time.monotonic()
-
-    def _heartbeat(self):
-        while not self.stop.wait(self.INTERVAL_SECONDS):
-            try:
-                with self.lock:
-                    if (
-                        self.payload
-                        and time.monotonic() - self.last_emit_at >= self.INTERVAL_SECONDS
-                    ):
-                        with get_database().connection_context():
-                            self._emit()
-            except Exception:
-                logger.exception("Thumbnail task progress heartbeat failed")
-
-
-class ThumbnailDeferred(RuntimeError):
-    """媒体源暂未就绪；必须带有限次退避策略，不能无限 pending。"""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        error_code: str = "thumbnail_source_deferred",
-        max_deferred_attempts: int,
-        deferred_backoff_base_seconds: int,
-    ) -> None:
-        if max_deferred_attempts <= 0:
-            raise ValueError("max_deferred_attempts_must_be_positive")
-        if deferred_backoff_base_seconds <= 0:
-            raise ValueError("deferred_backoff_base_seconds_must_be_positive")
-        super().__init__(message)
-        self.error_code = error_code
-        self.max_deferred_attempts = max_deferred_attempts
-        self.deferred_backoff_base_seconds = deferred_backoff_base_seconds
-
-
 @dataclass(frozen=True)
 class ThumbnailGenerationOutcome:
     state: str
@@ -151,7 +69,9 @@ class ThumbnailMediaStateCounts:
 
 
 def _missing_thumbnail_condition():
-    return ~fn.EXISTS(MediaThumbnail.select(MediaThumbnail.id).where(MediaThumbnail.media == Media.id))
+    return ~fn.EXISTS(
+        MediaThumbnail.select(MediaThumbnail.id).where(MediaThumbnail.media == Media.id)
+    )
 
 
 def _pending_or_due_condition(now):
@@ -179,7 +99,7 @@ def _candidate_entries() -> list[tuple[int, tuple[str, int]]]:
         .tuples()
     )
     return [
-        (int(media_id), (str(provider_key), int(library_id)))
+        (media_id, (provider_key, library_id))
         for media_id, provider_key, library_id in rows
     ]
 
@@ -209,7 +129,6 @@ def count_media_states() -> ThumbnailMediaStateCounts:
 
 
 def reset_terminal_media(media_ids: list[int]) -> int:
-    ensure_database_ready()
     return (
         Media.update(
             **Media.thumbnail_reset_values(
@@ -286,7 +205,7 @@ def _generate_artifacts(media: Media, progress_callback=None) -> int:
         workspace = Path(workspace_name)
         try:
             storage = MEDIA_PROVIDER_REGISTRY.storage_for(handle.library)
-            # 已安装的旧提供方尚未接收缩略图进度回调。
+            # 第三方或未更新提供方可能尚未声明 progress_callback 参数。
             progress_kwargs = (
                 {"progress_callback": progress_callback}
                 if "progress_callback" in signature(storage.generate_thumbnails).parameters
@@ -297,17 +216,10 @@ def _generate_artifacts(media: Media, progress_callback=None) -> int:
                 workspace=workspace,
                 **progress_kwargs,
             )
-        except ThumbnailGenerationDeferred as exc:
-            raise ThumbnailDeferred(
-                str(exc),
-                error_code=exc.error_code,
-                max_deferred_attempts=exc.max_deferred_attempts,
-                deferred_backoff_base_seconds=exc.deferred_backoff_base_seconds,
-            ) from exc
         except ProviderOperationError as exc:
             if exc.code != "unavailable" or not exc.retryable:
                 raise
-            raise ThumbnailDeferred(
+            raise ThumbnailGenerationDeferred(
                 "媒体提供方暂不可用",
                 error_code=exc.code,
                 max_deferred_attempts=MAX_DEFERRED_ATTEMPTS,
@@ -362,117 +274,87 @@ def _error_detail(exc: Exception) -> str:
     return (str(exc).strip() or type(exc).__name__)[:4000]
 
 
-def _write_state(
+def _mark_succeeded(media: Media) -> None:
+    Media.update(
+        **Media.thumbnail_reset_values(
+            Media.THUMBNAIL_STATE_SUCCEEDED,
+            thumbnail_adoption_blocked=False,
+            updated_at=utc_now_for_db(),
+        )
+    ).where(Media.id == media.id).execute()
+
+
+def _mark_retry_or_terminal(
     media: Media,
     *,
-    state: str,
     attempt_count: int,
     deferred_count: int,
-    next_retry_at,
-    error_code: str | None,
-    error_detail: str | None,
-    terminal_at,
-    clear_adoption_block: bool = False,
-) -> None:
-    updates = {
-        "thumbnail_generation_state": state,
-        "thumbnail_attempt_count": attempt_count,
-        "thumbnail_deferred_count": deferred_count,
-        "thumbnail_next_retry_at": next_retry_at,
-        "thumbnail_last_error_code": error_code,
-        "thumbnail_last_error": error_detail,
-        "thumbnail_terminal_at": terminal_at,
-        "updated_at": utc_now_for_db(),
-    }
-    if clear_adoption_block:
-        updates["thumbnail_adoption_blocked"] = False
-    Media.update(**updates).where(Media.id == media.id).execute()
-
-
-def _mark_succeeded(media: Media) -> None:
-    _write_state(
-        media,
-        state=Media.THUMBNAIL_STATE_SUCCEEDED,
-        attempt_count=0,
-        deferred_count=0,
-        next_retry_at=None,
-        error_code=None,
-        error_detail=None,
-        terminal_at=None,
-        clear_adoption_block=True,
-    )
-
-
-def _mark_deferred(media: Media, exc: ThumbnailDeferred) -> bool:
+    is_terminal: bool,
+    backoff_seconds: int,
+    error_code: str,
+    error_detail: str,
+) -> bool:
     now = utc_now_for_db()
-    attempt_count = int(media.thumbnail_attempt_count or 0)
-    deferred_count = int(media.thumbnail_deferred_count or 0) + 1
-    if deferred_count > exc.max_deferred_attempts:
-        _write_state(
-            media,
-            state=Media.THUMBNAIL_STATE_TERMINAL,
-            attempt_count=attempt_count,
-            deferred_count=deferred_count,
-            next_retry_at=None,
-            error_code=_error_code(exc),
-            error_detail=_error_detail(exc),
-            terminal_at=now,
-        )
-        return True
+    Media.update(
+        thumbnail_generation_state=(
+            Media.THUMBNAIL_STATE_TERMINAL if is_terminal else Media.THUMBNAIL_STATE_RETRY_WAIT
+        ),
+        thumbnail_attempt_count=attempt_count,
+        thumbnail_deferred_count=deferred_count,
+        thumbnail_next_retry_at=None if is_terminal else now + timedelta(seconds=backoff_seconds),
+        thumbnail_last_error_code=error_code,
+        thumbnail_last_error=error_detail,
+        thumbnail_terminal_at=now if is_terminal else None,
+        updated_at=now,
+    ).where(Media.id == media.id).execute()
+    return is_terminal
+
+
+def _mark_deferred(
+    media: Media,
+    *,
+    error_code: str,
+    error_detail: str,
+    max_attempts: int,
+    backoff_base_seconds: int,
+) -> bool:
+    deferred_count = (media.thumbnail_deferred_count or 0) + 1
     backoff_seconds = min(
-        exc.deferred_backoff_base_seconds * deferred_count,
+        max(1, backoff_base_seconds) * deferred_count,
         FAILURE_RETRY_BACKOFF_MAX_SECONDS,
     )
-    _write_state(
+    return _mark_retry_or_terminal(
         media,
-        state=Media.THUMBNAIL_STATE_RETRY_WAIT,
-        attempt_count=attempt_count,
+        attempt_count=media.thumbnail_attempt_count or 0,
         deferred_count=deferred_count,
-        next_retry_at=now + timedelta(seconds=backoff_seconds),
-        error_code=_error_code(exc),
-        error_detail=_error_detail(exc),
-        terminal_at=None,
+        is_terminal=deferred_count > max(1, max_attempts),
+        backoff_seconds=backoff_seconds,
+        error_code=error_code,
+        error_detail=error_detail,
     )
-    return False
 
 
 def _mark_failure(media: Media, exc: Exception) -> bool:
-    now = utc_now_for_db()
-    attempt_count = int(media.thumbnail_attempt_count or 0) + 1
+    attempt_count = (media.thumbnail_attempt_count or 0) + 1
     error_code = _error_code(exc)
-    retryable = getattr(exc, "retryable", True)
     is_terminal = (
-        not retryable
+        not getattr(exc, "retryable", True)
         or error_code in TERMINAL_ERROR_CODES
         or attempt_count >= MAX_FAILURE_ATTEMPTS
     )
-    if is_terminal:
-        _write_state(
-            media,
-            state=Media.THUMBNAIL_STATE_TERMINAL,
-            attempt_count=attempt_count,
-            deferred_count=int(media.thumbnail_deferred_count or 0),
-            next_retry_at=None,
-            error_code=error_code,
-            error_detail=_error_detail(exc),
-            terminal_at=now,
-        )
-        return True
     backoff_seconds = min(
         FAILURE_RETRY_BACKOFF_BASE_SECONDS * attempt_count,
         FAILURE_RETRY_BACKOFF_MAX_SECONDS,
     )
-    _write_state(
+    return _mark_retry_or_terminal(
         media,
-        state=Media.THUMBNAIL_STATE_RETRY_WAIT,
         attempt_count=attempt_count,
-        deferred_count=int(media.thumbnail_deferred_count or 0),
-        next_retry_at=now + timedelta(seconds=backoff_seconds),
+        deferred_count=media.thumbnail_deferred_count or 0,
+        is_terminal=is_terminal,
+        backoff_seconds=backoff_seconds,
         error_code=error_code,
         error_detail=_error_detail(exc),
-        terminal_at=None,
     )
-    return False
 
 
 def _generate_one_locked(media_id: int, progress_callback=None) -> ThumbnailGenerationOutcome:
@@ -501,45 +383,49 @@ def _generate_one_locked(media_id: int, progress_callback=None) -> ThumbnailGene
         )
         return ThumbnailGenerationOutcome("backend_unavailable", error_code=exc.error_code)
     except ProviderUnavailableError:
-        deferred = ThumbnailDeferred(
-            "媒体提供方暂不可用",
+        terminal = _mark_deferred(
+            media,
             error_code="provider_not_installed",
-            max_deferred_attempts=MAX_DEFERRED_ATTEMPTS,
-            deferred_backoff_base_seconds=DEFERRED_BACKOFF_BASE_SECONDS,
+            error_detail="媒体提供方暂不可用",
+            max_attempts=MAX_DEFERRED_ATTEMPTS,
+            backoff_base_seconds=DEFERRED_BACKOFF_BASE_SECONDS,
         )
-        terminal = _mark_deferred(media, deferred)
         return ThumbnailGenerationOutcome(
             "terminal_failed" if terminal else "deferred",
-            error_code=deferred.error_code,
+            error_code="provider_not_installed",
         )
-    except ThumbnailDeferred as exc:
-        terminal = _mark_deferred(media, exc)
+    except ThumbnailGenerationDeferred as exc:
+        error_code = _error_code(exc)
+        terminal = _mark_deferred(
+            media,
+            error_code=error_code,
+            error_detail=_error_detail(exc),
+            max_attempts=exc.max_deferred_attempts,
+            backoff_base_seconds=exc.deferred_backoff_base_seconds,
+        )
         return ThumbnailGenerationOutcome(
             "terminal_failed" if terminal else "deferred",
-            error_code=_error_code(exc),
+            error_code=error_code,
         )
     except Exception as exc:
-        if MediaThumbnail.select().where(MediaThumbnail.media == media).exists():
-            _mark_succeeded(media)
-            return ThumbnailGenerationOutcome("succeeded")
         terminal = _mark_failure(media, exc)
+        error_code = _error_code(exc)
         logger.warning(
             "Media thumbnail generation failed media_id={} code={} terminal={} detail={}",
             media_id,
-            _error_code(exc),
+            error_code,
             terminal,
             exc,
         )
         return ThumbnailGenerationOutcome(
             "terminal_failed" if terminal else "retryable_failed",
-            error_code=_error_code(exc),
+            error_code=error_code,
         )
     _mark_succeeded(media)
     return ThumbnailGenerationOutcome("succeeded", generated_count=generated_count)
 
 
 def _generate_one(media_id: int, progress_callback=None) -> ThumbnailGenerationOutcome:
-    ensure_database_ready()
     try:
         with media_operation_lock(MEDIA_LOCK, media_id):
             return _generate_one_locked(media_id, progress_callback)
@@ -548,12 +434,8 @@ def _generate_one(media_id: int, progress_callback=None) -> ThumbnailGenerationO
 
 
 def generate_pending_thumbnails(*, reporter) -> dict[str, Any]:
-    with ThumbnailTaskProgress(reporter) as progress:
-        return _run_pending_thumbnails(progress)
-
-
-def _run_pending_thumbnails(reporter) -> dict[str, Any]:
     started_at = time.time()
+    last_emit_at = 0.0
     reporter.emit(
         current=0,
         total=0,
@@ -588,9 +470,12 @@ def _run_pending_thumbnails(reporter) -> dict[str, Any]:
     }
     paused_lanes: set[tuple[str, int]] = set()
 
-    def emit_progress(completed: int, action: str, *, force=True) -> None:
+    def emit_progress(completed: int, action: str, *, force: bool = True) -> None:
+        nonlocal last_emit_at
+        now = time.monotonic()
+        if not force and now - last_emit_at < PROGRESS_THROTTLE_SECONDS:
+            return
         reporter.emit(
-            force=force,
             current=completed,
             total=len(entries),
             text=translate(
@@ -606,6 +491,7 @@ def _run_pending_thumbnails(reporter) -> dict[str, Any]:
             ),
             summary_patch=stats,
         )
+        last_emit_at = now
 
     emit_progress(
         0,
@@ -708,11 +594,10 @@ __all__ = [
     "MAX_DEFERRED_ATTEMPTS",
     "MAX_FAILURE_ATTEMPTS",
     "MEDIA_THUMBNAIL_GENERATION_TASK_KEY",
+    "PROGRESS_THROTTLE_SECONDS",
     "TERMINAL_ERROR_CODES",
-    "ThumbnailDeferred",
     "ThumbnailGenerationOutcome",
     "ThumbnailMediaStateCounts",
-    "ThumbnailTaskProgress",
     "count_media_states",
     "force_reset_media_thumbnails",
     "generate_pending_thumbnails",

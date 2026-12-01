@@ -14,8 +14,6 @@ from src.common.runtime_time import utc_now_for_db
 from src.model import BackgroundTaskRun
 from src.service.system import task_queue_service
 from src.service.system.task_queue_service import (
-    FAILURE_CODE_QUEUE_LEASE_EXPIRED,
-    INTERNAL_FAILURE_CODE_KEY,
     TaskQueueConflictError,
 )
 
@@ -179,10 +177,6 @@ def test_recover_expired_leases_fails_run_and_releases_mutex(test_db):
     assert stale_row.state == "failed"
     assert stale_row.mutex_key is None
     assert stale_row.lease_expires_at is None
-    assert (
-        stale_row.result_summary[INTERNAL_FAILURE_CODE_KEY]
-        == FAILURE_CODE_QUEUE_LEASE_EXPIRED
-    )
     # 租约未过期的 running 行不受影响。
     healthy_row = BackgroundTaskRun.get_by_id(healthy.id)
     assert healthy_row.state == "running"
@@ -204,19 +198,6 @@ def test_renew_leases_extends_running_rows_only(test_db):
     # running 行仍持有 mutex，用另一个 task_key 造 pending 对照行。
     queued = task_queue_service.enqueue(task_key="actor_subscription_sync", trigger_type="scheduled")
     assert task_queue_service.renew_leases([queued.id]) == 0
-
-
-def test_bootstrap_blocker_settlement_is_restricted_to_builtin_bootstrap_keys(test_db):
-    queued = task_queue_service.enqueue(
-        task_key="movie_heat_update",
-        trigger_type="scheduled",
-    )
-
-    with pytest.raises(ValueError, match="unsupported_bootstrap_task_key"):
-        task_queue_service.settle_bootstrap_blocker(
-            task_key="movie_heat_update",
-            task_run_id=queued.id,
-        )
 
 
 @pytest.mark.parametrize("terminal_state", ["completed", "failed"])

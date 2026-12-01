@@ -1,4 +1,3 @@
-from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +14,6 @@ from src.plugins.provider_protocol import (
     ThumbnailGeneration,
 )
 from src.service.playback import media_thumbnail_service
-from src.service.playback.media_thumbnail_service import ThumbnailTaskProgress
 
 
 def _write_webp(workspace, name: str = "0.webp") -> ThumbnailGeneration:
@@ -116,33 +114,22 @@ def test_provider_unavailable_defers_without_consuming_failure_attempt(
 
 
 @pytest.mark.parametrize("supports_progress", [False, True])
-def test_thumbnail_progress_heartbeat_and_provider_callback_compatibility(
+def test_thumbnail_provider_progress_callback_compatibility(
     test_db, monkeypatch, tmp_path, supports_progress
 ):
     monkeypatch.setattr(settings.media, "import_image_root_path", str(tmp_path / "img"))
-    monkeypatch.setattr(ThumbnailTaskProgress, "INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(media_thumbnail_service, "PROGRESS_THROTTLE_SECONDS", 0.0)
     library = MediaLibrary.create(name="prog", provider_key="local", provider_config={})
     movie = Movie.create(movie_number="PROG-001", title="prog")
     Media.create(movie=movie, library=library, file_name="prog.mp4")
 
     events: list[dict] = []
-    heartbeat_seen = Event()
-
-    def emit(**payload):
-        events.append(payload)
-        if supports_progress:
-            if "STEP_SENTINEL 1/1" in payload["text"]:
-                heartbeat_seen.set()
-        elif len(events) >= 5:
-            heartbeat_seen.set()
 
     def legacy(*, media, workspace):
-        assert heartbeat_seen.wait(2)
         return _write_webp(workspace)
 
     def modern(*, media, workspace, progress_callback=None):
         progress_callback("STEP_SENTINEL 1/1")
-        assert heartbeat_seen.wait(2)
         return _write_webp(workspace)
 
     monkeypatch.setattr(
@@ -154,7 +141,7 @@ def test_thumbnail_progress_heartbeat_and_provider_callback_compatibility(
     )
 
     result = media_thumbnail_service.generate_pending_thumbnails(
-        reporter=SimpleNamespace(emit=emit)
+        reporter=SimpleNamespace(emit=lambda **payload: events.append(payload))
     )
     assert result["successful_media"] == result["generated_thumbnails"] == 1
     assert events[-1]["current"] == events[-1]["total"] == 1

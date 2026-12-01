@@ -154,8 +154,5 @@ def test_torznab_search_parses_fields_and_strips_html(test_db):
 def test_torznab_client_default_uses_configured_timeout(monkeypatch):
     monkeypatch.setattr(settings.downloads, "torznab_timeout_seconds", 75.0)
 
-    client = TorznabClient()
-    try:
-        assert client.client.timeout.read == 75.0
-    finally:
-        client.client.close()
+    with TorznabClient()._request_client() as http_client:
+        assert http_client.timeout.read == 75.0

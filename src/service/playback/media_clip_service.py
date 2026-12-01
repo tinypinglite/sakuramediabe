@@ -12,7 +12,6 @@ from shutil import move
 from tempfile import TemporaryDirectory
 
 from loguru import logger
-from peewee import IntegrityError
 
 from src.common import build_signed_clip_url, media_clip_root_path
 from src.common.errors import ApiError
@@ -46,7 +45,6 @@ from src.service.helpers import (
     require_by_id,
     require_record,
     resolve_sort,
-    unlink_ignore_missing,
     validate_page,
 )
 from src.service.playback import media_metadata_probe_service
@@ -85,16 +83,16 @@ def _clip_file_path(clip: MediaClip) -> Path | None:
 
 def _unlink_clip_file(target_path: Path) -> None:
     try:
-        unlink_ignore_missing(target_path)
+        target_path.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning("Delete media clip file failed path={} detail={}", str(target_path), exc)
 
 
 def _is_incomplete_placeholder(clip: MediaClip) -> bool:
     return (
-        int(clip.file_size_bytes or 0) <= 0
-        or int(clip.duration_seconds or 0) <= 0
-        or not (clip.file_path or "").strip()
+        clip.file_size_bytes <= 0
+        or clip.duration_seconds <= 0
+        or not clip.file_path.strip()
     )
 
 
@@ -184,17 +182,6 @@ def stream_file_path(clip_id: int) -> Path | None:
     return _clip_file_path(_require_clip(clip_id))
 
 
-def valid_clips(clips: Sequence[MediaClip]) -> list[MediaClip]:
-    """过滤有效片段；只清理切片中断残留的空壳占位行，不在读路径因磁盘探测删已完成片段。"""
-    valid: list[MediaClip] = []
-    for clip in clips:
-        if _is_incomplete_placeholder(clip):
-            _discard_invalid_clip(clip)
-        else:
-            valid.append(clip)
-    return valid
-
-
 def _require_thumbnail_for_media(media: Media, thumbnail_id: int) -> MediaThumbnail:
     return require_record(
         MediaThumbnail,
@@ -249,34 +236,17 @@ def create_clip(
             _discard_invalid_clip(existing)
 
         movie_number = media.movie_number
-        # 先落库拿 id 作为文件名，天然避免跨媒体的文件名冲突。
-        try:
-            clip = MediaClip.create(
-                media=media,
-                movie_number=movie_number,
-                start_offset_seconds=start,
-                end_offset_seconds=end,
-                title=payload.title,
-                file_path="",
-                file_size_bytes=0,
-                duration_seconds=0,
-            )
-        except IntegrityError:
-            # 与上方去重判断并发：判重到落库之间已出现同区间片段（唯一约束 (media,start,end) 命中），
-            # 重查并幂等返回已有片段，不重复切片，与 existing 分支语义一致。
-            existing = MediaClip.get_or_none(
-                MediaClip.media == media,
-                MediaClip.start_offset_seconds == start,
-                MediaClip.end_offset_seconds == end,
-            )
-            if existing is not None:
-                if _has_valid_artifact(existing):
-                    cover = load_cover_map([existing]).get(
-                        (existing.media_id, existing.start_offset_seconds)
-                    )
-                    return build_clip_resource(existing, cover), False
-                _discard_invalid_clip(existing)
-            raise
+        # 先落库拿 id 作为文件名，天然避免跨媒体的文件名冲突；已持有 MEDIA_LOCK 互斥。
+        clip = MediaClip.create(
+            media=media,
+            movie_number=movie_number,
+            start_offset_seconds=start,
+            end_offset_seconds=end,
+            title=payload.title,
+            file_path="",
+            file_size_bytes=0,
+            duration_seconds=0,
+        )
 
         relative_path = _clip_relative_path(movie_number, clip.id)
         target_path = media_clip_root_path() / relative_path
@@ -485,5 +455,4 @@ __all__ = [
     "load_cover_map",
     "stream_file_path",
     "update_clip",
-    "valid_clips",
 ]
