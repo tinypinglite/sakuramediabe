@@ -276,10 +276,6 @@ def force_reset_media_thumbnails(media_ids: list[int]) -> int:
     return reset_count
 
 
-def list_media_thumbnails(media_id: int):
-    return media_thumbnail_storage.list_media_thumbnails(media_id)
-
-
 def minimum_acceptable_count(expected_count: int) -> int:
     return max(1, int(expected_count * 0.85))
 
@@ -720,7 +716,6 @@ __all__ = [
     "count_media_states",
     "force_reset_media_thumbnails",
     "generate_pending_thumbnails",
-    "list_media_thumbnails",
     "minimum_acceptable_count",
     "reset_terminal_media",
 ]

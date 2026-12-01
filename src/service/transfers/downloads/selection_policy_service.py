@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.model import DownloadSelectionPolicy, Indexer
+from src.model import DownloadSelectionPolicy, Indexer, get_database
 from src.schema.transfers.download_selection import (
     GIB,
     DownloadSelectionPolicyResource,
@@ -171,7 +171,7 @@ def get_rules() -> DownloadSelectionRules:
 
 def update(payload: DownloadSelectionPolicyUpdateRequest) -> DownloadSelectionPolicyResource:
     _validate_indexer_references(payload.rules)
-    with DownloadSelectionPolicy._meta.database.atomic():
+    with get_database().atomic():
         row = _get_or_create_row(for_update=True)
         if row.version != payload.expected_version:
             raise ApiError(

@@ -108,6 +108,38 @@ class PluginManager:
 
     # ---- 状态 ----
 
+    def _build_plugin_summary(
+        self,
+        plugin_dir: Path,
+        manifest: PluginManifest | None,
+        manifest_error: str | None,
+        enabled_ids: set[str],
+    ) -> dict[str, Any]:
+        plugin_id = plugin_dir.name if manifest is None else manifest.plugin_id
+        enabled = plugin_id in enabled_ids
+        dependency_error = (
+            dependency_failure_message(root_dir=self.root_dir, manifest=manifest)
+            if manifest is not None and enabled
+            else None
+        )
+        load_error = manifest_error or _load_error_text(plugin_id) or dependency_error
+        return {
+            "plugin_id": plugin_id,
+            "display_name": (
+                resolve_text(manifest.display_name, manifest.display_name_i18n)
+                if manifest is not None
+                else plugin_id
+            ),
+            "version": manifest.version if manifest is not None else "unknown",
+            "host_api_version": manifest.host_api_version if manifest is not None else 0,
+            "enabled": enabled,
+            "load_status": "error" if load_error is not None else "ok",
+            "load_error": load_error,
+            "release_api_url": (
+                manifest.release_api_url if manifest is not None else None
+            ),
+        }
+
     def list_plugins(self) -> list[dict[str, Any]]:
         enabled_ids = set(self._enabled_ids())
         plugins: list[dict[str, Any]] = []
@@ -119,38 +151,10 @@ class PluginManager:
             manifest, manifest_error = self._load_manifest(plugin_dir)
             if manifest is None and manifest_error is None:
                 continue
-            plugin_id = plugin_dir.name if manifest is None else manifest.plugin_id
-            dependency_error = (
-                dependency_failure_message(root_dir=self.root_dir, manifest=manifest)
-                if manifest is not None and plugin_id in enabled_ids
-                else None
-            )
-            load_error = (
-                manifest_error
-                or _load_error_text(plugin_id)
-                or dependency_error
-            )
             plugins.append(
-                {
-                    "plugin_id": plugin_id,
-                    "display_name": (
-                        resolve_text(
-                            manifest.display_name, manifest.display_name_i18n
-                        )
-                        if manifest is not None
-                        else plugin_id
-                    ),
-                    "version": manifest.version if manifest is not None else "unknown",
-                    "host_api_version": (
-                        manifest.host_api_version if manifest is not None else 0
-                    ),
-                    "enabled": plugin_id in enabled_ids,
-                    "load_status": "error" if load_error is not None else "ok",
-                    "load_error": load_error,
-                    "release_api_url": (
-                        manifest.release_api_url if manifest is not None else None
-                    ),
-                }
+                self._build_plugin_summary(
+                    plugin_dir, manifest, manifest_error, enabled_ids
+                )
             )
         return plugins
 
@@ -159,17 +163,8 @@ class PluginManager:
         manifest, manifest_error = self._load_manifest(plugin_dir)
         if manifest is None and manifest_error is None:
             return None
-        if manifest is None:
-            plugin_id = plugin_dir.name
-        dependency_error = (
-            dependency_failure_message(root_dir=self.root_dir, manifest=manifest)
-            if manifest is not None and plugin_id in set(self._enabled_ids())
-            else None
-        )
-        load_error = (
-            manifest_error
-            or _load_error_text(plugin_id)
-            or dependency_error
+        summary = self._build_plugin_summary(
+            plugin_dir, manifest, manifest_error, set(self._enabled_ids())
         )
         # manifest 的 *_i18n 是内部字段，响应只暴露解析后的展示字段。
         manifest_payload = (
@@ -178,34 +173,61 @@ class PluginManager:
             else {}
         )
         if manifest is not None:
-            manifest_payload["display_name"] = resolve_text(
-                manifest.display_name, manifest.display_name_i18n
-            )
+            manifest_payload["display_name"] = summary["display_name"]
             if manifest.description is not None:
                 manifest_payload["description"] = resolve_text(
                     manifest.description, manifest.description_i18n
                 )
         return {
-            "plugin_id": plugin_id,
-            "display_name": (
-                resolve_text(manifest.display_name, manifest.display_name_i18n)
-                if manifest
-                else plugin_id
-            ),
-            "version": manifest.version if manifest else "unknown",
-            "host_api_version": manifest.host_api_version if manifest else 0,
+            **summary,
             "requires_python": manifest.requires_python if manifest else None,
             "author": manifest.author if manifest else None,
             "homepage": manifest.homepage if manifest else None,
-            "release_api_url": manifest.release_api_url if manifest else None,
             "manifest": manifest_payload,
-            "enabled": plugin_id in set(self._enabled_ids()),
-            "load_status": "error" if load_error is not None else "ok",
-            "load_error": load_error,
             "data_dir": str(plugin_dir / "data"),
         }
 
     # ---- 写操作 ----
+
+    def _validate_staged_zip(
+        self,
+        manifest: PluginManifest,
+        staging: Path,
+        *,
+        expected_plugin_id: str | None = None,
+        current_version: str | None = None,
+    ) -> None:
+        try:
+            if expected_plugin_id is not None and manifest.plugin_id != expected_plugin_id:
+                raise ValueError(
+                    f"升级包 plugin_id 不匹配: 期望 {expected_plugin_id}，实际 {manifest.plugin_id}"
+                )
+            validate_host_api_version(manifest.host_api_version)
+            if current_version is not None:
+                try:
+                    is_newer = Version(manifest.version) > Version(current_version)
+                except InvalidVersion as exc:
+                    raise ValueError(
+                        "升级包或已安装插件的 version 不是有效 PEP 440 版本"
+                    ) from exc
+                if not is_newer:
+                    raise ValueError(
+                        f"升级包版本必须高于当前版本: 当前 {current_version}，"
+                        f"升级包 {manifest.version}"
+                    )
+            # 声明依赖的插件要在完整容器启动时先同步依赖，不能在这里 import。
+            # 其余插件维持子进程试加载，避免编译插件在宿主进程注册残留的 import finder。
+            if not manifest.dependencies:
+                check_plugin_dir_isolated(
+                    plugin_dir=staging,
+                    plugin_settings=settings.plugins,
+                )
+        except PluginLoadError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise PluginInstallError(manifest.plugin_id, exc.stage, str(exc)) from exc
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     def install(self, source_dir: Path, *, enable: bool = True) -> dict[str, str]:
         """把插件目录拷贝进插件根目录；目标已存在时替换代码并保留 data/。"""
@@ -231,23 +253,7 @@ class PluginManager:
         manifest, staging = PluginInstaller(self.root_dir).unpack(
             zip_path, sha256=sha256
         )
-        try:
-            validate_host_api_version(manifest.host_api_version)
-            # 声明依赖的插件要在完整容器启动时先同步依赖，不能在这里 import。
-            # 未声明依赖的既有插件继续保持安装期试加载的行为。
-            # 试加载必须在子进程执行：编译插件会在宿主进程注册残留的 import
-            # finder，进程内重新导入会命中旧版本代码。
-            if not manifest.dependencies:
-                check_plugin_dir_isolated(
-                    plugin_dir=staging,
-                    plugin_settings=settings.plugins,
-                )
-        except PluginLoadError as exc:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise PluginInstallError(manifest.plugin_id, exc.stage, str(exc)) from exc
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
+        self._validate_staged_zip(manifest, staging)
         return self._publish_staging(staging, manifest, enable=enable)
 
     def upgrade_zip(
@@ -269,36 +275,12 @@ class PluginManager:
         manifest, staging = PluginInstaller(self.root_dir).unpack(
             zip_path, sha256=sha256
         )
-        try:
-            if manifest.plugin_id != plugin_id:
-                raise ValueError(
-                    f"升级包 plugin_id 不匹配: 期望 {plugin_id}，实际 {manifest.plugin_id}"
-                )
-            validate_host_api_version(manifest.host_api_version)
-            try:
-                is_newer = Version(manifest.version) > Version(current_manifest.version)
-            except InvalidVersion as exc:
-                raise ValueError(
-                    "升级包或已安装插件的 version 不是有效 PEP 440 版本"
-                ) from exc
-            if not is_newer:
-                raise ValueError(
-                    f"升级包版本必须高于当前版本: 当前 {current_manifest.version}，"
-                    f"升级包 {manifest.version}"
-                )
-            # 声明依赖的插件在下一次完整容器启动前不导入；其余插件维持安装期校验。
-            if not manifest.dependencies:
-                check_plugin_dir_isolated(
-                    plugin_dir=staging,
-                    plugin_settings=settings.plugins,
-                )
-        except PluginLoadError as exc:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise PluginInstallError(manifest.plugin_id, exc.stage, str(exc)) from exc
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-
+        self._validate_staged_zip(
+            manifest,
+            staging,
+            expected_plugin_id=plugin_id,
+            current_version=current_manifest.version,
+        )
         return self._publish_staging(
             staging,
             manifest,

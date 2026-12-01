@@ -12,115 +12,90 @@ from src.service.catalog.plugin_sources import (
 
 
 def _install_sources(monkeypatch, plugin_ids):
-    MetadataSourceService.sources = tuple(
-        (plugin_id, plugin_id, {}, SimpleNamespace())
-        for plugin_id in plugin_ids
+    monkeypatch.setattr(
+        MetadataSourceService,
+        "sources",
+        tuple((pid, pid, {}, SimpleNamespace()) for pid in plugin_ids),
     )
     monkeypatch.setattr(settings.plugins, "enabled", list(plugin_ids))
 
 
-def test_fetch_uses_first_successful_source_and_stops(monkeypatch):
+def _failure(plugin_id: str) -> MetadataSourceError:
+    return MetadataSourceError(
+        plugin_id,
+        failures=(
+            MetadataSourceFailure(
+                plugin_id=plugin_id, source_name=plugin_id, detail=f"{plugin_id} failed"
+            ),
+        ),
+    )
+
+
+def _ok(plugin_id: str, movie_number: str):
+    return (
+        SimpleNamespace(movie_number=movie_number, source_id="1", source_url="u"),
+        {"plugin_id": plugin_id, "display_name": plugin_id},
+        set(),
+    )
+
+
+def test_fetch_stops_at_first_hit_and_falls_through_not_found_or_error(monkeypatch):
     _install_sources(monkeypatch, ["first", "second"])
     calls: list[str] = []
 
-    def fake_load(_cls, plugin_id, movie_number):
+    def first_hits(_cls, plugin_id, movie_number):
         calls.append(plugin_id)
-        return (
-            SimpleNamespace(movie_number=movie_number, source_id="1", source_url="u"),
-            {"plugin_id": plugin_id, "display_name": plugin_id},
-            set(),
-        )
+        return _ok(plugin_id, movie_number)
 
     monkeypatch.setattr(
-        MetadataSourceService, "_load_plugin", classmethod(fake_load)
+        MetadataSourceService, "_load_plugin", classmethod(first_hits)
     )
-
     with MetadataSourceService.fetch("ABP-001") as outcome:
         assert outcome.source["plugin_id"] == "first"
-
     assert calls == ["first"]
 
-
-def test_fetch_continues_after_not_found_and_failure(monkeypatch):
     _install_sources(monkeypatch, ["missing", "broken", "ok"])
 
-    def fake_load(_cls, plugin_id, movie_number):
+    def fall_through(_cls, plugin_id, movie_number):
         if plugin_id == "missing":
             raise MetadataNotFoundError("movie", movie_number)
         if plugin_id == "broken":
-            raise MetadataSourceError(
-                "broken",
-                failures=(
-                    MetadataSourceFailure(
-                        plugin_id="broken",
-                        source_name="Broken",
-                        detail="boom",
-                    ),
-                ),
-            )
-        return (
-            SimpleNamespace(movie_number=movie_number, source_id=None, source_url=None),
-            {"plugin_id": plugin_id, "display_name": plugin_id},
-            set(),
-        )
+            raise _failure(plugin_id)
+        return _ok(plugin_id, movie_number)
 
     monkeypatch.setattr(
-        MetadataSourceService, "_load_plugin", classmethod(fake_load)
+        MetadataSourceService, "_load_plugin", classmethod(fall_through)
     )
-
     with MetadataSourceService.fetch("ABP-001") as outcome:
         assert outcome.source["plugin_id"] == "ok"
         assert [item.plugin_id for item in outcome.source_errors] == ["broken"]
 
 
-def test_fetch_aggregates_all_source_failures(monkeypatch):
+def test_fetch_error_semantics_for_all_failed_not_found_and_no_sources(monkeypatch):
     _install_sources(monkeypatch, ["one", "two"])
-
-    def fake_load(_cls, plugin_id, _movie_number):
-        raise MetadataSourceError(
-            plugin_id,
-            failures=(
-                MetadataSourceFailure(
-                    plugin_id=plugin_id,
-                    source_name=plugin_id,
-                    detail=f"{plugin_id} failed",
-                ),
-            ),
-        )
-
     monkeypatch.setattr(
-        MetadataSourceService, "_load_plugin", classmethod(fake_load)
+        MetadataSourceService,
+        "_load_plugin",
+        classmethod(lambda _cls, pid, _num: (_ for _ in ()).throw(_failure(pid))),
     )
-
-    with (
-        pytest.raises(MetadataSourceError) as exc_info,
-        MetadataSourceService.fetch("ABP-001"),
-    ):
+    with pytest.raises(MetadataSourceError) as exc_info, MetadataSourceService.fetch("ABP-001"):
         pass
-
     assert [item.plugin_id for item in exc_info.value.failures] == ["one", "two"]
 
-
-def test_fetch_reports_not_found_when_every_source_returns_none(monkeypatch):
     _install_sources(monkeypatch, ["one"])
-
-    def fake_load(_cls, _plugin_id, movie_number):
-        raise MetadataNotFoundError("movie", movie_number)
-
     monkeypatch.setattr(
-        MetadataSourceService, "_load_plugin", classmethod(fake_load)
+        MetadataSourceService,
+        "_load_plugin",
+        classmethod(
+            lambda _cls, _pid, num: (_ for _ in ()).throw(
+                MetadataNotFoundError("movie", num)
+            )
+        ),
     )
-
-    with (
-        pytest.raises(MetadataNotFoundError),
-        MetadataSourceService.fetch("ABP-001"),
-    ):
+    with pytest.raises(MetadataNotFoundError), MetadataSourceService.fetch("ABP-001"):
         pass
 
-
-def test_fetch_reports_unavailable_when_no_source_is_enabled(monkeypatch):
     _install_sources(monkeypatch, [])
-
     with (
         pytest.raises(MetadataSourceError, match="未启用任何元数据插件"),
         MetadataSourceService.fetch("ABP-001"),

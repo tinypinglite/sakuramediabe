@@ -122,11 +122,7 @@ def watch_status_expression(status: MovieWatchStatus):
 
 def attach_watch_progress(movies: Sequence[Movie]) -> None:
     """给当前页影片挂上最近一条媒体进度摘要（每页一次批量查询）。"""
-    movie_numbers = {
-        movie.movie_number
-        for movie in movies
-        if getattr(movie, "movie_number", None)
-    }
+    movie_numbers = {movie.movie_number for movie in movies if movie.movie_number}
     if not movie_numbers:
         return
 

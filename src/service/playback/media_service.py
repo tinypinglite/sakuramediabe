@@ -26,8 +26,6 @@ from src.model import (
     MovieActor,
     MovieTag,
     Tag,
-    VideoCollection,
-    VideoCollectionItem,
     VideoItem,
     get_database,
 )
@@ -50,7 +48,6 @@ from src.schema.playback.media import (
     MediaThumbnailResource,
     MultiVersionMovieResource,
 )
-from src.schema.videos.items import VideoCollectionRef
 from src.service.catalog import image_cleanup_service
 
 # 直接从子模块导入，避免与 collections/__init__ 的反向初始化顺序纠缠。
@@ -66,7 +63,6 @@ from src.service.helpers import (
 from src.service.playback import (
     media_state_migration_service,
     media_tag_service,
-    media_thumbnail_service,
     media_thumbnail_storage,
 )
 from src.service.playback.operation_locks import (
@@ -125,35 +121,13 @@ def _media_owner_display(
     )
 
 
-def _collections_by_video_id(video_ids: Sequence[int]) -> dict[int, list[VideoCollectionRef]]:
-    if not video_ids:
-        return {}
-    collections_by_video_id: dict[int, list[VideoCollectionRef]] = {}
-    collection_rows = (
-        VideoCollectionItem.select(
-            VideoCollectionItem.video_item,
-            VideoCollection.id,
-            VideoCollection.name,
-        )
-        .join(VideoCollection, on=(VideoCollectionItem.collection == VideoCollection.id))
-        .where(VideoCollectionItem.video_item.in_(video_ids))
-        .order_by(VideoCollection.name.asc(), VideoCollection.id.asc())
-    )
-    for collection_row in collection_rows:
-        collections_by_video_id.setdefault(collection_row.video_item_id, []).append(
-            VideoCollectionRef(
-                id=collection_row.collection.id,
-                name=collection_row.collection.name,
-            )
-        )
-    return collections_by_video_id
-
-
 def _to_media_list_item_resources(media_rows: Sequence[Media]) -> list[MediaListItemResource]:
+    from src.service.videos import video_item_service
+
     tags_by_media_id = media_tag_service.list_briefs_by_media_ids(
         [media.id for media in media_rows]
     )
-    collections_by_video_id = _collections_by_video_id(
+    collections_by_video_id = video_item_service.collections_by_video_id(
         [media.video_item_id for media in media_rows if media.video_item_id is not None]
     )
     resources: list[MediaListItemResource] = []
@@ -582,7 +556,7 @@ def delete_media(
 
 def list_thumbnails(media_id: int) -> list[MediaThumbnailResource]:
     require_by_id(Media, media_id, "media", error_message="Media not found")
-    return media_thumbnail_service.list_media_thumbnails(media_id)
+    return media_thumbnail_storage.list_media_thumbnails(media_id)
 
 
 def _to_invalid_media_resource(media: Media) -> InvalidMediaResource:

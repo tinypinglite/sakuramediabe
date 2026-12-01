@@ -62,93 +62,68 @@ def test_repeated_mark_running_does_not_rewrite_running_row(test_db):
     assert after.updated_at == before.updated_at
 
 
-def test_completed_run_rejects_duplicate_complete_and_late_fail(test_db):
-    mutex_key = "terminal-cas:completed"
-    run = _create_pending_run(task_key="terminal-completed", mutex_key=mutex_key)
-    task_runs.complete_task_run(
-        run.id,
-        result_summary={"failed_count": 1, "winner": "completed"},
-        result_text="completed winner",
-    )
+@pytest.mark.parametrize("winner_state", ["completed", "failed"])
+def test_terminal_run_rejects_duplicate_and_opposite_transition(test_db, winner_state):
+    mutex_key = f"terminal-cas:{winner_state}"
+    run = _create_pending_run(task_key=f"terminal-{winner_state}", mutex_key=mutex_key)
+
+    if winner_state == "completed":
+        task_runs.complete_task_run(
+            run.id,
+            result_summary={"failed_count": 1, "winner": "completed"},
+            result_text="completed winner",
+        )
+    else:
+        task_runs.fail_task_run(
+            run.id,
+            error_message="first failure",
+            result_summary={"winner": "failed"},
+        )
     winner = BackgroundTaskRun.get_by_id(run.id)
 
-    duplicate = task_runs.complete_task_run(
+    late_complete = task_runs.complete_task_run(
         run.id,
-        result_summary={"duplicate_complete": True},
+        result_summary={"late_complete": True, "failed_count": 1},
         result_text="duplicate",
     )
-    late_failure = task_runs.fail_task_run(
+    late_fail = task_runs.fail_task_run(
         run.id,
         error_message="late failure",
         result_summary={"late_fail": True},
     )
     stored = BackgroundTaskRun.get_by_id(run.id)
 
-    assert duplicate.state == "completed"
-    assert late_failure.state == "completed"
-    assert stored.state == "completed"
-    assert stored.result_summary == {"failed_count": 1, "winner": "completed"}
-    assert stored.result_text == "completed winner"
-    assert stored.error_message is None
+    assert late_complete.state == late_fail.state == stored.state == winner_state
     assert stored.finished_at == winner.finished_at
     assert stored.updated_at == winner.updated_at
     assert stored.mutex_key is None
-    notification = SystemNotification.get(
-        SystemNotification.related_task_run == run.id
-    )
-    assert notification.category == "warning"
+    if winner_state == "completed":
+        assert stored.result_summary == {"failed_count": 1, "winner": "completed"}
+        assert stored.result_text == "completed winner"
+        assert stored.error_message is None
+    else:
+        assert stored.result_summary == {"winner": "failed"}
+        assert stored.result_text is None
+        assert stored.error_message == "first failure"
+
+    notification = SystemNotification.get(SystemNotification.related_task_run == run.id)
+    assert notification.category == ("warning" if winner_state == "completed" else "error")
     assert notification.dedupe_key == f"task_run_result:{run.id}"
-    assert SystemNotification.select().where(
-        SystemNotification.related_task_run == run.id
-    ).count() == 1
+    if winner_state == "failed":
+        assert notification.content == "first failure"
+    assert (
+        SystemNotification.select()
+        .where(SystemNotification.related_task_run == run.id)
+        .count()
+        == 1
+    )
     # 终态提交已原子释放 mutex，同一互斥键可以立即复用。
-    assert _create_pending_run(
-        task_key="terminal-completed-next", mutex_key=mutex_key
-    ).mutex_key == mutex_key
-
-
-def test_failed_run_rejects_duplicate_fail_and_late_complete(test_db):
-    mutex_key = "terminal-cas:failed"
-    run = _create_pending_run(task_key="terminal-failed", mutex_key=mutex_key)
-    task_runs.fail_task_run(
-        run.id,
-        error_message="first failure",
-        result_summary={"winner": "failed"},
+    assert (
+        _create_pending_run(
+            task_key=f"terminal-{winner_state}-next", mutex_key=mutex_key
+        ).mutex_key
+        == mutex_key
     )
-    winner = BackgroundTaskRun.get_by_id(run.id)
-
-    duplicate = task_runs.fail_task_run(
-        run.id,
-        error_message="duplicate failure",
-        result_summary={"duplicate_fail": True},
-    )
-    late_complete = task_runs.complete_task_run(
-        run.id,
-        result_summary={"late_complete": True, "failed_count": 1},
-    )
-    stored = BackgroundTaskRun.get_by_id(run.id)
-
-    assert duplicate.state == "failed"
-    assert late_complete.state == "failed"
-    assert stored.state == "failed"
-    assert stored.error_message == "first failure"
-    assert stored.result_summary == {"winner": "failed"}
-    assert stored.result_text is None
-    assert stored.finished_at == winner.finished_at
-    assert stored.updated_at == winner.updated_at
-    assert stored.mutex_key is None
-    notification = SystemNotification.get(
-        SystemNotification.related_task_run == run.id
-    )
-    assert notification.category == "error"
-    assert notification.content == "first failure"
-    assert notification.dedupe_key == f"task_run_result:{run.id}"
-    assert SystemNotification.select().where(
-        SystemNotification.related_task_run == run.id
-    ).count() == 1
-    assert _create_pending_run(
-        task_key="terminal-failed-next", mutex_key=mutex_key
-    ).mutex_key == mutex_key
 
 
 def test_complete_and_fail_race_has_single_terminal_winner_and_notification(test_db):

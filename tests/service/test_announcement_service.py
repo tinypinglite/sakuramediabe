@@ -165,28 +165,17 @@ def test_disabled_service_does_not_request_feed(monkeypatch):
     assert called is False
 
 
-def test_unsupported_schema_version_returns_empty_feed():
-    feed = _feed(_item("active"))
-    feed["schema_version"] = 2
-
-    service = _service(lambda request: httpx.Response(200, json=feed))
-
-    assert service.get_active().items == []
-
-
-def test_first_request_failure_returns_empty_without_raising():
-    service = _service(lambda request: httpx.Response(500))
-
-    assert service.get_active().items == []
-
-
-def test_malformed_json_returns_empty_without_raising():
-    service = _service(
-        lambda request: httpx.Response(
-            200,
-            content=b"{not-json",
-            headers={"Content-Type": "application/json"},
-        )
-    )
+@pytest.mark.parametrize(
+    "response_factory",
+    [
+        lambda: httpx.Response(200, json={**_feed(_item("active")), "schema_version": 2}),
+        lambda: httpx.Response(500),
+        lambda: httpx.Response(
+            200, content=b"{not-json", headers={"Content-Type": "application/json"}
+        ),
+    ],
+)
+def test_invalid_or_failed_feed_returns_empty_without_raising(response_factory):
+    service = _service(lambda _request: response_factory())
 
     assert service.get_active().items == []

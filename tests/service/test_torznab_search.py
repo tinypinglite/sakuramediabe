@@ -1,11 +1,15 @@
 from datetime import datetime
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from src.config.config import settings
-from src.model import Indexer
+from src.model import (
+    DownloadClient,
+    Indexer,
+    IndexerDownloadClient,
+    MediaLibrary,
+)
 from src.service.transfers.downloads import search_service
 from src.service.transfers.downloads.search_service import (
     TorznabClient,
@@ -43,21 +47,13 @@ TORZNAB_HTML_TITLE_RESPONSE = """
 """
 
 
-class _IndexerQuery:
-    def __init__(self, indexers):
-        self.indexers = indexers
-
-    def order_by(self, *_args):
-        return self
-
-    def __iter__(self):
-        return iter(self.indexers)
-
-
 class _FakeHttpClient:
-    def __init__(self, failing_urls=None):
+    def __init__(self, *, failing_urls=None, body: str = TORZNAB_RESPONSE):
         self.calls: list[str] = []
-        self.failing_urls = failing_urls or {"http://bad-indexer/api"}
+        self.failing_urls = (
+            {"http://bad-indexer/api"} if failing_urls is None else set(failing_urls)
+        )
+        self.body = body
 
     def get(self, url, *, params):
         self.calls.append(url)
@@ -68,44 +64,36 @@ class _FakeHttpClient:
             )
         return httpx.Response(
             200,
-            text=TORZNAB_RESPONSE,
+            text=self.body,
             request=httpx.Request("GET", url, params=params),
         )
 
 
-def _patch_indexers(monkeypatch):
-    bad_indexer = SimpleNamespace(
-        id=1,
-        name="bad-indexer",
-        url="http://bad-indexer/api",
-        kind="pt",
-        api_key=None,
+def _seed_indexers() -> tuple[DownloadClient, DownloadClient]:
+    library = MediaLibrary.create(
+        name="torznab-lib", provider_key="test", provider_config={}
     )
-    good_indexer = SimpleNamespace(
-        id=2,
-        name="good-indexer",
-        url="http://good-indexer/api",
-        kind="pt",
-        api_key=None,
+    bad_client = DownloadClient.create(
+        name="bad-client", library=library, provider_config={}
     )
-    download_clients = {
-        1: [SimpleNamespace(id=11, name="bad-client")],
-        2: [SimpleNamespace(id=22, name="good-client")],
-    }
-    monkeypatch.setattr(
-        Indexer,
-        "select",
-        lambda *_args: _IndexerQuery([bad_indexer, good_indexer]),
+    good_client = DownloadClient.create(
+        name="good-client", library=library, provider_config={}
     )
-    monkeypatch.setattr(
-        search_service,
-        "_load_clients_by_indexer",
-        lambda: download_clients,
+    bad_indexer = Indexer.create(
+        name="bad-indexer", url="http://bad-indexer/api", kind="pt"
     )
+    good_indexer = Indexer.create(
+        name="good-indexer", url="http://good-indexer/api", kind="pt"
+    )
+    IndexerDownloadClient.create(indexer=bad_indexer, download_client=bad_client)
+    IndexerDownloadClient.create(indexer=good_indexer, download_client=good_client)
+    return bad_client, good_client
 
 
-def test_download_search_returns_results_when_one_indexer_fails(monkeypatch):
-    _patch_indexers(monkeypatch)
+def test_download_search_continues_when_one_indexer_fails_and_errors_when_all_fail(
+    test_db,
+):
+    _seed_indexers()
     http_client = _FakeHttpClient()
 
     candidates = search_service.search_candidates(
@@ -115,96 +103,52 @@ def test_download_search_returns_results_when_one_indexer_fails(monkeypatch):
 
     assert len(candidates) == 1
     assert candidates[0].indexer_name == "good-indexer"
-    assert http_client.calls == [
-        "http://bad-indexer/api",
-        "http://good-indexer/api",
-    ]
+    assert http_client.calls == ["http://bad-indexer/api", "http://good-indexer/api"]
+
+    all_fail = _FakeHttpClient(
+        failing_urls={"http://bad-indexer/api", "http://good-indexer/api"}
+    )
+    with pytest.raises(TorznabClientError):
+        TorznabClient(client=all_fail).search("SSNI-001", continue_on_error=True)
+    assert all_fail.calls == ["http://bad-indexer/api", "http://good-indexer/api"]
 
 
-def test_torznab_search_remains_strict_by_default(monkeypatch):
-    _patch_indexers(monkeypatch)
-    http_client = _FakeHttpClient()
+def test_torznab_search_is_strict_by_default_and_can_target_one_client(test_db):
+    _, good_client = _seed_indexers()
+    strict_http = _FakeHttpClient()
 
     with pytest.raises(TorznabClientError):
-        TorznabClient(client=http_client).search("SSNI-001")
+        TorznabClient(client=strict_http).search("SSNI-001")
+    assert strict_http.calls == ["http://bad-indexer/api"]
 
-    assert http_client.calls == ["http://bad-indexer/api"]
-
-
-def test_torznab_search_can_target_one_bound_download_client(monkeypatch):
-    _patch_indexers(monkeypatch)
-    http_client = _FakeHttpClient()
-
-    candidates = TorznabClient(client=http_client).search(
-        "SSNI-001",
-        download_client_id=22,
+    targeted_http = _FakeHttpClient()
+    candidates = TorznabClient(client=targeted_http).search(
+        "SSNI-001", download_client_id=good_client.id
     )
-
     assert len(candidates) == 1
-    assert candidates[0].resolved_client_id == 22
-    assert candidates[0].download_clients[0].id == 22
-    assert http_client.calls == ["http://good-indexer/api"]
+    assert candidates[0].resolved_client_id == good_client.id
+    assert candidates[0].download_clients[0].id == good_client.id
+    assert targeted_http.calls == ["http://good-indexer/api"]
 
 
-def test_torznab_search_still_reports_when_all_indexers_fail(monkeypatch):
-    _patch_indexers(monkeypatch)
-    http_client = _FakeHttpClient(
-        failing_urls={
-            "http://bad-indexer/api",
-            "http://good-indexer/api",
-        }
-    )
+def test_torznab_search_parses_fields_and_strips_html(test_db):
+    _, good_client = _seed_indexers()
 
-    with pytest.raises(TorznabClientError):
-        TorznabClient(client=http_client).search(
-            "SSNI-001",
-            continue_on_error=True,
-        )
+    standard = TorznabClient(client=_FakeHttpClient()).search(
+        "SSNI-001", download_client_id=good_client.id
+    )[0]
+    assert standard.title == "SSNI-001 1080p"
+    assert standard.release_title == "SSNI-001 1080p"
+    assert standard.description == ""
+    assert standard.published_at == datetime(2026, 10, 29, 12, 0, 0)
 
-    assert http_client.calls == [
-        "http://bad-indexer/api",
-        "http://good-indexer/api",
-    ]
-
-
-def test_torznab_search_strips_html_from_candidate_title(monkeypatch):
-    _patch_indexers(monkeypatch)
-
-    class HtmlTitleClient(_FakeHttpClient):
-        def get(self, url, *, params):
-            self.calls.append(url)
-            if url == "http://bad-indexer/api":
-                raise httpx.ConnectError(
-                    "connection failed",
-                    request=httpx.Request("GET", url),
-                )
-            return httpx.Response(
-                200,
-                text=TORZNAB_HTML_TITLE_RESPONSE,
-                request=httpx.Request("GET", url, params=params),
-            )
-
-    candidates = search_service.search_candidates(
+    html_candidate = search_service.search_candidates(
         movie_number="SSNI-001",
-        torznab_client=TorznabClient(client=HtmlTitleClient()),
-    )
-
-    assert candidates[0].title == "SSNI-001 uncensored 1080p & remux"
-
-
-def test_torznab_search_preserves_title_description_and_publish_date(monkeypatch):
-    _patch_indexers(monkeypatch)
-
-    candidates = TorznabClient(client=_FakeHttpClient()).search(
-        "SSNI-001",
-        download_client_id=22,
-    )
-
-    candidate = candidates[0]
-    assert candidate.title == "SSNI-001 1080p"
-    assert candidate.release_title == "SSNI-001 1080p"
-    assert candidate.description == ""
-    assert candidate.published_at == datetime(2026, 10, 29, 12, 0, 0)
+        torznab_client=TorznabClient(
+            client=_FakeHttpClient(body=TORZNAB_HTML_TITLE_RESPONSE)
+        ),
+    )[0]
+    assert html_candidate.title == "SSNI-001 uncensored 1080p & remux"
 
 
 def test_torznab_client_default_uses_configured_timeout(monkeypatch):

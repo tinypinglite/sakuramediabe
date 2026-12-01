@@ -359,7 +359,7 @@ def list_similar(
         items.append(
             SimilarMovieItem(
                 movie=movie,
-                can_play=bool(getattr(movie, "can_play", False)),
+                can_play=bool(movie.can_play),
                 similarity_score=score_by_target_id[target_id],
             )
         )

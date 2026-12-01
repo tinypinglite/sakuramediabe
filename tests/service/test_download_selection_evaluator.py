@@ -1,11 +1,11 @@
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 
 from src.schema.transfers.download_selection import (
     DownloadSelectionKeywordGroup,
     DownloadSelectionRanking,
     DownloadSelectionRules,
 )
+from src.schema.transfers.downloads import DownloadCandidateResource
 from src.service.transfers.downloads.selection_evaluator import (
     evaluate_and_rank,
     evaluate_candidate,
@@ -25,11 +25,14 @@ def _candidate(
     indexer_kind: str = "pt",
     indexer_name: str = "indexer-a",
     published_at: datetime | None = None,
-):
-    return SimpleNamespace(
+) -> DownloadCandidateResource:
+    return DownloadCandidateResource(
         source_uri=f"magnet:?xt={title}",
         indexer_name=indexer_name,
         indexer_kind=indexer_kind,
+        resolved_client_id=1,
+        resolved_client_name="client-a",
+        download_clients=[],
         movie_number="ABC-001",
         title=title,
         release_title=title,

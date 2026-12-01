@@ -1,7 +1,8 @@
-"""统一配置 API 的持久化与重启语义回归。"""
+"""统一配置 API 的持久化与兼容性回归。"""
 
 from __future__ import annotations
 
+import pytest
 import toml
 
 from src.config.config import (
@@ -10,131 +11,80 @@ from src.config.config import (
     settings,
     update_settings,
 )
-from src.service.system import config_service
 
 
-def _login(client, username: str, password: str) -> str:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": password},
-    )
-    return response.json()["access_token"]
+@pytest.fixture()
+def isolated_config_path(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
+    monkeypatch.setattr(settings, "plugins", settings.plugins.model_copy(deep=True))
+    return config_path
 
 
-def test_config_update_rejects_removed_javdb_host(
-    client,
-    account_user,
-    tmp_path,
-    monkeypatch,
+def test_config_api_get_patch_merge_and_reject_unknown(
+    client, auth_headers, isolated_config_path
 ):
-    config_path = tmp_path / "config.toml"
-    original_config_path = Settings.model_config["toml_file"]
-    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
-    headers = {
-        "Authorization": f"Bearer {_login(client, account_user.username, 'password123')}"
-    }
+    current = client.get("/config", headers=auth_headers)
+    assert current.status_code == 200
+    assert "effects" not in current.json()
 
-    try:
-        current = client.get("/config", headers=headers)
-        assert current.status_code == 200
-        assert "effects" not in current.json()
+    rejected = client.patch(
+        "/config",
+        headers=auth_headers,
+        json={"metadata": {"javdb_host": "config-restart-only.example"}},
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "unknown_config_field"
+    assert not isolated_config_path.exists()
+    assert not list(isolated_config_path.parent.glob(".config.toml.*.tmp"))
 
-        response = client.patch(
-            "/config",
-            headers=headers,
-            json={"metadata": {"javdb_host": "config-restart-only.example"}},
-        )
+    first = client.patch(
+        "/config",
+        headers=auth_headers,
+        json={
+            "media": {"allowed_min_video_file_size": 1},
+            "scheduler": {"movie_stats_sync_cron": "0 6 * * *", "worker_default_concurrency": 6},
+        },
+    )
+    assert first.status_code == 200, first.text
 
-        assert response.status_code == 422, response.text
-        assert response.json()["error"]["code"] == "unknown_config_field"
-        assert not config_path.exists()
-        assert not list(tmp_path.glob(".config.toml.*.tmp"))
-    finally:
-        Settings.model_config["toml_file"] = original_config_path
+    plugin_update = Settings.model_validate(settings.model_dump())
+    plugin_update.plugins.settings = {"demo_plugin": {"enabled": True}}
+    update_settings(plugin_update)
 
-
-def test_config_updates_merge_from_disk_and_survive_plugin_updates(tmp_path, monkeypatch):
-    config_path = tmp_path / "config.toml"
-    original_config_path = Settings.model_config["toml_file"]
-    original_plugins = settings.plugins.model_copy(deep=True)
-    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
-
-    try:
-        config_service.update_config(
-            {"media": {"allowed_min_video_file_size": 1}}
-        )
-        config_service.update_config(
-            {
-                "scheduler": {
-                    "movie_stats_sync_cron": "0 6 * * *",
-                    "worker_default_concurrency": 6,
-                }
-            }
-        )
-        persisted = toml.load(config_path)
-        assert persisted["media"]["allowed_min_video_file_size"] == 1
-        assert persisted["scheduler"]["movie_stats_sync_cron"] == "0 6 * * *"
-        assert persisted["scheduler"]["worker_default_concurrency"] == 6
-
-        plugin_update = Settings.model_validate(settings.model_dump())
-        plugin_update.plugins.settings = {"demo_plugin": {"enabled": True}}
-        update_settings(plugin_update)
-
-        persisted = toml.load(config_path)
-        assert persisted["media"]["allowed_min_video_file_size"] == 1
-        assert persisted["scheduler"]["movie_stats_sync_cron"] == "0 6 * * *"
-        assert persisted["plugins"]["settings"] == {"demo_plugin": {"enabled": True}}
-
-        config_service.update_config({"media": {"allowed_min_video_file_size": 2}})
-        persisted = toml.load(config_path)
-        assert persisted["media"]["allowed_min_video_file_size"] == 2
-        assert persisted["plugins"]["settings"] == {"demo_plugin": {"enabled": True}}
-    finally:
-        settings.plugins = original_plugins
-        Settings.model_config["toml_file"] = original_config_path
+    second = client.patch(
+        "/config",
+        headers=auth_headers,
+        json={"media": {"allowed_min_video_file_size": 2}},
+    )
+    assert second.status_code == 200, second.text
+    persisted = toml.load(isolated_config_path)
+    assert persisted["media"]["allowed_min_video_file_size"] == 2
+    assert persisted["scheduler"]["movie_stats_sync_cron"] == "0 6 * * *"
+    assert persisted["scheduler"]["worker_default_concurrency"] == 6
+    assert persisted["plugins"]["settings"] == {"demo_plugin": {"enabled": True}}
 
 
-def test_settings_load_config_written_by_v06_with_obsolete_keys(tmp_path, monkeypatch):
-    """v0.6.x 写盘时残留的旧键必须能原样加载，不影响升到 v0.7.0。"""
-    config_path = tmp_path / "config.toml"
-    original_config_path = Settings.model_config["toml_file"]
-    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
-    config_path.write_text(
+def test_settings_load_obsolete_keys_and_preserve_custom_endpoint(
+    isolated_config_path, monkeypatch
+):
+    """v0.6.x 写盘时残留的旧键必须能原样加载，且自定义端点不被首启覆盖。"""
+    custom_url = "https://embedding.example.test/v1"
+    monkeypatch.setattr(settings.auth, "secret_key", "test-secret")
+    monkeypatch.setattr(settings.auth, "file_signature_secret", "test-file-secret")
+    isolated_config_path.write_text(
         toml.dumps(
             {
-                "media": {
-                    "allowed_min_video_file_size": 1,
-                    "inner_sub_tags": ["中字"],
-                },
+                "media": {"allowed_min_video_file_size": 1, "inner_sub_tags": ["中字"]},
                 "media_import": {"browse_roots": ["/mnt"]},
                 "metadata": {"javdb_host": "custom.example"},
+                "image_search": {"inference_base_url": custom_url},
                 "unrelated": {"value": "keep"},
             }
         ),
         encoding="utf-8",
     )
 
-    try:
-        loaded = Settings()
-        assert loaded.media.allowed_min_video_file_size == 1
-    finally:
-        Settings.model_config["toml_file"] = original_config_path
-
-
-def test_ensure_runtime_config_preserves_custom_image_search_endpoint(tmp_path, monkeypatch):
-    config_path = tmp_path / "config.toml"
-    original_config_path = Settings.model_config["toml_file"]
-    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
-    monkeypatch.setattr(settings.auth, "secret_key", "test-secret")
-    monkeypatch.setattr(settings.auth, "file_signature_secret", "test-file-secret")
-    custom_url = "https://embedding.example.test/v1"
-    config_path.write_text(
-        toml.dumps({"image_search": {"inference_base_url": custom_url}}),
-        encoding="utf-8",
-    )
-
-    try:
-        assert ensure_runtime_config() is False
-        assert toml.load(config_path)["image_search"]["inference_base_url"] == custom_url
-    finally:
-        Settings.model_config["toml_file"] = original_config_path
+    assert Settings().media.allowed_min_video_file_size == 1
+    assert ensure_runtime_config() is False
+    assert toml.load(isolated_config_path)["image_search"]["inference_base_url"] == custom_url

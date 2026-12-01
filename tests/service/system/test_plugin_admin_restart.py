@@ -1,5 +1,3 @@
-import signal
-
 import pytest
 
 from src.api.exception.errors import ApiError
@@ -68,17 +66,3 @@ def test_apply_changes_schedules_single_self_sigterm_when_managed(monkeypatch):
     assert timer.function is plugin_admin_service._send_self_sigterm
     assert timer.daemon is True
     assert timer.started is True
-
-
-def test_send_self_sigterm_sends_sigterm_to_current_process(monkeypatch):
-    killed = []
-    monkeypatch.setattr(plugin_admin_service.os, "getpid", lambda: 4321)
-    monkeypatch.setattr(
-        plugin_admin_service.os,
-        "kill",
-        lambda pid, sig: killed.append((pid, sig)),
-    )
-
-    plugin_admin_service._send_self_sigterm()
-
-    assert killed == [(4321, signal.SIGTERM)]

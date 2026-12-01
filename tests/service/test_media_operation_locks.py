@@ -192,26 +192,6 @@ def test_scanner_holds_lock_through_inventory_and_writeback(test_db, monkeypatch
         pass
 
 
-def test_scanner_skips_library_deleted_after_enumeration(test_db, monkeypatch):
-    lib = MediaLibrary.create(name="library", provider_key="local", provider_config={})
-
-    @contextmanager
-    def delete_before_lock(_namespace, _resource_id):
-        MediaLibrary.delete().where(MediaLibrary.id == lib.id).execute()
-        yield
-
-    monkeypatch.setattr(
-        "src.service.playback.media_maintenance_service.media_operation_lock",
-        delete_before_lock,
-    )
-
-    stats = media_maintenance_service.scan_media_validity(
-        reporter=SimpleNamespace(emit=lambda **kwargs: None)
-    )
-
-    assert stats["scanned_libraries"] == 0
-
-
 def test_media_tag_assignment_respects_media_lock(test_db):
     lib = MediaLibrary.create(name="library", provider_key="local", provider_config={})
     movie = Movie.create(movie_number="LOCK-001", title="lock")

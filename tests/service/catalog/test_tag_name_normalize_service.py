@@ -49,3 +49,12 @@ def test_normalize_renames_when_target_does_not_exist_and_is_idempotent(test_db)
     assert Tag.get_by_id(tag.id).name == "巨乳"
     assert second["renamed"] == 0
     assert second["merged"] == 0
+
+
+def test_resolve_tag_name_maps_known_and_preserves_unknown():
+    assert tag_service.resolve_tag_name("顏射", "zh-CN") == "颜射"
+    assert tag_service.resolve_tag_name("Big tits", "zh-CN") == "巨乳"
+    assert tag_service.resolve_tag_name("4K", "zh-CN") == "4K"
+    assert tag_service.resolve_tag_name("巨乳", "en") == "Big Tits"
+    assert tag_service.resolve_tag_name("不存在的标签", "zh-CN") == "不存在的标签"
+    assert tag_service.resolve_tag_name("颜射", "en") == "颜射"

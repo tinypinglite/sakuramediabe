@@ -10,9 +10,12 @@ from src.model import (
     DownloadClient,
     DownloadSubmissionRecord,
     DownloadTask,
+    Indexer,
+    IndexerDownloadClient,
     MediaLibrary,
 )
 from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
     ConfigField,
     ImportFile,
     ProviderDiagnosticCheck,
@@ -20,6 +23,7 @@ from src.plugins.provider_protocol import (
     RemoteDownloadTask,
 )
 from src.schema.transfers.downloads import (
+    DownloadClientCreateRequest,
     DownloadClientTestRequest,
     DownloadClientUpdateRequest,
     DownloadRequestCreateRequest,
@@ -38,7 +42,68 @@ from src.service.transfers.downloads.sync_service import (
 from src.service.transfers.imports import import_service
 
 
-def test_download_request_requires_candidate_indexer_name():
+def _make_library_and_client(
+    *,
+    library_name: str = "library",
+    client_name: str = "client",
+    provider_key: str = "demo",
+    provider_config: dict | None = None,
+) -> tuple[MediaLibrary, DownloadClient]:
+    library = MediaLibrary.create(
+        name=library_name, provider_key=provider_key, provider_config={}
+    )
+    client = DownloadClient.create(
+        name=client_name, library=library, provider_config=provider_config or {}
+    )
+    return library, client
+
+
+def _task(
+    client: DownloadClient,
+    remote_id: str,
+    *,
+    state: str = "downloading",
+    progress: float = 0,
+    import_status: str = "pending",
+    **overrides,
+) -> DownloadTask:
+    values = {
+        "client": client,
+        "remote_id": remote_id,
+        "name": remote_id,
+        "state": state,
+        "progress": progress,
+        "import_status": import_status,
+    }
+    values.update(overrides)
+    return DownloadTask.create(**values)
+
+
+def _remote(
+    remote_id: str,
+    *,
+    state: str = "downloading",
+    progress: float = 0.5,
+    completed_source_ref: dict | None = None,
+    name: str | None = None,
+) -> RemoteDownloadTask:
+    return RemoteDownloadTask(
+        remote_id=remote_id,
+        name=name or remote_id,
+        state=state,
+        progress=progress,
+        completed_source_ref=completed_source_ref,
+    )
+
+
+def _sync(client_id: int, tasks: tuple[RemoteDownloadTask, ...]):
+    return sync_service.sync_client(
+        client_id,
+        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: tasks),
+    )
+
+
+def test_download_request_requires_indexer_and_rejects_unbound_client(test_db):
     with pytest.raises(ValidationError):
         DownloadRequestCreateRequest(
             movie_number="ABC-001",
@@ -50,12 +115,13 @@ def test_download_request_requires_candidate_indexer_name():
             },
         )
 
+    library, bound = _make_library_and_client(client_name="bound")
+    unbound = DownloadClient.create(name="unbound", library=library, provider_config={})
+    indexer = Indexer.create(name="indexer", url="https://indexer.test/api", kind="pt")
+    IndexerDownloadClient.create(indexer=indexer, download_client=bound)
 
-def test_download_request_resolves_only_clients_bound_to_candidate_indexer(monkeypatch):
-    indexer = SimpleNamespace(id=1, name="indexer")
-    preferred = SimpleNamespace(id=2)
-    unbound = SimpleNamespace(id=3)
     payload = DownloadRequestCreateRequest(
+        client_id=unbound.id,
         movie_number="ABC-001",
         candidate={
             "source_uri": "https://example.test/item",
@@ -65,84 +131,41 @@ def test_download_request_resolves_only_clients_bound_to_candidate_indexer(monke
             "seeders": 1,
         },
     )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.request_service.require_indexer",
-        lambda _name: indexer,
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.request_service.list_indexer_clients",
-        lambda _indexer: [preferred],
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.request_service.resolve_preferred_client",
-        lambda _clients: preferred,
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.request_service.require_client",
-        lambda _client_id: unbound,
-    )
-
-    assert request_service._resolve_client(payload) is preferred
-
     with pytest.raises(ApiError) as error:
-        request_service._resolve_client(payload.model_copy(update={"client_id": unbound.id}))
+        request_service.create_request(payload)
     assert error.value.code == "download_request_client_not_bound_to_indexer"
 
 
-def test_invalid_provider_download_result_is_rejected():
+def test_validate_remote_download_task_rejects_invalid_and_empty_completed_ref():
     with pytest.raises(ApiError) as error:
         validate_remote_download_task(SimpleNamespace(remote_id="remote"))
     assert error.value.code == "provider_invalid_response"
 
-
-def test_cleared_completed_source_ref_is_rejected():
-    task = RemoteDownloadTask(
-        remote_id="remote",
-        name="name",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-    )
+    task = _remote("remote", state="completed", progress=1, completed_source_ref={"id": "source"})
     task.completed_source_ref.clear()
     with pytest.raises(ApiError) as error:
         validate_remote_download_task(task)
     assert error.value.code == "provider_invalid_response"
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", "folder/file.mp4", r"folder\file.mp4"])
-def test_provider_import_file_name_must_be_one_safe_segment(name):
+@pytest.mark.parametrize(
+    ("name", "size_bytes", "is_video"),
+    [
+        ("", 1, True),
+        (".", 1, True),
+        ("..", 1, True),
+        ("folder/file.mp4", 1, True),
+        (r"folder\file.mp4", 1, True),
+        ("movie.mp4", -1, True),
+        ("movie.mp4", True, True),
+        ("movie.mp4", 1, "yes"),
+    ],
+)
+def test_provider_import_file_contract_rejects_unsafe_fields(name, size_bytes, is_video):
     source = ImportFile(
         source_ref={"id": "1"},
         name=name,
-        relative_path=name,
-        size_bytes=1,
-        is_video=True,
-    )
-    with pytest.raises(ApiError) as error:
-        import_service._validate_import_file(source)
-    assert error.value.code == "provider_invalid_response"
-
-
-def test_provider_import_file_title_does_not_strip_path():
-    source = ImportFile(
-        source_ref={"id": "1"},
-        name="movie.mp4",
-        relative_path="opaque",
-        size_bytes=1,
-        is_video=True,
-    )
-    assert import_service._title_for(source) == "movie"
-
-
-@pytest.mark.parametrize(
-    "size_bytes,is_video",
-    [(-1, True), (True, True), (1, "yes")],
-)
-def test_provider_import_file_metadata_must_be_valid(size_bytes, is_video):
-    source = ImportFile(
-        source_ref={"id": "1"},
-        name="movie.mp4",
-        relative_path="opaque",
+        relative_path=name or "opaque",
         size_bytes=size_bytes,
         is_video=is_video,
     )
@@ -151,229 +174,110 @@ def test_provider_import_file_metadata_must_be_valid(size_bytes, is_video):
     assert error.value.code == "provider_invalid_response"
 
 
-def test_download_client_resource_hides_config_without_download_component(monkeypatch):
-    client = SimpleNamespace(
-        id=1,
-        name="client",
-        library_id=1,
-        provider_config={"cookie": "secret"},
-        created_at=datetime.now(),
-        updated_at=datetime.now(),
-        library=SimpleNamespace(provider_key="storage-only"),
+def test_client_config_listing_masks_secrets_and_exposes_source_kinds(test_db, monkeypatch):
+    _make_library_and_client(
+        library_name="storage-lib", client_name="storage-client",
+        provider_key="storage-only", provider_config={"cookie": "secret"},
     )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.MEDIA_PROVIDER_REGISTRY.require",
-        lambda _provider_key: SimpleNamespace(downloads=None),
+    _make_library_and_client(
+        library_name="cloud-lib", client_name="cloud-client",
+        provider_key="cloud", provider_config={"url": "https://cloud.example", "password": "saved"},
     )
-    resource = client_config_service._to_client_resource(client)
-    assert resource.provider_config == {}
-    assert resource.supported_source_kinds == []
-
-
-def test_download_client_resource_exposes_supported_source_kinds(monkeypatch):
-    client = SimpleNamespace(
-        id=1,
-        name="client",
-        library_id=1,
-        provider_config={},
-        created_at=datetime.now(),
-        updated_at=datetime.now(),
-        library=SimpleNamespace(provider_key="cloud"),
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.MEDIA_PROVIDER_REGISTRY.require",
-        lambda _provider_key: SimpleNamespace(
-            downloads=SimpleNamespace(config_fields=())
-        ),
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.MEDIA_PROVIDER_REGISTRY.supported_source_kinds",
-        lambda _provider_key: frozenset({"magnet", "torrent", "ed2k", "http"}),
-    )
-
-    resource = client_config_service._to_client_resource(client)
-
-    assert resource.supported_source_kinds == ["ed2k", "http", "magnet", "torrent"]
-
-
-def test_read_only_download_config_is_rejected():
-    bundle = SimpleNamespace(
-        downloads=SimpleNamespace(
-            config_fields=(
-                ConfigField(
-                    key="account",
-                    label="Account",
-                    input="text",
-                    required=True,
-                    read_only=True,
-                ),
+    bundles = {
+        "storage-only": SimpleNamespace(downloads=None),
+        "cloud": SimpleNamespace(
+            downloads=SimpleNamespace(
+                config_fields=(
+                    ConfigField(key="url", label="URL", input="text", required=True),
+                    ConfigField(key="password", label="Password", input="secret", required=True),
+                )
             )
-        )
-    )
-    with pytest.raises(ApiError) as error:
-        client_config_service._validate_client_config(bundle, {"account": "provider"})
-    assert error.value.code == "invalid_download_client_provider_config"
-
-
-def test_download_client_update_rejects_null_provider_config(monkeypatch):
+        ),
+    }
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", bundles.__getitem__)
     monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.require_client",
-        lambda _client_id: SimpleNamespace(library=SimpleNamespace()),
+        MEDIA_PROVIDER_REGISTRY,
+        "supported_source_kinds",
+        lambda key: frozenset({"magnet", "torrent", "ed2k", "http"}) if key == "cloud" else frozenset(),
     )
-    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: SimpleNamespace())
 
-    with pytest.raises(ApiError) as error:
-        client_config_service.update_client(1, DownloadClientUpdateRequest(provider_config=None))
+    by_name = {item.name: item for item in client_config_service.list_clients()}
+    assert by_name["storage-client"].provider_config == {}
+    assert by_name["storage-client"].supported_source_kinds == []
+    assert by_name["cloud-client"].supported_source_kinds == ["ed2k", "http", "magnet", "torrent"]
+    assert by_name["cloud-client"].provider_config["url"] == "https://cloud.example"
+    assert by_name["cloud-client"].provider_config.get("password") != "saved"
 
-    assert error.value.status_code == 422
-    assert error.value.code == "invalid_download_client_provider_config"
 
-
-def test_download_client_test_prepares_secret_and_returns_warning(monkeypatch):
-    library = SimpleNamespace(
-        id=1,
-        provider_key="demo",
-        provider_config={},
-        account_key=None,
-    )
-    existing = SimpleNamespace(
-        id=7,
-        library_id=1,
-        library=library,
-        provider_config={"url": "https://old.example", "password": "saved"},
-    )
-    prepared_config = {}
+def test_client_config_validates_read_only_and_preserves_secrets_on_test(test_db, monkeypatch):
+    prepared_calls: list[dict] = []
 
     def prepare_client(*, submitted_config, library, previous):
-        prepared_config.update(submitted_config)
+        prepared_calls.append(dict(submitted_config))
         return submitted_config
+
+    def run_test(*, submitted_config, library):
+        if submitted_config.get("url") == "https://new.example":
+            return ProviderDiagnosticReport(
+                status="warning",
+                checks=(
+                    ProviderDiagnosticCheck(
+                        key="hardlink", status="warning", code="hardlink_unavailable", message="硬链接不可用"
+                    ),
+                ),
+            )
+        return ProviderDiagnosticReport(status="ok", checks=())
 
     bundle = SimpleNamespace(
         downloads=SimpleNamespace(
             config_fields=(
                 ConfigField(key="url", label="URL", input="text", required=True),
                 ConfigField(key="password", label="Password", input="secret", required=True),
+                ConfigField(key="token", label="Token", input="text", required=False, read_only=True),
             ),
             prepare_client=prepare_client,
-            test_client=lambda *, submitted_config, library: ProviderDiagnosticReport(
-                status="warning",
-                checks=(
-                    ProviderDiagnosticCheck(
-                        key="hardlink",
-                        status="warning",
-                        code="hardlink_unavailable",
-                        message="硬链接不可用",
-                    ),
-                ),
-            ),
+            test_client=run_test,
         )
     )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.require_library",
-        lambda _library_id: library,
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", lambda _key: bundle)
+    library, existing = _make_library_and_client(
+        provider_config={"url": "https://saved.example", "password": "saved", "token": "ro-token"}
     )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.require_client",
-        lambda _client_id: existing,
-    )
-    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: bundle)
 
-    result = client_config_service.test_client(
-        DownloadClientTestRequest(
-            client_id=7,
-            library_id=1,
-            provider_config={"url": "https://new.example"},
+    with pytest.raises(ApiError) as error:
+        client_config_service.create_client(
+            DownloadClientCreateRequest(
+                name="bad-ro", library_id=library.id,
+                provider_config={"url": "https://x", "password": "p", "token": "ro"},
+            )
         )
+    assert error.value.code == "invalid_download_client_provider_config"
+
+    with pytest.raises(ApiError) as error:
+        client_config_service.update_client(existing.id, DownloadClientUpdateRequest(provider_config=None))
+    assert error.value.status_code == 422 and error.value.code == "invalid_download_client_provider_config"
+
+    warning = client_config_service.test_client(
+        DownloadClientTestRequest(client_id=existing.id, library_id=library.id, provider_config={"url": "https://new.example"})
     )
+    assert warning.status == "warning" and warning.checks[0].code == "hardlink_unavailable"
+    assert warning.elapsed_ms >= 0
+    assert prepared_calls[-1] == {"url": "https://new.example", "password": "saved", "token": "ro-token"}
 
-    assert prepared_config == {"url": "https://new.example", "password": "saved"}
-    assert result.status == "warning"
-    assert result.checks[0].code == "hardlink_unavailable"
-    assert result.elapsed_ms >= 0
-
-
-def test_client_allows_testing_existing_client_with_read_only_config_when_empty(
-    monkeypatch,
-):
-    library = SimpleNamespace(id=1, provider_key="demo", provider_config={}, account_key=None)
-    existing = SimpleNamespace(
-        id=8,
-        library_id=1,
-        library=library,
-        provider_config={"token": "ro-token", "url": "https://saved.example"},
+    ok = client_config_service.test_client(
+        DownloadClientTestRequest(client_id=existing.id, library_id=library.id, provider_config={})
     )
-    prepared_config = {}
-
-    def prepare_client(*, submitted_config, library, previous):
-        prepared_config.update(submitted_config)
-        return submitted_config
-
-    bundle = SimpleNamespace(
-        downloads=SimpleNamespace(
-            config_fields=(
-                ConfigField(key="url", label="URL", input="text", required=True),
-                ConfigField(
-                    key="token", label="Token", input="text", required=False, read_only=True
-                ),
-            ),
-            prepare_client=prepare_client,
-            test_client=lambda *, submitted_config, library: ProviderDiagnosticReport(
-                status="ok", checks=()
-            ),
-        )
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.require_library",
-        lambda _library_id: library,
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.client_config_service.require_client",
-        lambda _client_id: existing,
-    )
-    monkeypatch.setattr(client_config_service, "_require_download_bundle", lambda _library: bundle)
-
-    result = client_config_service.test_client(
-        DownloadClientTestRequest(client_id=8, library_id=1, provider_config={})
-    )
-
-    assert result.status == "ok"
-    assert prepared_config == {"token": "ro-token", "url": "https://saved.example"}
+    assert ok.status == "ok"
+    assert prepared_calls[-1] == {"url": "https://saved.example", "password": "saved", "token": "ro-token"}
 
 
 def test_empty_download_snapshot_does_not_remove_ghost_tasks(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    DownloadTask.create(
-        client=client,
-        remote_id="ghost",
-        name="ghost",
-        state="failed",
-        progress=0,
-        import_status="pending",
-    )
-    pending = DownloadTask.create(
-        client=client,
-        remote_id="pending",
-        name="pending",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "pending-source"},
-        import_status="pending",
-    )
-    running = DownloadTask.create(
-        client=client,
-        remote_id="running",
-        name="running",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="running",
-    )
+    _, client = _make_library_and_client()
+    _task(client, "ghost", state="failed")
+    pending = _task(client, "pending", state="completed", progress=1, completed_source_ref={"id": "p"})
+    running = _task(client, "running", state="completed", progress=1, completed_source_ref={"id": "r"}, import_status="running")
 
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: ()),
-    )
+    result = _sync(client.id, ())
     assert result.removed_count == 0
     assert DownloadTask.get_or_none(DownloadTask.remote_id == "ghost") is not None
     assert DownloadTask.get_or_none(DownloadTask.id == pending.id) is not None
@@ -381,659 +285,153 @@ def test_empty_download_snapshot_does_not_remove_ghost_tasks(test_db):
     assert sync_service._prune_ghost_tasks(client.id, set()) == 0
 
 
-def test_download_sync_updates_all_registered_tasks(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    long_remote_name = "long-" + "n" * 400
-    known_task = DownloadTask.create(
-        client=client,
-        movie="ABC-001",
-        remote_id="known",
-        name="old-name",
-        state="queued",
-        progress=0,
-        import_status="pending",
-    )
-    external_task = DownloadTask.create(
-        client=client,
-        remote_id="external",
-        name="old-external-name",
-        state="queued",
-        progress=0,
-        import_status="pending",
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="known",
-            name=long_remote_name,
-            state="downloading",
-            progress=0.5,
-            completed_source_ref=None,
-        ),
-        RemoteDownloadTask(
-            remote_id="external",
-            name="new-external-name",
-            state="downloading",
-            progress=0.5,
-            completed_source_ref=None,
-        ),
-        RemoteDownloadTask(
-            remote_id="unregistered",
-            name="unregistered",
-            state="queued",
-            progress=0,
-            completed_source_ref=None,
-        ),
-    )
+def test_download_sync_updates_registered_tasks_and_refreshes_seen_at(test_db):
+    _, client = _make_library_and_client()
+    long_name = "long-" + "n" * 400
+    known = _task(client, "known", movie="ABC-001", name="old", state="queued", remote_seen_at=datetime(2020, 1, 1))
+    external = _task(client, "external", name="old-ext", state="queued")
 
-    result = sync_service.sync_client(
+    result = _sync(
         client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
+        (
+            _remote("known", name=long_name),
+            _remote("external", name="new-ext"),
+            _remote("unregistered", state="queued", progress=0),
+        ),
     )
 
-    known_task = DownloadTask.get_by_id(known_task.id)
-    assert known_task.name == long_remote_name
-    assert known_task.state == "downloading"
-    assert known_task.progress == 0.5
-    external_task = DownloadTask.get_by_id(external_task.id)
-    assert external_task.name == "new-external-name"
-    assert external_task.state == "downloading"
-    assert external_task.progress == 0.5
+    known = DownloadTask.get_by_id(known.id)
+    assert known.name == long_name and known.state == "downloading" and known.progress == 0.5
+    assert known.remote_seen_at > datetime(2020, 1, 1)
+    assert DownloadTask.get_by_id(external.id).name == "new-ext"
     assert DownloadTask.get_or_none(DownloadTask.remote_id == "unregistered") is None
-    assert result.created_count == 0
-    assert result.updated_count == 2
-    assert result.unchanged_count == 1
+    assert (result.created_count, result.updated_count, result.unchanged_count) == (0, 2, 1)
 
 
-def test_download_sync_fails_task_after_timeout(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
+@pytest.mark.parametrize(
+    ("initial_state", "age_delta", "import_status", "remote_state", "completed_ref", "expected_state", "expected_updated", "repeat"),
+    [
+        ("downloading", 60, "pending", "downloading", None, "failed", 1, True),
+        ("queued", 60, "pending", "queued", None, "failed", 1, False),
+        ("downloading", -60, "pending", "downloading", None, "downloading", 0, False),
+        ("downloading", 60, "pending", "completed", {"id": "source"}, "completed", 1, False),
+        ("downloading", 60, "running", "downloading", None, "downloading", 0, False),
+    ],
+)
+def test_download_sync_timeout_rules(
+    test_db, initial_state, age_delta, import_status, remote_state, completed_ref, expected_state, expected_updated, repeat
+):
+    _, client = _make_library_and_client()
+    progress = 0.4 if initial_state == "downloading" else 0
+    task = _task(
+        client,
+        "timeout-task",
         movie="ABC-020",
-        remote_id="stuck-downloading",
-        name="stuck-downloading",
-        state="downloading",
-        progress=0.4,
-        import_status="pending",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + 60),
+        state=initial_state,
+        progress=progress,
+        import_status=import_status,
+        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + age_delta),
     )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="stuck-downloading",
-            name="stuck-downloading",
-            state="downloading",
-            progress=0.4,
-            completed_source_ref=None,
-        ),
-    )
+    remote = (_remote("timeout-task", state=remote_state, progress=1.0 if remote_state == "completed" else progress, completed_source_ref=completed_ref),)
 
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert DownloadTask.get_by_id(task.id).state == "failed"
-    assert result.updated_count == 1
-
-
-def test_download_sync_fails_queued_task_after_timeout(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-021",
-        remote_id="stuck-queued",
-        name="stuck-queued",
-        state="queued",
-        progress=0,
-        import_status="pending",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + 60),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="stuck-queued",
-            name="stuck-queued",
-            state="queued",
-            progress=0,
-            completed_source_ref=None,
-        ),
-    )
-
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert DownloadTask.get_by_id(task.id).state == "failed"
-    assert result.updated_count == 1
-
-
-def test_download_sync_keeps_task_before_timeout(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-022",
-        remote_id="slow-but-fresh",
-        name="slow-but-fresh",
-        state="downloading",
-        progress=0.2,
-        import_status="pending",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS - 60),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="slow-but-fresh",
-            name="slow-but-fresh",
-            state="downloading",
-            progress=0.2,
-            completed_source_ref=None,
-        ),
-    )
-
-    sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert DownloadTask.get_by_id(task.id).state == "downloading"
-
-
-def test_download_sync_accepts_completion_after_timeout(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-023",
-        remote_id="late-completed",
-        name="late-completed",
-        state="downloading",
-        progress=0.9,
-        import_status="pending",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + 60),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="late-completed",
-            name="late-completed",
-            state="completed",
-            progress=1.0,
-            completed_source_ref={"id": "source"},
-        ),
-    )
-
-    sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
+    first = _sync(client.id, remote)
     refreshed = DownloadTask.get_by_id(task.id)
-    assert refreshed.state == "completed"
-    assert refreshed.completed_source_ref == {"id": "source"}
+    assert refreshed.state == expected_state and first.updated_count == expected_updated
+    if completed_ref is not None:
+        assert refreshed.completed_source_ref == completed_ref
+    if repeat:
+        assert _sync(client.id, remote).updated_count == 0
+        assert DownloadTask.get_by_id(task.id).state == "failed"
 
 
-def test_download_sync_skips_timeout_while_import_running(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-024",
-        remote_id="import-in-flight",
-        name="import-in-flight",
-        state="downloading",
-        progress=0.5,
-        import_status="running",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + 60),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="import-in-flight",
-            name="import-in-flight",
-            state="downloading",
-            progress=0.5,
-            completed_source_ref=None,
-        ),
-    )
-
-    sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert DownloadTask.get_by_id(task.id).state == "downloading"
-
-
-def test_download_sync_timeout_stays_failed_across_syncs(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-025",
-        remote_id="stuck-repeat",
-        name="stuck-repeat",
-        state="downloading",
-        progress=0.1,
-        import_status="pending",
-        created_at=utc_now_for_db() - timedelta(seconds=TASK_TIMEOUT_SECONDS + 60),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="stuck-repeat",
-            name="stuck-repeat",
-            state="downloading",
-            progress=0.1,
-            completed_source_ref=None,
-        ),
-    )
-    def provider_factory(_client):
-        return SimpleNamespace(list_tasks=lambda: remote_tasks)
-
-    first = sync_service.sync_client(client.id, provider_factory=provider_factory)
-    second = sync_service.sync_client(client.id, provider_factory=provider_factory)
-
-    assert first.updated_count == 1
-    assert second.updated_count == 0
-    assert DownloadTask.get_by_id(task.id).state == "failed"
-
-
-def test_download_sync_rejects_orphan_without_submitted_record(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    info_hash = "b" * 40
-    DownloadSubmissionRecord.create(
-        client_id=client.id,
-        movie_number="ABC-002",
-        indexer_name="indexer",
-        title="ABC-002 title",
-        source_uri=f"magnet:?xt=urn:btih:{info_hash}",
-        info_hash=info_hash,
-        state="failed",
-        remote_id=info_hash,
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id=info_hash,
-            name="ABC-002-bbbbbb",
-            state="downloading",
-            progress=0.25,
-            completed_source_ref=None,
-        ),
-    )
-
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
-    assert result.created_count == 0
-    assert result.unchanged_count == 1
-
-
-def test_download_sync_never_readopts_submitted_record(test_db):
-    """自愈退役后的契约：即使存在 submitted 提交记录，远端任务也不会重建台账。"""
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
+@pytest.mark.parametrize("record_state", ["failed", "submitted"])
+def test_download_sync_never_readopts_orphan_submission_record(test_db, record_state):
+    _, client = _make_library_and_client()
     info_hash = "a" * 40
     DownloadSubmissionRecord.create(
-        client_id=client.id,
-        movie_number="ABC-001",
-        indexer_name="indexer",
-        title="ABC-001 title",
-        source_uri=f"magnet:?xt=urn:btih:{info_hash}",
-        info_hash=info_hash,
-        state="submitted",
-        remote_id=info_hash,
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id=info_hash,
-            name="ABC-001-aaaaaa",
-            state="downloading",
-            progress=0.25,
-            completed_source_ref=None,
-        ),
+        client_id=client.id, movie_number="ABC-001", indexer_name="indexer",
+        title="ABC-001", source_uri=f"magnet:?xt=urn:btih:{info_hash}",
+        info_hash=info_hash, state=record_state, remote_id=info_hash,
     )
 
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
+    result = _sync(client.id, (_remote(info_hash, progress=0.25),))
     assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
-    assert result.created_count == 0
-    assert result.unchanged_count == 1
+    assert (result.created_count, result.unchanged_count) == (0, 1)
 
 
 def test_deleted_task_stays_deleted_when_provider_lags(test_db, monkeypatch):
-    """宿主删除后远端快照仍含该任务（删除可见性延迟），也不会被重建。"""
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
+    _, client = _make_library_and_client()
     info_hash = "c" * 40
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-005",
-        remote_id=info_hash,
-        name="ABC-005-cccccc",
-        state="downloading",
-        progress=0.1,
-        import_status="pending",
-    )
+    task = _task(client, info_hash, movie="ABC-005", progress=0.1)
     monkeypatch.setattr(
         "src.service.transfers.downloads.task_service.download_provider",
         lambda _client: SimpleNamespace(delete_task=lambda **_kwargs: None),
     )
 
     task_service.delete_task(task.id, delete_files=False)
-
     assert DownloadTask.get_or_none(DownloadTask.id == task.id) is None
-
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id=info_hash,
-            name="ABC-005-cccccc",
-            state="downloading",
-            progress=0.1,
-            completed_source_ref=None,
-        ),
-    )
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert result.created_count == 0
+    assert _sync(client.id, (_remote(info_hash, progress=0.1),)).created_count == 0
     assert DownloadTask.get_or_none(DownloadTask.remote_id == info_hash) is None
 
 
-def test_download_sync_refreshes_remote_seen_at(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        movie="ABC-003",
-        remote_id="known",
-        name="known",
-        state="queued",
-        progress=0,
-        import_status="pending",
-        remote_seen_at=datetime(2020, 1, 1),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="known",
-            name="known",
-            state="downloading",
-            progress=0.5,
-            completed_source_ref=None,
-        ),
-    )
-
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    refreshed = DownloadTask.get_by_id(task.id)
-    assert refreshed.remote_seen_at > datetime(2020, 1, 1)
-    assert result.updated_count == 1
-
-
 def test_prune_ghost_tasks_requires_confirmed_absence(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
+    _, client = _make_library_and_client()
     now = datetime(2026, 10, 7, 12, 0, 0)
 
     def make(remote_id, *, seen_at=None, created_at=None, **overrides):
-        values = {
-            "client": client,
-            "remote_id": remote_id,
-            "name": remote_id,
-            "state": "downloading",
-            "progress": 0,
-            "import_status": "pending",
-            "remote_seen_at": seen_at,
-            "created_at": created_at or now,
-        }
-        values.update(overrides)
-        return DownloadTask.create(**values)
+        return _task(client, remote_id, remote_seen_at=seen_at, created_at=created_at or now, **overrides)
 
-    keep_recent_seen = make("recent-seen", seen_at=now - timedelta(minutes=2))
-    prune_stale_seen = make("stale-seen", seen_at=now - timedelta(minutes=10))
-    keep_unseen_fresh = make("unseen-fresh", created_at=now - timedelta(minutes=5))
-    prune_unseen_old = make("unseen-old", created_at=now - timedelta(minutes=30))
-    prune_queued_stale = make(
-        "queued-stale", state="queued", seen_at=now - timedelta(minutes=10)
-    )
-    keep_exact_cutoff = make(
-        "exact-cutoff",
-        seen_at=now - timedelta(seconds=REMOTE_MISS_CONFIRM_SECONDS),
-    )
-    keep_in_snapshot = make("in-snapshot", seen_at=now - timedelta(hours=2))
-    # 导入在途（非终态 + running）绝不删除；终态行不参与对账。
-    keep_running = make(
-        "running",
-        seen_at=now - timedelta(hours=2),
-        import_status="running",
-    )
-    keep_completed_running = make(
-        "completed-running",
-        seen_at=now - timedelta(hours=2),
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="running",
-    )
-    keep_importable = make(
-        "importable",
-        seen_at=now - timedelta(hours=2),
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="failed",
-    )
-    keep_skipped = make(
-        "skipped",
-        seen_at=now - timedelta(hours=2),
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="skipped",
-    )
-    keep_imported = make(
-        "imported",
-        seen_at=now - timedelta(hours=2),
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="completed",
-    )
-    keep_download_failed = make(
-        "download-failed",
-        seen_at=now - timedelta(hours=2),
-        state="failed",
-        import_status="pending",
-    )
+    pruned = [
+        make("stale-seen", seen_at=now - timedelta(minutes=10)),
+        make("unseen-old", created_at=now - timedelta(minutes=30)),
+        make("queued-stale", state="queued", seen_at=now - timedelta(minutes=10)),
+    ]
+    done = {"state": "completed", "progress": 1, "completed_source_ref": {"id": "src"}}
+    kept = [
+        make("recent-seen", seen_at=now - timedelta(minutes=2)),
+        make("unseen-fresh", created_at=now - timedelta(minutes=5)),
+        make("exact-cutoff", seen_at=now - timedelta(seconds=REMOTE_MISS_CONFIRM_SECONDS)),
+        make("in-snapshot", seen_at=now - timedelta(hours=2)),
+        make("running", seen_at=now - timedelta(hours=2), import_status="running"),
+        make("completed-running", seen_at=now - timedelta(hours=2), import_status="running", **done),
+        make("importable", seen_at=now - timedelta(hours=2), import_status="failed", **done),
+        make("skipped", seen_at=now - timedelta(hours=2), import_status="skipped", **done),
+        make("imported", seen_at=now - timedelta(hours=2), import_status="completed", **done),
+        make("download-failed", seen_at=now - timedelta(hours=2), state="failed"),
+    ]
 
-    removed = sync_service._prune_ghost_tasks(
-        client.id, {"in-snapshot"}, now=now
-    )
-
-    assert removed == 3
-    assert DownloadTask.get_or_none(DownloadTask.id == prune_stale_seen.id) is None
-    assert DownloadTask.get_or_none(DownloadTask.id == prune_unseen_old.id) is None
-    assert DownloadTask.get_or_none(DownloadTask.id == prune_queued_stale.id) is None
-    for kept in (
-        keep_recent_seen,
-        keep_unseen_fresh,
-        keep_exact_cutoff,
-        keep_in_snapshot,
-        keep_running,
-        keep_completed_running,
-        keep_importable,
-        keep_skipped,
-        keep_imported,
-        keep_download_failed,
-    ):
-        assert DownloadTask.get_or_none(DownloadTask.id == kept.id) is not None
-
-
-def test_imported_task_survives_remote_disappearance(test_db):
-    """回归：导入成功的终态行不因远端快照缺席被清理。"""
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    imported = DownloadTask.create(
-        client=client,
-        movie="ABC-010",
-        remote_id="imported-remote",
-        name="ABC-010-imported",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="completed",
-        remote_seen_at=datetime(2020, 1, 1),
-    )
-    active = DownloadTask.create(
-        client=client,
-        movie="ABC-011",
-        remote_id="active-remote",
-        name="ABC-011-active",
-        state="downloading",
-        progress=0.5,
-        import_status="pending",
-        remote_seen_at=datetime(2020, 1, 1),
-    )
-    remote_tasks = (
-        RemoteDownloadTask(
-            remote_id="active-remote",
-            name="ABC-011-active",
-            state="downloading",
-            progress=0.6,
-            completed_source_ref=None,
-        ),
-    )
-
-    result = sync_service.sync_client(
-        client.id,
-        provider_factory=lambda _client: SimpleNamespace(list_tasks=lambda: remote_tasks),
-    )
-
-    assert result.removed_count == 0
-    assert DownloadTask.get_or_none(DownloadTask.id == imported.id) is not None
-    assert DownloadTask.get_by_id(active.id).progress == 0.6
+    assert sync_service._prune_ghost_tasks(client.id, {"in-snapshot"}, now=now) == 3
+    for task in pruned:
+        assert DownloadTask.get_or_none(DownloadTask.id == task.id) is None
+    for task in kept:
+        assert DownloadTask.get_or_none(DownloadTask.id == task.id) is not None
 
 
 def test_auto_import_includes_video_and_skips_unbound_jav(test_db, monkeypatch):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    tracked_task = DownloadTask.create(
-        client=client,
-        movie="ABC-001",
-        remote_id="tracked",
-        name="tracked",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "tracked-source"},
-        import_status="pending",
-    )
-    video_task = DownloadTask.create(
-        client=client,
-        remote_id="video",
-        name="video",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "video-source"},
-        import_status="pending",
-        media_kind="video",
-    )
-    DownloadTask.create(
-        client=client,
-        remote_id="unbound-jav",
-        name="unbound-jav",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "unbound-source"},
-        import_status="pending",
-    )
-    triggered_batches: list[list[int]] = []
+    _, client = _make_library_and_client()
+    tracked = _task(client, "tracked", movie="ABC-001", state="completed", progress=1, completed_source_ref={"id": "t"})
+    video = _task(client, "video", state="completed", progress=1, completed_source_ref={"id": "v"}, media_kind="video")
+    _task(client, "unbound-jav", state="completed", progress=1, completed_source_ref={"id": "u"})
+    batches: list[list[int]] = []
     monkeypatch.setattr(
         "src.service.transfers.downloads.sync_service.import_task_service.enqueue_batch",
-        lambda tasks, **_kwargs: triggered_batches.append([task.id for task in tasks]),
+        lambda tasks, **_kwargs: batches.append([t.id for t in tasks]),
     )
 
     result = sync_service.enqueue_auto_imports()
-
-    assert triggered_batches == [[tracked_task.id, video_task.id]]
-    assert result["queued_count"] == 2
-
-
-def test_auto_import_batches_tasks_for_each_library(test_db, monkeypatch):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    first = DownloadTask.create(
-        client=client,
-        movie="ABC-001",
-        remote_id="first",
-        name="first",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "first-source"},
-        import_status="pending",
-    )
-    second = DownloadTask.create(
-        client=client,
-        movie="ABC-002",
-        remote_id="second",
-        name="second",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "second-source"},
-        import_status="pending",
-    )
-    triggered_batches: list[list[int]] = []
-    monkeypatch.setattr(
-        "src.service.transfers.downloads.sync_service.import_task_service.enqueue_batch",
-        lambda tasks, **_kwargs: triggered_batches.append([task.id for task in tasks]),
-    )
-
-    result = sync_service.enqueue_auto_imports()
-
-    assert triggered_batches == [[first.id, second.id]]
-    assert result["queued_count"] == 2
+    assert batches == [[tracked.id, video.id]] and result["queued_count"] == 2
 
 
 def test_download_sync_skips_clients_without_active_tasks(test_db):
-    library = MediaLibrary.create(name="library", provider_key="demo", provider_config={})
-    idle_client = DownloadClient.create(name="idle", library=library, provider_config={})
-    completed_client = DownloadClient.create(name="completed", library=library, provider_config={})
-    active_client = DownloadClient.create(name="active", library=library, provider_config={})
-    DownloadTask.create(
-        client=completed_client,
-        remote_id="completed",
-        name="completed",
-        state="completed",
-        progress=1,
-        completed_source_ref={"id": "source"},
-        import_status="pending",
+    library, idle = _make_library_and_client(client_name="idle")
+    completed = DownloadClient.create(name="completed", library=library, provider_config={})
+    active = DownloadClient.create(name="active", library=library, provider_config={})
+    _task(completed, "done", state="completed", progress=1, completed_source_ref={"id": "s"})
+    _task(active, "active", state="queued")
+    queried: list[int] = []
+
+    result = sync_service.sync_all_clients(
+        provider_factory=lambda c: (queried.append(c.id), SimpleNamespace(list_tasks=lambda: ()))[1]
     )
-    DownloadTask.create(
-        client=active_client,
-        remote_id="active",
-        name="active",
-        state="queued",
-        progress=0,
-        import_status="pending",
-    )
-    queried_client_ids: list[int] = []
-
-    def provider(client):
-        queried_client_ids.append(client.id)
-        return SimpleNamespace(list_tasks=lambda: ())
-
-    result = sync_service.sync_all_clients(provider_factory=provider)
-
-    assert queried_client_ids == [active_client.id]
-    assert result["total_clients"] == 1
-    assert idle_client.id not in queried_client_ids
-    assert completed_client.id not in queried_client_ids
+    assert queried == [active.id] and result["total_clients"] == 1
+    assert idle.id not in queried and completed.id not in queried

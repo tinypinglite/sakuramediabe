@@ -17,6 +17,7 @@ from src.schema.transfers.download_selection import (
     DownloadSelectionRules,
 )
 from src.schema.transfers.downloads import (
+    DownloadCandidateResource,
     DownloadSelectionRejectionResource,
 )
 
@@ -44,18 +45,14 @@ def _group_matches(text: str, group: DownloadSelectionKeywordGroup) -> bool:
     return any(_term_matches(text, normalize_match_text(term)) for term in group.terms)
 
 
-def _candidate_text(candidate: Any, rules: DownloadSelectionRules) -> str:
+def _candidate_text(
+    candidate: DownloadCandidateResource, rules: DownloadSelectionRules
+) -> str:
     parts: list[str] = []
     if rules.match_title:
-        parts.append(
-            str(
-                getattr(candidate, "release_title", "")
-                or getattr(candidate, "title", "")
-                or ""
-            )
-        )
+        parts.append(candidate.release_title or candidate.title)
     if rules.match_description:
-        parts.append(str(getattr(candidate, "description", "") or ""))
+        parts.append(candidate.description)
     return normalize_match_text(" ".join(parts))
 
 
@@ -79,7 +76,7 @@ def _rejection(
 
 @dataclass
 class CandidateEvaluation:
-    candidate: Any
+    candidate: DownloadCandidateResource
     eligible: bool
     rejection_reasons: list[DownloadSelectionRejectionResource] = field(
         default_factory=list
@@ -92,9 +89,9 @@ class CandidateEvaluation:
 
 @dataclass
 class SelectionEvaluationResult:
-    ranked_eligible: list[Any]
-    preview_order: list[Any]
-    input_order: list[Any]
+    ranked_eligible: list[DownloadCandidateResource]
+    preview_order: list[DownloadCandidateResource]
+    input_order: list[DownloadCandidateResource]
     evaluations: dict[int, CandidateEvaluation]
     eligible_count: int
     rejection_counts: dict[str, int]
@@ -105,14 +102,14 @@ def _group_display_name(group: DownloadSelectionKeywordGroup, index: int) -> str
 
 
 def evaluate_candidate(
-    candidate: Any,
+    candidate: DownloadCandidateResource,
     rules: DownloadSelectionRules,
     *,
     now: datetime,
 ) -> CandidateEvaluation:
     reasons: list[DownloadSelectionRejectionResource] = []
-    indexer_kind = str(getattr(candidate, "indexer_kind", "") or "")
-    indexer_name = str(getattr(candidate, "indexer_name", "") or "")
+    indexer_kind = candidate.indexer_kind
+    indexer_name = candidate.indexer_name
     if rules.indexer_kinds and indexer_kind not in {
         kind.value for kind in rules.indexer_kinds
     }:
@@ -135,7 +132,7 @@ def evaluate_candidate(
             )
         )
 
-    size_bytes = int(getattr(candidate, "size_bytes", 0) or 0)
+    size_bytes = candidate.size_bytes
     if size_bytes < rules.min_size_bytes:
         reasons.append(
             _rejection(
@@ -159,7 +156,7 @@ def evaluate_candidate(
             )
         )
 
-    seeders = int(getattr(candidate, "seeders", 0) or 0)
+    seeders = candidate.seeders
     if seeders < rules.min_seeders:
         reasons.append(
             _rejection(
@@ -172,7 +169,7 @@ def evaluate_candidate(
             )
         )
 
-    published_at = getattr(candidate, "published_at", None)
+    published_at = candidate.published_at
     if rules.max_age_days is not None:
         if published_at is None:
             reasons.append(
@@ -259,6 +256,7 @@ def _published_at_sort_value(value: datetime | None) -> tuple[int, float]:
 def _candidate_sort_key(
     evaluation: CandidateEvaluation,
     rules: DownloadSelectionRules,
+    priority_index: dict[str, int],
 ) -> tuple:
     candidate = evaluation.candidate
     key: list[Any] = [
@@ -266,32 +264,29 @@ def _candidate_sort_key(
         if evaluation.preference_rank is not None
         else len(rules.preferred_groups)
     ]
-    priority_index = {
-        name.casefold(): index
-        for index, name in enumerate(rules.indexer_priority_names)
-    }
     for criterion in rules.ranking:
         if criterion == DownloadSelectionRanking.SIZE_DESC:
-            key.append(-int(getattr(candidate, "size_bytes", 0) or 0))
+            key.append(-candidate.size_bytes)
         elif criterion == DownloadSelectionRanking.SEEDERS_DESC:
-            key.append(-int(getattr(candidate, "seeders", 0) or 0))
+            key.append(-candidate.seeders)
         elif criterion == DownloadSelectionRanking.PUBLISHED_AT_DESC:
-            key.append(_published_at_sort_value(getattr(candidate, "published_at", None)))
+            key.append(_published_at_sort_value(candidate.published_at))
         elif criterion == DownloadSelectionRanking.INDEXER_PRIORITY:
-            indexer_name = str(getattr(candidate, "indexer_name", "") or "")
-            key.append(priority_index.get(indexer_name.casefold(), len(priority_index)))
+            key.append(
+                priority_index.get(candidate.indexer_name.casefold(), len(priority_index))
+            )
     key.extend(
         [
-            str(getattr(candidate, "indexer_name", "") or "").casefold(),
-            str(getattr(candidate, "title", "") or "").casefold(),
-            str(getattr(candidate, "source_uri", "") or ""),
+            candidate.indexer_name.casefold(),
+            candidate.title.casefold(),
+            candidate.source_uri,
         ]
     )
     return tuple(key)
 
 
 def evaluate_and_rank(
-    candidates: list[Any],
+    candidates: list[DownloadCandidateResource],
     rules: DownloadSelectionRules,
     *,
     now: datetime,
@@ -300,8 +295,12 @@ def evaluate_and_rank(
         id(candidate): evaluate_candidate(candidate, rules, now=now)
         for candidate in candidates
     }
+    priority_index = {
+        name.casefold(): index
+        for index, name in enumerate(rules.indexer_priority_names)
+    }
     eligible = [ev for ev in evaluations.values() if ev.eligible]
-    eligible.sort(key=lambda item: _candidate_sort_key(item, rules))
+    eligible.sort(key=lambda item: _candidate_sort_key(item, rules, priority_index))
     for rank, evaluation in enumerate(eligible, start=1):
         evaluation.selection_rank = rank
 

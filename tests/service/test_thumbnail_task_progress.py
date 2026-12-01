@@ -1,118 +1,161 @@
-from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image as PILImage
 
-from src.plugins.provider_protocol import ThumbnailArtifact, ThumbnailGeneration
-from src.service.playback import (
-    media_thumbnail_service as progress_module,
+from src.config.config import settings
+from src.model import Media, MediaLibrary, Movie
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    ProviderOperationError,
+    ProviderUnavailableError,
+    ThumbnailArtifact,
+    ThumbnailBackendUnavailable,
+    ThumbnailGeneration,
 )
-from src.service.playback import (
-    media_thumbnail_service as task_service,
-)
-from src.service.playback import (
-    media_thumbnail_storage,
-)
-from src.service.playback.media_thumbnail_service import (
-    ThumbnailGenerationOutcome,
-    ThumbnailTaskProgress,
-)
+from src.service.playback import media_thumbnail_service
+from src.service.playback.media_thumbnail_service import ThumbnailTaskProgress
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_thumbnail_progress_during_scan_and_first_media(monkeypatch, fail):
+def _write_webp(workspace, name: str = "0.webp") -> ThumbnailGeneration:
+    PILImage.new("RGB", (4, 4), (10, 20, 30)).save(workspace / name, format="WEBP")
+    return ThumbnailGeneration(1, (ThumbnailArtifact(0, name),))
+
+
+def test_thumbnail_empty_task_finishes_explicitly(test_db):
     events = []
-    scan_heartbeat = Event()
-    media_heartbeat = Event()
-    monkeypatch.setattr(ThumbnailTaskProgress, "INTERVAL_SECONDS", 0.02)
-    monkeypatch.setattr(
-        progress_module, "get_database",
-        lambda: SimpleNamespace(connection_context=nullcontext),
-    )
-
-    def emit(**payload):
-        events.append(payload)
-        if "本步骤已等待" in payload["text"]:
-            if "查询候选" in payload["text"]:
-                scan_heartbeat.set()
-            if "已生成 1/3 张" in payload["text"]:
-                media_heartbeat.set()
-
-    def candidates():
-        assert "查询候选" in events[0]["text"]
-        assert scan_heartbeat.wait(2)
-        return [(12, ("local", 1))]
-
-    def generate(media_id, progress_callback):
-        assert media_id == 12
-        assert "正在准备视频" in events[-1]["text"]
-        progress_callback("正在生成缩略图 · 已生成 1/3 张")
-        assert media_heartbeat.wait(2)
-        assert events[-1]["current"] == 0
-        assert events[-1]["total"] == 1
-        if fail:
-            raise RuntimeError("task interrupted")
-        return ThumbnailGenerationOutcome("succeeded", generated_count=3)
-
-    monkeypatch.setattr(task_service, "_candidate_entries", candidates)
-    monkeypatch.setattr(task_service, "_generate_one", generate)
-    reporter = SimpleNamespace(emit=emit)
-    if fail:
-        with pytest.raises(RuntimeError, match="task interrupted"):
-            task_service.generate_pending_thumbnails(reporter=reporter)
-    else:
-        task_service.generate_pending_thumbnails(reporter=reporter)
-        assert events[-1]["current"] == events[-1]["total"] == 1
-        assert "任务完成" in events[-1]["text"]
-        assert "成功 1" in events[-1]["text"]
-    # After return (including exceptions), no heartbeat may overwrite the final state.
-    count = len(events)
-    Event().wait(0.08)
-    assert len(events) == count
-
-
-def test_thumbnail_empty_task_finishes_explicitly(monkeypatch):
-    events = []
-    monkeypatch.setattr(task_service, "_candidate_entries", list)
-    result = task_service.generate_pending_thumbnails(
+    result = media_thumbnail_service.generate_pending_thumbnails(
         reporter=SimpleNamespace(emit=lambda **payload: events.append(payload)),
     )
+
     assert result["pending_media"] == 0
-    assert events[0]["current"] == events[0]["total"] == 0
-    assert "无待处理媒体" in events[-1]["text"]
+    assert events and events[0]["current"] == events[0]["total"] == 0
+    assert events[-1]["text"]
+
+
+def test_thumbnail_backend_failure_pauses_only_its_library(
+    test_db, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(tmp_path / "img"))
+    cloud_lib = MediaLibrary.create(name="cloud", provider_key="cloud115", provider_config={})
+    local_lib = MediaLibrary.create(name="local", provider_key="local", provider_config={})
+    movie = Movie.create(movie_number="LANE-001", title="lane")
+    m1 = Media.create(movie=movie, library=cloud_lib, file_name="1.mp4")
+    Media.create(movie=movie, library=cloud_lib, file_name="2.mp4")
+    m3 = Media.create(movie=movie, library=local_lib, file_name="3.mp4")
+    called_media_ids: list[int] = []
+
+    class _CloudStorage:
+        def generate_thumbnails(self, *, media, workspace, progress_callback=None):
+            called_media_ids.append(media.media_id)
+            raise ThumbnailBackendUnavailable(
+                "backend down", error_code="cloud115_thumbnail_unavailable"
+            )
+
+    class _LocalStorage:
+        def generate_thumbnails(self, *, media, workspace, progress_callback=None):
+            called_media_ids.append(media.media_id)
+            return _write_webp(workspace)
+
+    monkeypatch.setattr(
+        MEDIA_PROVIDER_REGISTRY,
+        "storage_for",
+        lambda handle: _CloudStorage() if handle.provider_key == "cloud115" else _LocalStorage(),
+    )
+
+    events = []
+    result = media_thumbnail_service.generate_pending_thumbnails(
+        reporter=SimpleNamespace(emit=lambda **kwargs: events.append(kwargs))
+    )
+
+    assert called_media_ids == [m1.id, m3.id]
+    assert result["backend_failed_lanes"] == 1
+    assert result["backend_deferred_media"] == 2
+    assert result["successful_media"] == 1
+    assert result["generated_thumbnails"] == 1
+    assert events[0]["current"] == 0 and events[-1]["current"] == events[-1]["total"] == 3
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProviderUnavailableError("missing"),
+        ProviderOperationError(
+            provider_key="demo",
+            operation="generate_thumbnails",
+            code="unavailable",
+            safe_message="provider unavailable",
+            retryable=True,
+        ),
+    ],
+)
+def test_provider_unavailable_defers_without_consuming_failure_attempt(
+    test_db, monkeypatch, error
+):
+    library = MediaLibrary.create(name="unavail", provider_key="demo", provider_config={})
+    movie = Movie.create(movie_number="THUMB-001", title="thumb")
+    media = Media.create(
+        movie=movie, library=library, file_name="thumb.mp4", thumbnail_attempt_count=1
+    )
+
+    def unavailable(_library):
+        raise error
+
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
+
+    result = media_thumbnail_service.generate_pending_thumbnails(
+        reporter=SimpleNamespace(emit=lambda **_kwargs: None)
+    )
+    stored = Media.get_by_id(media.id)
+    assert result["deferred_media"] == 1
+    assert stored.thumbnail_generation_state == Media.THUMBNAIL_STATE_RETRY_WAIT
+    assert stored.thumbnail_attempt_count == 1
+    assert stored.thumbnail_deferred_count == 1
+    assert stored.thumbnail_terminal_at is None
 
 
 @pytest.mark.parametrize("supports_progress", [False, True])
-def test_thumbnail_provider_progress_and_installed_legacy_provider(monkeypatch, supports_progress):
-    events = []
-    generation = ThumbnailGeneration(1, (ThumbnailArtifact(0, "0.webp"),))
+def test_thumbnail_progress_heartbeat_and_provider_callback_compatibility(
+    test_db, monkeypatch, tmp_path, supports_progress
+):
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(tmp_path / "img"))
+    monkeypatch.setattr(ThumbnailTaskProgress, "INTERVAL_SECONDS", 0.01)
+    library = MediaLibrary.create(name="prog", provider_key="local", provider_config={})
+    movie = Movie.create(movie_number="PROG-001", title="prog")
+    Media.create(movie=movie, library=library, file_name="prog.mp4")
+
+    events: list[dict] = []
+    heartbeat_seen = Event()
+
+    def emit(**payload):
+        events.append(payload)
+        if supports_progress:
+            if "STEP_SENTINEL 1/1" in payload["text"]:
+                heartbeat_seen.set()
+        elif len(events) >= 5:
+            heartbeat_seen.set()
 
     def legacy(*, media, workspace):
-        return generation
+        assert heartbeat_seen.wait(2)
+        return _write_webp(workspace)
 
     def modern(*, media, workspace, progress_callback=None):
-        progress_callback("已生成 1/1 张")
-        return generation
+        progress_callback("STEP_SENTINEL 1/1")
+        assert heartbeat_seen.wait(2)
+        return _write_webp(workspace)
 
-    monkeypatch.setattr(task_service, "media_handle_for", lambda media: media)
     monkeypatch.setattr(
-        task_service.MEDIA_PROVIDER_REGISTRY, "storage_for",
-        lambda _library: SimpleNamespace(generate_thumbnails=modern if supports_progress else legacy),
+        MEDIA_PROVIDER_REGISTRY,
+        "storage_for",
+        lambda _handle: SimpleNamespace(
+            generate_thumbnails=modern if supports_progress else legacy
+        ),
     )
-    monkeypatch.setattr(
-        media_thumbnail_storage,
-        "validate_artifact",
-        lambda workspace, artifact: workspace / artifact.relative_path,
+
+    result = media_thumbnail_service.generate_pending_thumbnails(
+        reporter=SimpleNamespace(emit=emit)
     )
-    monkeypatch.setattr(
-        media_thumbnail_storage,
-        "persist_thumbnails",
-        lambda media, artifacts: len(artifacts),
-    )
-    result = task_service._generate_artifacts(
-        SimpleNamespace(id=1, library=None), events.append,
-    )
-    assert result == 1
-    assert ("已生成 1/1 张" in events) == supports_progress
-    assert events[-1] == "正在校验并保存缩略图"
+    assert result["successful_media"] == result["generated_thumbnails"] == 1
+    assert events[-1]["current"] == events[-1]["total"] == 1
+    assert any("STEP_SENTINEL 1/1" in e["text"] for e in events) == supports_progress

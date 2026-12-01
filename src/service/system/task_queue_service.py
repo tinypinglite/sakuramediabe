@@ -271,13 +271,6 @@ def recover_expired_leases(
             .for_update("FOR UPDATE SKIP LOCKED")
         )
         for task_run in candidates:
-            # PostgreSQL 在锁等待后会重检 WHERE；这里再按同一个 fixed now 明确护栏。
-            if (
-                task_run.state != "running"
-                or task_run.lease_expires_at is None
-                or task_run.lease_expires_at >= current
-            ):
-                continue
             if task_runs.fail_locked_task_run(
                 task_run,
                 error_message=message,

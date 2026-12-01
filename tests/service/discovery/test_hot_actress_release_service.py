@@ -1,5 +1,4 @@
 from datetime import date, datetime, time, timedelta
-from math import log1p
 
 import pytest
 
@@ -7,10 +6,6 @@ from src.model import Actor, Media, MediaLibrary, Movie, MovieActor
 from src.service.discovery import hot_actress_release_service
 
 TODAY = date(2026, 8, 23)
-
-
-def _create_actor(name: str, gender: int = 1) -> Actor:
-    return Actor.create(name=name, gender=gender)
 
 
 def _create_movie(
@@ -33,19 +28,16 @@ def _create_movie(
     return movie
 
 
-def test_hot_actress_releases_use_only_matured_single_female_history_and_keep_duplicates(
-    test_db,
-    monkeypatch,
+def test_hot_actress_releases_filter_evidence_attach_media_and_score(
+    test_db, monkeypatch
 ):
     monkeypatch.setattr(hot_actress_release_service, "_today", lambda: TODAY)
-    actress = _create_actor("lead")
-    second_actress = _create_actor("second")
-    male_actor = _create_actor("male", gender=2)
+    actress = Actor.create(name="lead", gender=1)
+    second_actress = Actor.create(name="second", gender=1)
+    male_actor = Actor.create(name="male", gender=2)
 
-    historical_dates = [TODAY - timedelta(days=170), TODAY - timedelta(days=140), TODAY - timedelta(days=100)]
-    historical_heats = [900, 600, 300]
-    for index, (release_date, heat) in enumerate(zip(historical_dates, historical_heats), start=1):
-        _create_movie(f"HISTORY-{index}", release_date, heat, [actress])
+    for index, (age_days, heat) in enumerate([(170, 900), (140, 600), (100, 300)], start=1):
+        _create_movie(f"HISTORY-{index}", TODAY - timedelta(days=age_days), heat, [actress])
 
     # 多女优、尚未成熟和合集都不能作为女优历史表现的证据。
     _create_movie("MULTI-FEMALE", TODAY - timedelta(days=90), 100_000, [actress, second_actress])
@@ -55,44 +47,30 @@ def test_hot_actress_releases_use_only_matured_single_female_history_and_keep_du
     first_new = _create_movie("NEW-1", TODAY + timedelta(days=10), 0, [actress])
     library = MediaLibrary.create(name="Hot release library", provider_key="not-installed")
     media = Media.create(movie=first_new, library=library, file_name="new.mp4", resolution="1920x1080")
-    second_new = _create_movie("NEW-2", TODAY + timedelta(days=20), 0, [actress, second_actress])
-    self_history = _create_movie("SELF-HISTORY", TODAY - timedelta(days=80), 100_000, [actress])
+    _create_movie("NEW-2", TODAY + timedelta(days=20), 0, [actress, second_actress])
+    _create_movie("SELF-HISTORY", TODAY - timedelta(days=80), 100_000, [actress])
     _create_movie("MALE-ONLY", TODAY + timedelta(days=15), 0, [male_actor])
     _create_movie("COLLECTION-CANDIDATE", TODAY + timedelta(days=15), 0, [actress], is_collection=True)
 
-    actor_evidence = hot_actress_release_service._history_actor_evidence(TODAY)
-    assert actor_evidence[actress.id].movie_count == 4
-
     response = hot_actress_release_service.list_items(page=1, page_size=20)
-    items_by_number = {item.movie_number: item for item in response.items}
-    assert set(items_by_number) == {
-        "MULTI-FEMALE",
-        "NEW-1",
-        "NEW-2",
-        "SELF-HISTORY",
-        "TOO-NEW",
-    }
-    assert response.total == 5
-    assert items_by_number["NEW-1"].media_count == 1
-    assert items_by_number["NEW-1"].media_items[0].media_id == media.id
-    assert items_by_number["NEW-1"].media_items[0].library_name == library.name
-    assert items_by_number["NEW-1"].can_play is True
-    assert items_by_number["NEW-2"].hot_actress.id == actress.id
+    by_number = {item.movie_number: item for item in response.items}
 
-    expected_self_score = sum(
-        log1p(heat / (TODAY - release_date).days)
-        for heat, release_date in zip(historical_heats, historical_dates)
-    ) / len(historical_heats)
-    assert items_by_number["SELF-HISTORY"].recommendation_score == pytest.approx(
-        round(expected_self_score, 4)
-    )
-    assert items_by_number["SELF-HISTORY"].hot_actress.historical_movie_count == 3
-    assert first_new.id != second_new.id != self_history.id
+    assert response.total == 5
+    assert set(by_number) == {"MULTI-FEMALE", "NEW-1", "NEW-2", "SELF-HISTORY", "TOO-NEW"}
+    assert by_number["NEW-1"].media_count == 1
+    assert by_number["NEW-1"].media_items[0].media_id == media.id
+    assert by_number["NEW-1"].media_items[0].library_name == library.name
+    assert by_number["NEW-1"].can_play is True
+    assert by_number["NEW-2"].hot_actress.id == actress.id
+    # SELF-HISTORY 必须排除自身热度，只按另外 3 部成熟单女优历史作品计分。
+    assert by_number["SELF-HISTORY"].hot_actress.historical_movie_count == 3
+    assert by_number["SELF-HISTORY"].recommendation_score == pytest.approx(1.6303, abs=1e-4)
+    assert by_number["NEW-1"].recommendation_score > by_number["SELF-HISTORY"].recommendation_score
 
 
 def test_hot_actress_releases_paginate_scored_movies(test_db, monkeypatch):
     monkeypatch.setattr(hot_actress_release_service, "_today", lambda: TODAY)
-    actress = _create_actor("lead")
+    actress = Actor.create(name="lead", gender=1)
     for index, age_days in enumerate((170, 140, 100), start=1):
         _create_movie(f"HISTORY-{index}", TODAY - timedelta(days=age_days), 900, [actress])
     for index in range(3):

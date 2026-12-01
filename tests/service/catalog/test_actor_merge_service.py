@@ -74,6 +74,7 @@ def test_merge_gap_fills_profile_and_skips_manual_source_fields(test_db):
     target = Actor.create(name="保留", gender=0)
     source = Actor.create(
         name="来源",
+        gender=1,
         birthday=date(1998, 4, 12),
         height_cm=160,
         cup="F",
@@ -83,24 +84,12 @@ def test_merge_gap_fills_profile_and_skips_manual_source_fields(test_db):
     actor_merge_service.merge_actors(target.id, [source.id])
 
     merged = Actor.get_by_id(target.id)
+    assert merged.gender == 1
     assert merged.birthday is None
     assert merged.height_cm == 160
     assert merged.cup == "F"
     assert merged.field_owners.get("height_cm") == "host:metadata"
     assert merged.mutation_revision == 1
-
-
-def test_merge_copies_gender(test_db):
-    target = Actor.create(name="保留", gender=0)
-    source = Actor.create(
-        name="来源",
-        gender=1,
-    )
-
-    actor_merge_service.merge_actors(target.id, [source.id])
-
-    merged = Actor.get_by_id(target.id)
-    assert merged.gender == 1
 
 
 def test_merge_takes_over_source_image_only_when_target_has_none(test_db):
@@ -208,10 +197,3 @@ def test_merge_preserves_profile_image_override_owner_and_bumps_revision(test_db
     assert merged.profile_image_override_id == source_image.id
     assert (merged.field_owners or {}).get("profile_image_override") == "plugin:avatar_plugin"
     assert merged.mutation_revision == 1
-
-
-def test_list_actors_rejects_out_of_range_age(test_db):
-    with pytest.raises(ApiError) as exc_info:
-        actor_service.list_actors(age_max=300)
-    assert exc_info.value.status_code == 422
-    assert exc_info.value.code == "invalid_actor_filter"

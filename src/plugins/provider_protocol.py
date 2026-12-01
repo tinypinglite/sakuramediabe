@@ -19,7 +19,6 @@ from starlette.responses import Response
 
 JsonObject: TypeAlias = dict[str, Any]
 ScanProgressCallback: TypeAlias = Callable[[JsonObject], None]
-SCAN_PROGRESS_HOST_API_VERSION = 7
 PlaybackDelivery: TypeAlias = Literal["proxy", "redirect"]
 MergedPlaybackFormat: TypeAlias = Literal["mp4", "hls"]
 DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
@@ -679,38 +678,30 @@ class MediaProviderRegistry:
 
     def __init__(self) -> None:
         self._bundles: dict[str, tuple[str, MediaProviderBundle]] = {}
-        self._host_api_versions: dict[str, int] = {}
-
-    def supports_scan_progress(self, provider_key: str) -> bool:
-        return self._host_api_versions.get(provider_key, 0) >= SCAN_PROGRESS_HOST_API_VERSION
 
     def supports_in_place_import(self, provider_key: str) -> bool:
         """Whether the active bundle opts into ``in_place`` import disposition."""
         entry = self._bundles.get(provider_key)
-        bundle = entry[1] if entry is not None else None
-        return bool(getattr(bundle, "supports_in_place_import", False))
+        return entry is not None and entry[1].supports_in_place_import
 
     def supports_torrent_bytes(self, provider_key: str) -> bool:
         """Whether the active download component accepts uploaded torrent bytes."""
         entry = self._bundles.get(provider_key)
-        bundle = entry[1] if entry is not None else None
-        downloads = getattr(bundle, "downloads", None)
-        return bool(getattr(downloads, "supports_torrent_bytes", False))
+        downloads = entry[1].downloads if entry is not None else None
+        return downloads is not None and downloads.supports_torrent_bytes
 
     def supported_source_kinds(
         self, provider_key: str
     ) -> frozenset[DownloadSourceKind]:
         """Return the source kinds declared by the active download component."""
         entry = self._bundles.get(provider_key)
-        bundle = entry[1] if entry is not None else None
-        downloads = getattr(bundle, "downloads", None)
+        downloads = entry[1].downloads if entry is not None else None
         if downloads is None:
             return frozenset()
-        declared = getattr(
-            downloads, "supported_source_kinds", DEFAULT_DOWNLOAD_SOURCE_KINDS
-        )
         return frozenset(
-            kind for kind in declared if kind in DOWNLOAD_SOURCE_KINDS
+            kind
+            for kind in downloads.supported_source_kinds
+            if kind in DOWNLOAD_SOURCE_KINDS
         )
 
     def require(self, provider_key: str) -> MediaProviderBundle:
@@ -743,7 +734,6 @@ class MediaProviderRegistry:
         """Build the startup provider table and return conflicting plugin IDs."""
         bundles: dict[str, tuple[str, MediaProviderBundle]] = {}
         rejected: set[str] = set()
-        versions: dict[str, int] = {}
         for registration in registrations:
             for extension in registration.extensions:
                 if extension.key != MEDIA_PROVIDER_EXTENSION_KEY:
@@ -754,9 +744,7 @@ class MediaProviderRegistry:
                     rejected.add(registration.plugin_id)
                 else:
                     bundles[provider_key] = (registration.plugin_id, bundle)
-                    versions[provider_key] = registration.host_api_version
         self._bundles = bundles
-        self._host_api_versions = versions
         return rejected
 
     def storage_for(self, library: LibraryHandle) -> StorageProvider:

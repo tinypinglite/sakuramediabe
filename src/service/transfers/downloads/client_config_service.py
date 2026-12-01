@@ -252,7 +252,7 @@ def update_client(
             422, "empty_download_client_update", "At least one field must be provided"
         )
     if "name" in update_data and update_data["name"] is not None:
-        name = str(update_data["name"]).strip()
+        name = update_data["name"].strip()
         if not name:
             raise ApiError(
                 422,
@@ -264,7 +264,7 @@ def update_client(
         client.name = name
     library = client.library
     if update_data.get("library_id") is not None:
-        requested_library_id = int(update_data["library_id"])
+        requested_library_id = update_data["library_id"]
         if requested_library_id != client.library_id and DownloadTask.select().where(
             DownloadTask.client == client.id
         ).exists():
@@ -286,7 +286,7 @@ def update_client(
             )
         submitted = (
             dict(update_data["provider_config"])
-            if config_submitted and update_data["provider_config"] is not None
+            if config_submitted
             else dict(client.provider_config or {})
         )
         client.provider_config = _prepare_client_config(

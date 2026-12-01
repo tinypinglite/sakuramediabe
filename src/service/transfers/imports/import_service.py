@@ -748,9 +748,7 @@ class MediaImportService:
         progress_callback: ImportProgressCallback | None,
     ) -> tuple[ImportFile, ...]:
         try:
-            if progress_callback is not None and MEDIA_PROVIDER_REGISTRY.supports_scan_progress(
-                library.provider_key
-            ):
+            if progress_callback is not None:
                 scanned_files = tuple(
                     storage.scan_import_source(
                         source_ref=source_ref, progress_callback=progress_callback

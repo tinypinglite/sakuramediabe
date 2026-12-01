@@ -1,48 +1,43 @@
-import hashlib
-import hmac
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from starlette.responses import PlainTextResponse
 
-from src.model import Media, MediaLibrary, Movie
+from src.common import build_signed_merged_media_url
+from src.model import Media, Movie
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
 )
-from tests.conftest import TEST_FILE_SIGNATURE_EXPIRES, TEST_FILE_SIGNATURE_SECRET
 
 
-def _media(test_name: str):
-    library = MediaLibrary.create(name=f"{test_name}-library", provider_key="demo", provider_config={})
+def _media(make_library, test_name: str):
+    library = make_library(f"{test_name}-library")
     movie = Movie.create(movie_number=f"{test_name}-001", title=test_name)
     return Media.create(movie=movie, library=library, file_name="media.mp4")
 
 
-def _auth_headers(client, account_user):
-    response = client.post(
-        "/auth/tokens",
-        json={"username": account_user.username, "password": "password123"},
-    )
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+@pytest.fixture()
+def patch_provider(monkeypatch):
+    def _patch(
+        *,
+        playback_deliveries=("redirect", "proxy"),
+        merged_playback_format=None,
+        storage=None,
+        storage_factory=None,
+    ):
+        bundle = SimpleNamespace(
+            playback_deliveries=playback_deliveries,
+            merged_playback_format=merged_playback_format,
+        )
+        monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", lambda _key: bundle)
+        if storage_factory is not None:
+            monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", storage_factory)
+        elif storage is not None:
+            monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: storage)
 
-
-def _merged_url(media_ids: tuple[int, ...], resource_path: str = "stream.mp4") -> str:
-    signature_payload = (
-        f"merged-media:{','.join(str(media_id) for media_id in media_ids)}:"
-        f"{resource_path}:{TEST_FILE_SIGNATURE_EXPIRES}"
-    )
-    signature = hmac.new(
-        TEST_FILE_SIGNATURE_SECRET.encode("utf-8"),
-        signature_payload.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return (
-        f"/media/merged-play/{resource_path}?media_ids="
-        f"{','.join(str(media_id) for media_id in media_ids)}"
-        f"&expires={TEST_FILE_SIGNATURE_EXPIRES}&signature={signature}"
-    )
+    return _patch
 
 
 @pytest.mark.parametrize(
@@ -55,13 +50,13 @@ def _merged_url(media_ids: tuple[int, ...], resource_path: str = "stream.mp4") -
 )
 def test_media_playback_gateway_uses_provider_default_delivery(
     client,
-    test_db,
+    make_library,
     build_signed_media_url,
-    monkeypatch,
+    patch_provider,
     playback_deliveries,
     expected_delivery,
 ):
-    media = _media("gateway")
+    media = _media(make_library, "gateway")
     seen = {}
 
     class Storage:
@@ -72,12 +67,7 @@ def test_media_playback_gateway_uses_provider_default_delivery(
             seen["child_url"] = context.url_for("hls/next.ts")
             return PlainTextResponse("provider response")
 
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(playback_deliveries=playback_deliveries),
-    )
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
+    patch_provider(playback_deliveries=playback_deliveries, storage=Storage())
     response = client.get(
         build_signed_media_url(media.id, "hls/segment.ts").replace("&delivery=proxy", "")
     )
@@ -94,88 +84,67 @@ def test_media_playback_gateway_uses_provider_default_delivery(
     }
 
 
-def test_media_playback_gateway_records_actual_playback_mode(
-    client,
-    test_db,
-    build_signed_media_url,
-    monkeypatch,
-    account_user,
-):
-    media = _media("gateway-mode")
-
-    class Storage:
-        async def handle_playback(self, *, media, context):
-            return PlainTextResponse(context.delivery)
-
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(playback_deliveries=("redirect", "proxy")),
-    )
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
-    attempt_id = uuid4().hex
-
-    response = client.get(
-        f"{build_signed_media_url(media.id, delivery='redirect')}&playback_attempt_id={attempt_id}"
-    )
-
-    assert response.status_code == 200
-    mode_response = client.get(
-        f"/media/playback-attempts/{attempt_id}",
-        headers=_auth_headers(client, account_user),
-    )
-    assert mode_response.status_code == 200
-    assert mode_response.json() == {"mode": "direct"}
-
-
 @pytest.mark.parametrize("delivery", ("redirect", "proxy"))
-def test_media_playback_gateway_exposes_attempt_id_to_provider(
+def test_media_playback_gateway_records_attempt_and_exposes_attempt_id(
     client,
-    test_db,
+    make_library,
     build_signed_media_url,
-    monkeypatch,
+    patch_provider,
+    auth_headers,
     delivery,
 ):
-    media = _media("gateway-attempt")
+    media = _media(make_library, "gateway-mode")
     seen = {}
 
     class Storage:
         async def handle_playback(self, *, media, context):
-            seen["attempt_id"] = context.request.query_params.get(
-                "playback_attempt_id"
-            )
+            seen["attempt_id"] = context.request.query_params.get("playback_attempt_id")
             seen["delivery"] = context.delivery
-            return PlainTextResponse("provider response")
+            return PlainTextResponse(context.delivery)
 
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(
-            playback_deliveries=("redirect", "proxy")
-        ),
-    )
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage()
-    )
+    patch_provider(storage=Storage())
     attempt_id = uuid4().hex
 
     response = client.get(
-        f"{build_signed_media_url(media.id, delivery=delivery)}"
-        f"&playback_attempt_id={attempt_id}"
+        f"{build_signed_media_url(media.id, delivery=delivery)}&playback_attempt_id={attempt_id}"
     )
 
     assert response.status_code == 200
     assert seen == {"attempt_id": attempt_id, "delivery": delivery}
 
+    mode_response = client.get(
+        f"/media/playback-attempts/{attempt_id}",
+        headers=auth_headers,
+    )
+    assert mode_response.status_code == 200
+    assert mode_response.json() == {"mode": "direct" if delivery == "redirect" else "proxy"}
 
-def test_media_playback_gateway_maps_provider_error(
+    unknown_response = client.get(
+        f"/media/playback-attempts/{uuid4().hex}",
+        headers=auth_headers,
+    )
+    assert unknown_response.status_code == 200
+    assert unknown_response.json() == {"mode": None}
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable", "expected_status"),
+    (
+        ("source_not_found", False, 404),
+        ("unsupported", False, 422),
+        ("unavailable", True, 503),
+    ),
+)
+def test_media_playback_gateway_maps_provider_error_without_changing_delivery(
     client,
-    test_db,
+    make_library,
     build_signed_media_url,
-    monkeypatch,
+    patch_provider,
+    code,
+    retryable,
+    expected_status,
 ):
-    media = _media("gateway-error")
-
+    media = _media(make_library, "gateway-error")
     deliveries = []
 
     class Storage:
@@ -184,123 +153,50 @@ def test_media_playback_gateway_maps_provider_error(
             raise ProviderOperationError(
                 provider_key="demo",
                 operation="playback",
-                code="source_not_found",
-                safe_message="source missing",
-                retryable=False,
+                code=code,
+                safe_message="provider error",
+                retryable=retryable,
             )
 
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(playback_deliveries=("redirect", "proxy")),
-    )
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
-    response = client.get(build_signed_media_url(media.id, delivery="redirect"))
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "provider_source_not_found"
-    assert deliveries == ["redirect"]
-
-
-@pytest.mark.parametrize(
-    ("code", "retryable"),
-    (("unsupported", False), ("unavailable", True)),
-)
-def test_media_playback_gateway_does_not_change_delivery_after_failure(
-    client,
-    test_db,
-    build_signed_media_url,
-    monkeypatch,
-    code,
-    retryable,
-    account_user,
-):
-    media = _media("gateway-fallback")
-    deliveries = []
-
-    class Storage:
-        async def handle_playback(self, *, media, context):
-            deliveries.append(context.delivery)
-            if context.delivery == "redirect":
-                raise ProviderOperationError(
-                    provider_key="demo",
-                    operation="playback",
-                    code=code,
-                    safe_message="redirect unavailable",
-                    retryable=retryable,
-                )
-            return PlainTextResponse("proxy response")
-
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(
-            playback_deliveries=("redirect", "proxy")
-        ),
-    )
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage()
-    )
-
-    attempt_id = uuid4().hex
+    patch_provider(storage=Storage())
     response = client.get(
-        f"{build_signed_media_url(media.id, delivery='redirect')}&playback_attempt_id={attempt_id}"
+        f"{build_signed_media_url(media.id, delivery='redirect')}&playback_attempt_id={uuid4().hex}"
     )
 
-    assert response.status_code == (422 if code == "unsupported" else 503)
+    assert response.status_code == expected_status
     assert response.json()["error"]["code"] == f"provider_{code}"
     assert deliveries == ["redirect"]
 
 
-def test_media_playback_mode_returns_null_for_unknown_attempt(
+def test_media_playback_gateway_rejects_unsupported_and_auto_delivery(
     client,
-    test_db,
-    account_user,
-):
-    response = client.get(
-        f"/media/playback-attempts/{uuid4().hex}",
-        headers=_auth_headers(client, account_user),
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"mode": None}
-
-
-def test_media_playback_gateway_rejects_provider_unsupported_delivery(
-    client,
-    test_db,
+    make_library,
     build_signed_media_url,
-    monkeypatch,
+    patch_provider,
 ):
-    media = _media("gateway-delivery")
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(playback_deliveries=("proxy",)),
-    )
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "storage_for",
-        lambda _handle: (_ for _ in ()).throw(AssertionError("storage must not be built")),
+    media = _media(make_library, "gateway-delivery")
+    patch_provider(
+        playback_deliveries=("proxy",),
+        storage_factory=lambda _handle: (_ for _ in ()).throw(
+            AssertionError("storage must not be built")
+        ),
     )
 
-    response = client.get(build_signed_media_url(media.id, delivery="redirect"))
+    unsupported = client.get(build_signed_media_url(media.id, delivery="redirect"))
+    assert unsupported.status_code == 422
+    assert unsupported.json()["error"]["code"] == "provider_playback_delivery_unsupported"
 
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "provider_playback_delivery_unsupported"
+    auto_url = build_signed_media_url(media.id).replace("delivery=proxy", "delivery=auto")
+    assert client.get(auto_url).status_code == 422
 
 
 def test_merged_media_playback_gateway_uses_ordered_group_and_proxy(
     client,
-    test_db,
-    monkeypatch,
+    make_library,
+    patch_provider,
 ):
-    first = _media("merged-gateway")
-    second = Media.create(
-        movie=first.movie,
-        library=first.library,
-        file_name="media-cd2.mp4",
-    )
+    first = _media(make_library, "merged-gateway")
+    second = Media.create(movie=first.movie, library=first.library, file_name="media-cd2.mp4")
     seen = {}
 
     class Storage:
@@ -311,16 +207,13 @@ def test_merged_media_playback_gateway_uses_ordered_group_and_proxy(
             seen["child_url"] = context.url_for("next.ts")
             return PlainTextResponse("merged provider response")
 
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "require",
-        lambda _provider_key: SimpleNamespace(
-            playback_deliveries=("proxy",), merged_playback_format="mp4"
-        ),
+    patch_provider(
+        playback_deliveries=("proxy",),
+        merged_playback_format="mp4",
+        storage=Storage(),
     )
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: Storage())
 
-    response = client.get(_merged_url((first.id, second.id)))
+    response = client.get(build_signed_merged_media_url((first.id, second.id), "stream.mp4"))
 
     assert response.status_code == 200
     assert response.text == "merged provider response"
@@ -332,19 +225,13 @@ def test_merged_media_playback_gateway_uses_ordered_group_and_proxy(
 
 def test_merged_media_playback_gateway_rejects_cross_library_group(
     client,
-    test_db,
+    make_library,
 ):
-    first = _media("merged-cross-library")
-    other_library = MediaLibrary.create(
-        name="other-library", provider_key="demo", provider_config={}
-    )
-    second = Media.create(
-        movie=first.movie,
-        library=other_library,
-        file_name="media-cd2.mp4",
-    )
+    first = _media(make_library, "merged-cross-library")
+    other_library = make_library("other-library")
+    second = Media.create(movie=first.movie, library=other_library, file_name="media-cd2.mp4")
 
-    response = client.get(_merged_url((first.id, second.id)))
+    response = client.get(build_signed_merged_media_url((first.id, second.id), "stream.mp4"))
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "merged_playback_cross_library"

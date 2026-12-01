@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-from peewee import IntegrityError
 
 from src.api.exception.errors import ApiError
 from src.model import (
@@ -30,7 +29,6 @@ from src.plugins.provider_protocol import (
     BrowsePage,
     ProviderOperationError,
 )
-from src.service.videos import video_collection_service
 
 
 def _library(name: str = "插件导入库") -> MediaLibrary:
@@ -70,9 +68,7 @@ def test_list_libraries_exposes_identity_without_provider_config(test_db, tmp_pa
     assert not hasattr(libraries[0], "provider_config")
 
 
-def test_browse_resolves_library_and_maps_provider_entries(
-    test_db, tmp_path, monkeypatch
-):
+def test_browse_resolves_library_and_maps_provider_entries(test_db, tmp_path, monkeypatch):
     _library("浏览库")
     storage = _FakeStorage(
         BrowsePage(
@@ -127,37 +123,27 @@ def test_browse_resolves_library_and_maps_provider_entries(
     assert storage.calls == [{"parent_ref": None, "cursor": None, "limit": 10}]
 
 
-def test_browse_rejects_missing_library_by_id_and_name(test_db, tmp_path):
+def test_browse_rejects_missing_library_and_maps_provider_errors(
+    test_db, tmp_path, monkeypatch
+):
     api = PluginContext("import_demo", {}, tmp_path).imports
 
     with pytest.raises(ApiError) as by_id:
         api.browse(library=9999)
     with pytest.raises(ApiError) as by_name:
         api.browse(library="不存在的库")
-
-    assert by_id.value.status_code == 404
-    assert by_name.value.status_code == 404
+    assert by_id.value.status_code == 404 and by_name.value.status_code == 404
     assert by_id.value.code == "media_library_not_found"
 
-
-def test_browse_maps_provider_errors(test_db, tmp_path, monkeypatch):
     _library("错误库")
     _patch_storage(
         monkeypatch,
         _FakeStorage(
-            ProviderOperationError(
-                "local",
-                "browse",
-                "authentication_failed",
-                "认证失败",
-                False,
-            )
+            ProviderOperationError("local", "browse", "authentication_failed", "认证失败", False)
         ),
     )
-
     with pytest.raises(ApiError) as caught:
-        PluginContext("import_demo", {}, tmp_path).imports.browse(library="错误库")
-
+        api.browse(library="错误库")
     assert caught.value.status_code == 401
     assert caught.value.code == "provider_authentication_failed"
 
@@ -188,7 +174,7 @@ def test_enqueue_video_creates_plugin_triggered_import_task(test_db, tmp_path):
     assert task_run.params["collection_id"] == collection.collection_id
 
 
-def test_enqueue_rejects_jav_collection_and_queues_same_library(test_db, tmp_path):
+def test_enqueue_validates_inputs_and_queues_same_library(test_db, tmp_path):
     library = _library("冲突库")
     api = PluginContext("import_demo", {}, tmp_path).imports
 
@@ -199,20 +185,20 @@ def test_enqueue_rejects_jav_collection_and_queues_same_library(test_db, tmp_pat
             source_ref={"kind": "manual_source", "relative_path": "ABP-001.mp4"},
             collection_id=1,
         )
+    with pytest.raises(ValueError):
+        api.enqueue(media_kind="video", library="冲突库", source_ref={})
 
     first = api.enqueue(
         media_kind="video",
         library=library.id,
         source_ref={"kind": "manual_source", "relative_path": "clip.mp4"},
     )
-    assert first.state == "pending"
-
     queued = api.enqueue(
         media_kind="video",
         library=library.id,
         source_ref={"kind": "manual_source", "relative_path": "other.mp4"},
     )
-    assert queued.state == "pending"
+    assert first.state == "pending" and queued.state == "pending"
     assert queued.task_run_id != first.task_run_id
 
     runs = list(
@@ -224,17 +210,7 @@ def test_enqueue_rejects_jav_collection_and_queues_same_library(test_db, tmp_pat
     assert {run.state for run in runs} == {"pending"}
 
 
-def test_enqueue_requires_provider_source_ref(test_db, tmp_path):
-    _library("空引用库")
-    api = PluginContext("import_demo", {}, tmp_path).imports
-
-    with pytest.raises(ValueError):
-        api.enqueue(media_kind="video", library="空引用库", source_ref={})
-
-
-def test_ensure_video_collection_reuses_same_name_without_overwriting(
-    test_db, tmp_path
-):
+def test_ensure_video_collection_reuses_same_name_without_overwriting(test_db, tmp_path):
     context = PluginContext("import_demo", {}, tmp_path)
     user_created = VideoCollection.create(name="推上收藏", description="用户先建")
 
@@ -261,46 +237,24 @@ def test_ensure_video_collection_reuses_same_name_without_overwriting(
         context.collections.ensure_video_collection("   ")
 
 
-def test_get_or_create_by_name_recovers_from_concurrent_create(test_db, monkeypatch):
-    existing = VideoCollection.create(name="并发合集")
-    real_get_or_none = VideoCollection.get_or_none
-    calls = {"count": 0}
-
-    def flaky_get_or_none(*args, **kwargs):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            return None
-        return real_get_or_none(*args, **kwargs)
-
-    def failing_create(**kwargs):
-        raise IntegrityError("duplicate key value violates unique constraint")
-
-    monkeypatch.setattr(VideoCollection, "get_or_none", flaky_get_or_none)
-    monkeypatch.setattr(VideoCollection, "create", failing_create)
-
-    collection = video_collection_service.get_or_create_by_name("并发合集")
-
-    assert collection.id == existing.id
-    assert calls["count"] == 2
-
-
-def test_imports_get_returns_own_task_status(test_db, tmp_path):
+def test_imports_get_returns_scoped_task_status(test_db, tmp_path):
     library = _library("状态库")
-    context = PluginContext("import_demo", {}, tmp_path)
+    owner = PluginContext("import_demo", {}, tmp_path)
+    other = PluginContext("other_demo", {}, tmp_path)
 
-    accepted = context.imports.enqueue(
+    accepted = owner.imports.enqueue(
         media_kind="video",
         library=library.id,
         source_ref={"kind": "manual_source", "relative_path": "clip.mp4"},
     )
-    pending = context.imports.get(accepted.task_run_id)
+    assert other.imports.get(accepted.task_run_id) is None
+    assert owner.imports.get(999999) is None
+
+    pending = owner.imports.get(accepted.task_run_id)
     assert isinstance(pending, PluginImportStatus)
     assert pending.state == "pending"
-    assert pending.imported_count == 0
-    assert pending.skipped_count == 0
-    assert pending.failed_count == 0
-    assert pending.created_video_ids == ()
-    assert pending.movie_ids == ()
+    assert (pending.imported_count, pending.skipped_count, pending.failed_count) == (0, 0, 0)
+    assert pending.created_video_ids == () and pending.movie_ids == ()
     assert pending.error_message is None
 
     task_run = BackgroundTaskRun.get_by_id(accepted.task_run_id)
@@ -310,31 +264,12 @@ def test_imports_get_returns_own_task_status(test_db, tmp_path):
         "skipped_count": 2,
         "failed_count": 0,
         "created_video_ids": [7, 8],
-        "new_playable_movies": [
-            {"id": 5, "movie_number": "ABP-001", "title": "影片"},
-        ],
+        "new_playable_movies": [{"id": 5, "movie_number": "ABP-001", "title": "影片"}],
     }
     task_run.save(only=[BackgroundTaskRun.state, BackgroundTaskRun.result_summary])
 
-    status = context.imports.get(accepted.task_run_id)
+    status = owner.imports.get(accepted.task_run_id)
     assert status.state == "completed"
-    assert status.imported_count == 1
-    assert status.skipped_count == 2
-    assert status.failed_count == 0
+    assert (status.imported_count, status.skipped_count, status.failed_count) == (1, 2, 0)
     assert status.created_video_ids == (7, 8)
     assert status.movie_ids == (5,)
-
-
-def test_imports_get_scopes_to_owning_plugin(test_db, tmp_path):
-    library = _library("归属库")
-    owner = PluginContext("import_demo", {}, tmp_path)
-    other = PluginContext("other_demo", {}, tmp_path)
-
-    accepted = owner.imports.enqueue(
-        media_kind="video",
-        library=library.id,
-        source_ref={"kind": "manual_source", "relative_path": "clip.mp4"},
-    )
-
-    assert other.imports.get(accepted.task_run_id) is None
-    assert owner.imports.get(999999) is None

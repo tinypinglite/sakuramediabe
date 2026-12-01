@@ -323,13 +323,6 @@ def _get_rank_numbers(*, board: RankingBoardDefinition, period: str) -> list[str
     return numbers
 
 
-def _import_movie_by_number(movie_number: str) -> Movie:
-    import_service = CatalogImportService()
-    with MetadataSourceService.fetch(movie_number) as outcome:
-        movie, _created = import_service.import_movie(outcome.detail, outcome.source)
-        return movie
-
-
 def _replace_scope_items(
     source_key: str,
     board_key: str,
@@ -384,41 +377,50 @@ def sync_board_period(
     imported_count = 0
     skipped_count = 0
     insert_rows: list[dict[str, Any]] = []
-    for rank, movie_number in enumerate(movie_numbers, start=1):
-        movie = existing_movies.get(
-            normalize_movie_number(movie_number) or movie_number
-        )
-        if movie is None:
-            # 本地没有的番号才走元数据插件链入库
-            try:
-                movie = _import_movie_by_number(movie_number)
-            except Exception as exc:
-                skipped_count += 1
-                logger.warning(
-                    "Ranking sync item skipped source_key={} board_key={} period={} rank={} movie_number={} detail={}",
-                    source_key,
-                    board_key,
-                    normalized_period,
-                    rank,
-                    movie_number,
-                    exc,
-                )
-                continue
-            imported_count += 1
-        else:
-            local_hit_count += 1
-        insert_rows.append(
-            {
-                "source_key": source_key,
-                "board_key": board_key,
-                "period": normalized_period,
-                "rank": rank,
-                "movie_number": movie.movie_number,
-                "movie": movie.id,
-                "created_at": now,
-                "updated_at": now,
-            }
-        )
+    import_service: CatalogImportService | None = None
+    try:
+        for rank, movie_number in enumerate(movie_numbers, start=1):
+            movie = existing_movies.get(
+                normalize_movie_number(movie_number) or movie_number
+            )
+            if movie is None:
+                try:
+                    if import_service is None:
+                        import_service = CatalogImportService()
+                    with MetadataSourceService.fetch(movie_number) as outcome:
+                        movie, _created = import_service.import_movie(
+                            outcome.detail, outcome.source
+                        )
+                except Exception as exc:
+                    skipped_count += 1
+                    logger.warning(
+                        "Ranking sync item skipped source_key={} board_key={} period={} rank={} movie_number={} detail={}",
+                        source_key,
+                        board_key,
+                        normalized_period,
+                        rank,
+                        movie_number,
+                        exc,
+                    )
+                    continue
+                imported_count += 1
+            else:
+                local_hit_count += 1
+            insert_rows.append(
+                {
+                    "source_key": source_key,
+                    "board_key": board_key,
+                    "period": normalized_period,
+                    "rank": rank,
+                    "movie_number": movie.movie_number,
+                    "movie": movie.id,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+    finally:
+        if import_service is not None:
+            import_service.close()
 
     stored_count = _replace_scope_items(
         source_key=source_key,

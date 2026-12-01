@@ -245,9 +245,6 @@ def refresh_movie_metadata(movie_number: str):
     return movie_metadata_service.refresh_movie_metadata(movie_number)
 
 
-# 影片单片翻译端点已删除；互动数由绑定插件通过 movie_stats_sync 定时刷新。
-
-
 @router.put(
     "/{movie_number}/actors/{actor_id}", status_code=status.HTTP_204_NO_CONTENT
 )

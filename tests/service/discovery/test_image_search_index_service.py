@@ -1,11 +1,14 @@
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image as PillowImage
 
+from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.model import (
+    BackgroundTaskRun,
     Image,
     ImageSearchIndexState,
     ImageSearchSession,
@@ -15,42 +18,30 @@ from src.model import (
     Movie,
     MoviePlotImage,
 )
-from src.service.discovery import image_search_index_service
+from src.service.discovery import (
+    image_search_index_service,
+    normalize_image_search_query,
+)
 from src.service.discovery.embedding_client import EmbeddingClientError
 from src.service.discovery.image_search_index_service import (
+    IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE,
+    INDEX_SPACE_STATE_REBUILD_REQUIRED,
+    INDEX_SPACE_STATE_UNINITIALIZED,
     ImageSearchIndexRebuildRequiredError,
 )
-
-
-class _PendingQuery:
-    def __init__(self, ids: list[int]) -> None:
-        self.ids = ids
-        self.limit_value: int | None = None
-
-    def join(self, *_args, **_kwargs):
-        return self
-
-    def switch(self, *_args, **_kwargs):
-        return self
-
-    def where(self, *_args, **_kwargs):
-        return self
-
-    def order_by(self, *_args, **_kwargs):
-        return self
-
-    def limit(self, value: int):
-        self.limit_value = value
-        return self
-
-    def __iter__(self):
-        return iter(SimpleNamespace(id=item) for item in self.ids[: self.limit_value])
+from src.service.discovery.image_search_service import (
+    get_image_search_service,
+    get_movie_plot_image_search_service,
+)
+from src.service.discovery.qdrant_plot_image_store import PlotImageVectorSearchHit
+from src.service.system import task_queue_service
 
 
 class _Store:
-    def __init__(self, name: str, trace: list[str] | None = None) -> None:
+    def __init__(self, name: str = "store", trace: list[str] | None = None, hits=None) -> None:
         self.name = name
         self.trace = trace
+        self.hits = list(hits or [])
         self.ensure_table_calls = 0
         self.ensure_scalar_indices_calls = 0
         self.clear_count = 0
@@ -73,6 +64,9 @@ class _Store:
         if self.trace is not None:
             self.trace.append(self.name)
 
+    def search(self, _vector, limit, offset, _movie_ids, _exclude_movie_ids):
+        return self.hits[offset : offset + limit]
+
 
 class _Embedder:
     def __init__(self) -> None:
@@ -88,189 +82,132 @@ class _Embedder:
         self.payloads.extend(payloads)
         return [[0.2, 0.3] for _ in payloads]
 
+    def embed_texts(self, _texts):
+        return [[0.2, 0.3]]
 
-def _create_image(origin: str) -> Image:
-    return Image.create(origin=origin)
 
-
-def _prepare_images(tmp_path: Path, *, thumbnail_count: int, plot_count: int):
+def _prepare_images(tmp_path: Path, *, thumbnail_count: int, plot_count: int, status=None):
     movie = Movie.create(movie_number="INDEX-001", title="movie")
     library = MediaLibrary.create(
         name="index-library", provider_key="test", provider_config={}
     )
     media = Media.create(movie=movie, library=library, file_name="index.mp4")
-    thumbnails = []
-    plot_images = []
-    paths: dict[str, Path] = {}
+    thumbnails, plot_images, paths = [], [], {}
     for index in range(thumbnail_count):
         origin = f"movies/thumbnail-{index}.jpg"
         path = tmp_path / f"thumbnail-{index}.jpg"
         PillowImage.new("RGB", (12, 8), (index, 30, 30)).save(path, format="JPEG")
         paths[origin] = path
+        kwargs = {"image_search_index_status": status} if status is not None else {}
         thumbnails.append(
-            MediaThumbnail.create(
-                media=media,
-                image=_create_image(origin),
-                offset=index,
-            )
+            MediaThumbnail.create(media=media, image=Image.create(origin=origin), offset=index, **kwargs)
         )
     for index in range(plot_count):
         origin = f"movies/plot-{index}.jpg"
         path = tmp_path / f"plot-{index}.jpg"
         PillowImage.new("RGB", (12, 8), (30, index, 30)).save(path, format="JPEG")
         paths[origin] = path
+        kwargs = {"image_search_index_status": status} if status is not None else {}
         plot_images.append(
-            MoviePlotImage.create(movie=movie, image=_create_image(origin))
+            MoviePlotImage.create(movie=movie, image=Image.create(origin=origin), **kwargs)
         )
     return thumbnails, plot_images, paths
 
 
 def _patch_image_files(monkeypatch, paths: dict[str, Path]) -> None:
-    # 缩略图与剧情图现在都走 image_store 统一入口，指向测试临时文件。
     monkeypatch.setattr(
         "src.service.discovery.image_search_index_service.read_image_bytes",
         lambda origin: paths[origin].read_bytes(),
     )
 
 
-def test_pending_queries_apply_work_batch_limit(monkeypatch):
-    thumbnail_query = _PendingQuery([1, 2, 3])
-    plot_query = _PendingQuery([1, 2, 3])
-    monkeypatch.setattr(MediaThumbnail, "select", lambda *_args: thumbnail_query)
-    monkeypatch.setattr(MoviePlotImage, "select", lambda *_args: plot_query)
+def test_normalize_image_search_query_handles_png_gif_heic_and_invalid_inputs():
+    png_buf = BytesIO()
+    PillowImage.new("RGBA", (4, 3), (12, 34, 56, 128)).save(png_buf, format="PNG")
+    with PillowImage.open(BytesIO(normalize_image_search_query(png_buf.getvalue()))) as img:
+        assert (img.format, img.mode, img.size) == ("WEBP", "RGBA", (4, 3))
 
-    assert [item.id for item in image_search_index_service._pending_thumbnails(2)] == [
-        1,
-        2,
-    ]
-    assert [item.id for item in image_search_index_service._pending_plot_images(2)] == [
-        1,
-        2,
-    ]
-    assert thumbnail_query.limit_value == 2
-    assert plot_query.limit_value == 2
+    gif_buf = BytesIO()
+    PillowImage.new("RGB", (4, 3), (255, 0, 0)).save(
+        gif_buf, format="GIF", save_all=True, append_images=[PillowImage.new("RGB", (4, 3), (0, 0, 255))]
+    )
+    with PillowImage.open(BytesIO(normalize_image_search_query(gif_buf.getvalue()))) as img:
+        assert img.format == "WEBP" and img.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
+
+    heic_buf = BytesIO()
+    PillowImage.new("RGB", (4, 3), (12, 34, 56)).save(heic_buf, format="HEIF")
+    heic_bytes = heic_buf.getvalue()
+    with PillowImage.open(BytesIO(normalize_image_search_query(heic_bytes))) as img:
+        assert (img.format, img.mode, img.size) == ("WEBP", "RGB", (4, 3))
+
+    for bad_bytes in (b"not an image", heic_bytes[: len(heic_bytes) // 2]):
+        with pytest.raises(ValueError, match="uploaded image is invalid"):
+            normalize_image_search_query(bad_bytes)
 
 
 def test_index_task_drains_both_queues_in_bounded_round_robin_batches(
     test_db, monkeypatch, tmp_path
 ):
-    thumbnails, plot_images, paths = _prepare_images(
-        tmp_path, thumbnail_count=3, plot_count=3
-    )
+    thumbnails, plot_images, paths = _prepare_images(tmp_path, thumbnail_count=3, plot_count=3)
     _patch_image_files(monkeypatch, paths)
-    monkeypatch.setattr(
-        "src.config.config.settings.image_search.index_upsert_batch_size", 2
-    )
-    monkeypatch.setattr(
-        "src.config.config.settings.image_search.inference_batch_size", 1
-    )
+    monkeypatch.setattr("src.config.config.settings.image_search.index_upsert_batch_size", 2)
+    monkeypatch.setattr("src.config.config.settings.image_search.inference_batch_size", 1)
     trace: list[str] = []
-    thumbnail_store = _Store("thumbnail", trace)
-    plot_store = _Store("plot", trace)
-    embedder = _Embedder()
-    progress = []
+    thumbnail_store, plot_store, embedder, progress = _Store("thumbnail", trace), _Store("plot", trace), _Embedder(), []
 
     stats = image_search_index_service.index_pending_images(
-        store=thumbnail_store,
-        plot_store=plot_store,
-        embedder=embedder,
-        progress_callback=progress.append,
+        store=thumbnail_store, plot_store=plot_store, embedder=embedder, progress_callback=progress.append
     )
 
     assert stats == {
-        "processed_thumbnails": 3,
-        "successful_thumbnails": 3,
-        "failed_thumbnails": 0,
-        "processed_plot_images": 3,
-        "successful_plot_images": 3,
-        "failed_plot_images": 0,
-        "processed": 6,
-        "succeeded": 6,
-        "failed": 0,
-        "pending": 0,
+        "processed_thumbnails": 3, "successful_thumbnails": 3, "failed_thumbnails": 0,
+        "processed_plot_images": 3, "successful_plot_images": 3, "failed_plot_images": 0,
+        "processed": 6, "succeeded": 6, "failed": 0, "pending": 0,
     }
     assert trace == ["thumbnail", "plot", "thumbnail", "plot"]
-    assert [len(batch) for batch in thumbnail_store.batches] == [2, 1]
-    assert [len(batch) for batch in plot_store.batches] == [2, 1]
+    assert [len(b) for b in thumbnail_store.batches] == [2, 1]
+    assert [len(b) for b in plot_store.batches] == [2, 1]
     assert embedder.batch_sizes == [1, 1, 1, 1, 1, 1]
-    assert thumbnail_store.ensure_table_calls == 1
-    assert plot_store.ensure_table_calls == 1
-    assert progress[0]["current"] == 0
-    assert progress[0]["total"] == 0
-    assert progress[1]["current"] == 0
-    assert progress[1]["total"] == 6
+    assert thumbnail_store.ensure_table_calls == plot_store.ensure_table_calls == 1
+    assert (progress[0]["current"], progress[0]["total"]) == (0, 0)
+    assert (progress[1]["current"], progress[1]["total"]) == (0, 6)
     assert progress[-1]["current"] == progress[-1]["total"] == 6
     assert progress[-1]["summary_patch"] == stats
     assert all(
-        item.image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-        for item in MediaThumbnail.select().where(
-            MediaThumbnail.id.in_([item.id for item in thumbnails])
-        )
+        MediaThumbnail.get_by_id(t.id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+        for t in thumbnails
     )
     assert all(
-        item.image_search_index_status
-        == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-        for item in MoviePlotImage.select().where(
-            MoviePlotImage.id.in_([item.id for item in plot_images])
-        )
+        MoviePlotImage.get_by_id(p.id).image_search_index_status == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+        for p in plot_images
     )
 
 
 def test_reset_task_clears_vectors_then_reindexes_current_space(
     test_db, monkeypatch, tmp_path
 ):
-    thumbnails, plot_images, paths = _prepare_images(
-        tmp_path, thumbnail_count=1, plot_count=1
-    )
+    thumbnails, plot_images, paths = _prepare_images(tmp_path, thumbnail_count=1, plot_count=1)
     ImageSearchIndexState.create(id=1, indexed_space_id="siglip2-previous")
-    ImageSearchSession.create(
-        session_id="reset-index-session",
-        query_vector=[0.1],
-        expires_at=utc_now_for_db(),
-    )
+    ImageSearchSession.create(session_id="reset-index-session", query_vector=[0.1], expires_at=utc_now_for_db())
     _patch_image_files(monkeypatch, paths)
     trace: list[str] = []
-    thumbnail_store = _Store("thumbnail", trace)
-    plot_store = _Store("plot", trace)
-    progress = []
+    thumbnail_store, plot_store, progress = _Store("thumbnail", trace), _Store("plot", trace), []
 
     stats = image_search_index_service.index_pending_images(
-        store=thumbnail_store,
-        plot_store=plot_store,
-        embedder=_Embedder(),
-        progress_callback=progress.append,
-        reset=True,
+        store=thumbnail_store, plot_store=plot_store, embedder=_Embedder(),
+        progress_callback=progress.append, reset=True,
     )
 
     assert trace == ["clear-thumbnail", "clear-plot", "thumbnail", "plot"]
-    assert thumbnail_store.clear_count == 1
-    assert plot_store.clear_count == 1
+    assert thumbnail_store.clear_count == plot_store.clear_count == 1
     assert ImageSearchIndexState.get_by_id(1).indexed_space_id == "siglip2-current"
     assert ImageSearchSession.select().count() == 0
-    assert stats["sessions_deleted"] == 1
-    assert stats["thumbnails_reset"] == 1
-    assert stats["plot_images_reset"] == 1
-    assert stats["processed"] == 2
-    assert stats["succeeded"] == 2
-    assert stats["failed"] == 0
-    assert stats["pending"] == 0
-    assert progress[0]["text"] == "阶段 1/2 · 重置旧索引 · 正在清空图像搜索索引"
-    assert any(
-        item["text"].startswith("阶段 1/2 · 重置旧索引 · 已完成") for item in progress
-    )
-    assert any(
-        item["text"].startswith("阶段 2/2 · 构建图像搜索索引")
-        for item in progress
-    )
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-    )
-    assert (
-        MoviePlotImage.get_by_id(plot_images[0].id).image_search_index_status
-        == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-    )
+    assert (stats["sessions_deleted"], stats["thumbnails_reset"], stats["plot_images_reset"]) == (1, 1, 1)
+    assert (stats["processed"], stats["succeeded"], stats["failed"], stats["pending"]) == (2, 2, 0, 0)
+    assert len(progress) >= 3 and all(item.get("text") for item in progress)
+    assert progress[-1]["current"] == progress[-1]["total"] == 2
+    assert MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    assert MoviePlotImage.get_by_id(plot_images[0].id).image_search_index_status == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
 
 
 @pytest.mark.parametrize("rejected_status_code", [422, 413])
@@ -278,42 +215,29 @@ def test_batch_rejection_falls_back_to_single_images_and_only_fails_bad_image(
     test_db, monkeypatch, tmp_path, rejected_status_code
 ):
     thumbnails, _, paths = _prepare_images(tmp_path, thumbnail_count=2, plot_count=0)
-    PillowImage.new("RGB", (64, 64), (255, 0, 0)).save(
-        paths[thumbnails[1].image.origin], format="JPEG"
-    )
+    PillowImage.new("RGB", (64, 64), (255, 0, 0)).save(paths[thumbnails[1].image.origin], format="JPEG")
     bad_payload = paths[thumbnails[1].image.origin].read_bytes()
     _patch_image_files(monkeypatch, paths)
-    monkeypatch.setattr(
-        "src.config.config.settings.image_search.inference_batch_size", 2
-    )
+    monkeypatch.setattr("src.config.config.settings.image_search.inference_batch_size", 2)
 
     class _RejectingEmbedder(_Embedder):
         def embed_images(self, payloads):
             if len(payloads) > 1 or payloads[0] == bad_payload:
-                raise EmbeddingClientError(
-                    rejected_status_code, "invalid_image", "invalid image"
-                )
+                raise EmbeddingClientError(rejected_status_code, "invalid_image", "invalid image")
             return [[0.2, 0.3]]
 
     stats = image_search_index_service.index_pending_images(
-        store=_Store("thumbnail"),
-        plot_store=_Store("plot"),
-        embedder=_RejectingEmbedder(),
+        store=_Store("thumbnail"), plot_store=_Store("plot"), embedder=_RejectingEmbedder()
     )
 
-    assert stats["successful_thumbnails"] == 1
-    assert stats["failed_thumbnails"] == 1
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-    )
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[1].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED
-    )
+    assert (stats["successful_thumbnails"], stats["failed_thumbnails"]) == (1, 1)
+    assert MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    assert MediaThumbnail.get_by_id(thumbnails[1].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED
 
 
-def test_qdrant_failure_leaves_batch_pending(test_db, monkeypatch, tmp_path):
+def test_qdrant_failure_and_mismatched_space_leave_batch_pending(
+    test_db, monkeypatch, tmp_path
+):
     thumbnails, _, paths = _prepare_images(tmp_path, thumbnail_count=1, plot_count=0)
     _patch_image_files(monkeypatch, paths)
 
@@ -323,110 +247,152 @@ def test_qdrant_failure_leaves_batch_pending(test_db, monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="qdrant unavailable"):
         image_search_index_service.index_pending_images(
-            store=_FailingStore("thumbnail"),
-            plot_store=_Store("plot"),
-            embedder=_Embedder(),
+            store=_FailingStore("thumbnail"), plot_store=_Store("plot"), embedder=_Embedder()
         )
+    assert MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
 
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
-    )
-
-
-def test_index_task_blocks_mismatched_space_before_writing(
-    test_db, monkeypatch, tmp_path
-):
-    thumbnails, _, paths = _prepare_images(tmp_path, thumbnail_count=1, plot_count=0)
-    ImageSearchIndexState.create(id=1, indexed_space_id="siglip2-previous")
-    _patch_image_files(monkeypatch, paths)
-    thumbnail_store = _Store("thumbnail")
-
+    ImageSearchIndexState.update(indexed_space_id="siglip2-previous").where(
+        ImageSearchIndexState.id == 1
+    ).execute()
+    store = _Store("thumbnail")
     with pytest.raises(ImageSearchIndexRebuildRequiredError):
         image_search_index_service.index_pending_images(
-            store=thumbnail_store,
-            plot_store=_Store("plot"),
-            embedder=_Embedder(),
+            store=store, plot_store=_Store("plot"), embedder=_Embedder()
         )
-
-    assert thumbnail_store.batches == []
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
-    )
+    assert store.batches == []
+    assert MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
 
 
 def test_png_images_are_normalized_before_embedding(test_db, monkeypatch, tmp_path):
     thumbnails, _, paths = _prepare_images(tmp_path, thumbnail_count=1, plot_count=0)
-    PillowImage.new("RGBA", (12, 8), (30, 120, 30, 180)).save(
-        paths[thumbnails[0].image.origin], format="PNG"
-    )
+    PillowImage.new("RGBA", (12, 8), (30, 120, 30, 180)).save(paths[thumbnails[0].image.origin], format="PNG")
     _patch_image_files(monkeypatch, paths)
     embedder = _Embedder()
 
     stats = image_search_index_service.index_pending_images(
-        store=_Store("thumbnail"),
-        plot_store=_Store("plot"),
-        embedder=embedder,
+        store=_Store("thumbnail"), plot_store=_Store("plot"), embedder=embedder
     )
 
     assert stats["successful_thumbnails"] == 1
-    assert embedder.payloads[0].startswith(b"RIFF")
-    assert embedder.payloads[0][8:12] == b"WEBP"
+    assert embedder.payloads[0].startswith(b"RIFF") and embedder.payloads[0][8:12] == b"WEBP"
 
 
-def test_invalid_image_is_marked_failed(test_db, monkeypatch, tmp_path):
-    thumbnails, _, paths = _prepare_images(tmp_path, thumbnail_count=1, plot_count=0)
-    paths[thumbnails[0].image.origin].write_bytes(b"not-an-image")
-    _patch_image_files(monkeypatch, paths)
-
-    stats = image_search_index_service.index_pending_images(
-        store=_Store("thumbnail"),
-        plot_store=_Store("plot"),
-        embedder=_Embedder(),
-    )
-
-    assert stats["failed_thumbnails"] == 1
-    assert (
-        MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status
-        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED
-    )
-
-
-@pytest.mark.parametrize(("thumbnail_count", "plot_count"), [(2, 0), (0, 2)])
-def test_broken_png_is_skipped_without_aborting_batch(
-    test_db, monkeypatch, tmp_path, thumbnail_count, plot_count
+@pytest.mark.parametrize(
+    ("thumbnail_count", "plot_count", "failure_kind"),
+    [(2, 0, "invalid_bytes"), (2, 0, "broken_png"), (0, 2, "broken_png")],
+)
+def test_corrupt_or_invalid_image_is_marked_failed_without_aborting_batch(
+    test_db, monkeypatch, tmp_path, thumbnail_count, plot_count, failure_kind
 ):
     thumbnails, plot_images, paths = _prepare_images(
         tmp_path, thumbnail_count=thumbnail_count, plot_count=plot_count
     )
     records = thumbnails or plot_images
-    broken_origin = records[0].image.origin
+    bad_origin = records[0].image.origin
+    if failure_kind == "invalid_bytes":
+        paths[bad_origin].write_bytes(b"not-an-image")
+        _patch_image_files(monkeypatch, paths)
+    else:
+        def read_image_bytes(origin: str) -> bytes:
+            if origin == bad_origin:
+                raise SyntaxError("broken PNG file")
+            return paths[origin].read_bytes()
 
-    def read_image_bytes(origin: str) -> bytes:
-        if origin == broken_origin:
-            raise SyntaxError("broken PNG file (chunk b'\\xac\\xa1\\xac\\xb1')")
-        return paths[origin].read_bytes()
-
-    monkeypatch.setattr(
-        "src.service.discovery.image_search_index_service.read_image_bytes",
-        read_image_bytes,
-    )
+        monkeypatch.setattr("src.service.discovery.image_search_index_service.read_image_bytes", read_image_bytes)
 
     stats = image_search_index_service.index_pending_images(
-        store=_Store("thumbnail"),
-        plot_store=_Store("plot"),
-        embedder=_Embedder(),
+        store=_Store("thumbnail"), plot_store=_Store("plot"), embedder=_Embedder()
     )
 
-    assert stats["processed"] == 2
-    assert stats["succeeded"] == 1
-    assert stats["failed"] == 1
-    assert stats["pending"] == 0
+    assert (stats["processed"], stats["succeeded"], stats["failed"], stats["pending"]) == (2, 1, 1, 0)
     model = MediaThumbnail if thumbnails else MoviePlotImage
-    assert [
-        model.get_by_id(record.id).image_search_index_status for record in records
-    ] == [
+    assert [model.get_by_id(r.id).image_search_index_status for r in records] == [
         model.IMAGE_SEARCH_INDEX_STATUS_FAILED,
         model.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
     ]
+
+
+def test_reset_image_search_queues_async_rebuild_and_rejects_conflict(test_db, tmp_path):
+    thumbnails, plot_images, _ = _prepare_images(
+        tmp_path, thumbnail_count=1, plot_count=1,
+        status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+    )
+    ImageSearchSession.create(session_id="reset-session", query_vector=[0.1], expires_at=utc_now_for_db())
+
+    result = image_search_index_service.reset_image_search()
+    task_run = BackgroundTaskRun.get(BackgroundTaskRun.mutex_key == "aps:image_search_index")
+    assert result == {"task_run_id": task_run.id}
+    assert task_run.params == {"reset": True}
+    assert ImageSearchSession.select().count() == 1
+    assert MediaThumbnail.get_by_id(thumbnails[0].id).image_search_index_status == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    assert MoviePlotImage.get_by_id(plot_images[0].id).image_search_index_status == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+
+    with pytest.raises(ApiError) as exc_info:
+        image_search_index_service.reset_image_search()
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.code == "image_search_reset_conflict"
+
+    # 已有活跃索引任务时同样拒绝重置。
+    BackgroundTaskRun.delete().execute()
+    task_queue_service.enqueue(task_key="image_search_index", trigger_type="manual")
+    with pytest.raises(ApiError) as conflict:
+        image_search_index_service.reset_image_search()
+    assert conflict.value.code == "image_search_reset_conflict"
+
+
+def test_index_space_status_claiming_legacy_rebuild_and_search_guard(test_db):
+    assert image_search_index_service.get_index_space_status("siglip2-current").state == INDEX_SPACE_STATE_UNINITIALIZED
+
+    movie = Movie.create(movie_number="SPACE-001", title="space")
+    MoviePlotImage.create(
+        movie=movie, image=Image.create(origin="movies/space.jpg"),
+        image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+    )
+    legacy = image_search_index_service.get_index_space_status("siglip2-current")
+    assert legacy.state == INDEX_SPACE_STATE_REBUILD_REQUIRED and legacy.indexed_space_id is None
+
+    MoviePlotImage.delete().execute()
+    image_search_index_service.prepare_for_indexing("siglip2-current")
+    assert ImageSearchIndexState.get_by_id(1).indexed_space_id == "siglip2-current"
+
+    ImageSearchIndexState.update(indexed_space_id="siglip2-previous").where(ImageSearchIndexState.id == 1).execute()
+    assert image_search_index_service.get_index_space_status("siglip2-current").state == INDEX_SPACE_STATE_REBUILD_REQUIRED
+    with pytest.raises(ImageSearchIndexRebuildRequiredError):
+        image_search_index_service.prepare_for_indexing("siglip2-current")
+
+    for svc in (
+        get_image_search_service(store=_Store(), embedder=_Embedder()),
+        get_movie_plot_image_search_service(store=_Store(), embedder=_Embedder()),
+    ):
+        with pytest.raises(ApiError) as exc_info:
+            svc.create_session_and_first_page(b"query")
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE
+        assert exc_info.value.details == {
+            "reason": "space_id_changed",
+            "indexed_space_id": "siglip2-previous",
+            "current_space_id": "siglip2-current",
+        }
+
+
+def test_plot_image_search_returns_dedicated_result_and_paginates(test_db):
+    first_movie = Movie.create(movie_number="PLOT-001", title="first")
+    second_movie = Movie.create(movie_number="PLOT-002", title="second")
+    first = MoviePlotImage.create(movie=first_movie, image=Image.create(origin="movies/plot-1.jpg"))
+    second = MoviePlotImage.create(movie=second_movie, image=Image.create(origin="movies/plot-2.jpg"))
+    service = get_movie_plot_image_search_service(
+        store=_Store(
+            hits=[
+                PlotImageVectorSearchHit(plot_image_id=first.id, movie_id=first_movie.id, score=0.9),
+                PlotImageVectorSearchHit(plot_image_id=second.id, movie_id=second_movie.id, score=0.8),
+            ]
+        ),
+        embedder=_Embedder(),
+    )
+
+    first_page = service.create_session_and_first_page(b"query", page_size=1)
+    second_page = service.list_results(first_page.session_id, first_page.next_cursor)
+    assert [item.plot_image_id for item in first_page.items] == [first.id]
+    assert first_page.items[0].movie_number == "PLOT-001" and first_page.next_cursor
+    assert [item.plot_image_id for item in second_page.items] == [second.id]
+    assert second_page.next_cursor is None

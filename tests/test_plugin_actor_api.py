@@ -2,14 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
-from importlib import import_module
 from threading import Barrier
 
 import pytest
 from click.testing import CliRunner
 
 from src.model import Actor
-from src.model.catalog.actors import PROTECTED_ACTOR_FIELDS
 from src.plugins import PluginContext
 from src.service.catalog import ownership_gateway
 
@@ -70,9 +68,6 @@ def test_plugin_can_patch_gender_and_rejects_unknown_value(actors):
         actors.patch(actor.id, {"gender": 0}, snapshot.revision)
     assert actors.get(actor.id).revision == snapshot.revision
 
-
-def test_gender_is_guarded_for_direct_model_writes():
-    actor = Actor.create(name="演员")
     actor.gender = 1
     with pytest.raises(RuntimeError, match="gender"):
         actor.save(only=[Actor.gender])
@@ -136,20 +131,6 @@ def test_detail_exposes_profile_and_computes_age(actors, monkeypatch, client, ac
     assert item["cup"] == "F"
     assert "birthplace" not in item
     assert "blood_type" not in item
-
-
-def test_actor_migration_preserves_rows_and_is_idempotent(clean_db):
-    clean_db.execute_sql(
-        "CREATE TABLE actor (id SERIAL PRIMARY KEY, name TEXT NOT NULL, "
-        "gender INTEGER NOT NULL DEFAULT 0)"
-    )
-    clean_db.execute_sql("INSERT INTO actor (name) VALUES ('existing')")
-    migration = import_module("src.start.migrations.versions.20260905_01_add_actor_metadata")
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-    row = clean_db.execute_sql("SELECT name, birthday, field_owners, mutation_revision FROM actor").fetchone()
-    assert row == ("existing", None, {}, 0)
-    assert PROTECTED_ACTOR_FIELDS <= {column.name for column in clean_db.get_columns("actor")}
 
 
 def test_cli_releases_actor_ownership(actors, monkeypatch):

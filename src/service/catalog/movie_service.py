@@ -220,10 +220,9 @@ def get_movie_reviews(
     sort: MovieReviewSort = MovieReviewSort.RECENTLY,
 ) -> list[PluginMovieReview]:
     _require_movie(movie_number)
-    sort_value = sort.value if isinstance(sort, MovieReviewSort) else str(sort)
     try:
         return MovieReviewSourceService.fetch(
-            movie_number, page=page, page_size=page_size, sort=sort_value
+            movie_number, page=page, page_size=page_size, sort=sort.value
         )
     except MovieReviewsUnavailable as exc:
         raise ApiError(

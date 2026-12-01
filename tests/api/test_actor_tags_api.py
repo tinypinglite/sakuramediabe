@@ -1,15 +1,7 @@
 from src.model import Actor, Movie, MovieActor, MovieTag, Tag
 
 
-def _auth_headers(client, account_user):
-    response = client.post(
-        "/auth/tokens",
-        json={"username": account_user.username, "password": "password123"},
-    )
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
-
-
-def test_actor_tags_return_movie_counts_scoped_to_actor(client, account_user):
+def test_actor_tags_return_movie_counts_scoped_to_actor(client, auth_headers):
     actor = Actor.create(name="演员", gender=1)
     other_actor = Actor.create(name="其他演员", gender=1)
     first = Movie.create(movie_number="TAGS-001", title="第一作")
@@ -28,9 +20,7 @@ def test_actor_tags_return_movie_counts_scoped_to_actor(client, account_user):
     MovieTag.create(movie=other, tag=unique)
     MovieTag.create(movie=other, tag=other_only)
 
-    response = client.get(
-        f"/actors/{actor.id}/tags", headers=_auth_headers(client, account_user)
-    )
+    response = client.get(f"/actors/{actor.id}/tags", headers=auth_headers)
 
     assert response.status_code == 200
     assert response.json() == [

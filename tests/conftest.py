@@ -1,132 +1,27 @@
 import hashlib
-import hmac
 import os
 import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import bcrypt
 import pytest
 from fastapi.testclient import TestClient
 
-from src.common import runtime_time
-from src.common.file_signatures import (
-    FILE_SIGNATURE_ALIGN_WINDOW_SECONDS,
-    FILE_SIGNATURE_EXPIRE_SECONDS,
-)
+from src.common import file_signatures, runtime_time
 from src.config.config import Database, settings
-from src.model import (
-    Actor,
-    ApiKey,
-    BackgroundTaskRun,
-    ClipCollection,
-    ClipCollectionItem,
-    DailyRecommendationItem,
-    DownloadClient,
-    DownloadResourceBlacklist,
-    DownloadSelectionPolicy,
-    DownloadSubmissionRecord,
-    DownloadTask,
-    Image,
-    ImageSearchIndexState,
-    ImageSearchSession,
-    Indexer,
-    IndexerDownloadClient,
-    Media,
-    MediaClip,
-    MediaLibrary,
-    MediaMediaTag,
-    MediaPoint,
-    MediaProgress,
-    MediaTag,
-    MediaThumbnail,
-    MediaThumbnailArchive,
-    MomentCollection,
-    MomentCollectionItem,
-    MomentRecommendation,
-    Movie,
-    MovieActor,
-    MoviePlotImage,
-    MovieRating,
-    MovieSeries,
-    MovieTag,
-    Playlist,
-    PlaylistMovie,
-    RankingItem,
-    RatingDimension,
-    SchemaMigration,
-    Subtitle,
-    SystemNotification,
-    Tag,
-    User,
-    UserRefreshToken,
-    VideoCollection,
-    VideoCollectionItem,
-    VideoItem,
-    ViewHistory,
-)
+from src.model import User
 from src.model.base import create_database, database_proxy, init_database
+from src.start.initdb import ALL_MODELS as TEST_MODELS
 
 TEST_FILE_SIGNATURE_SECRET = "test-file-secret"
 TEST_FILE_SIGNATURE_NOW = 1700000000
-# 与 build_signature_expires() 保持同一套窗口对齐算法，避免生产改窗口后测试固定值漂移。
-TEST_FILE_SIGNATURE_EXPIRES = -(
-    -(TEST_FILE_SIGNATURE_NOW + FILE_SIGNATURE_EXPIRE_SECONDS)
-    // FILE_SIGNATURE_ALIGN_WINDOW_SECONDS
-) * FILE_SIGNATURE_ALIGN_WINDOW_SECONDS
-
-TEST_MODELS = [
-    User,
-    UserRefreshToken,
-    ApiKey,
-    Image,
-    Tag,
-    Actor,
-    MovieSeries,
-    Movie,
-    MovieActor,
-    MoviePlotImage,
-    MovieRating,
-    MovieTag,
-    Subtitle,
-    VideoItem,
-    VideoCollection,
-    VideoCollectionItem,
-    Playlist,
-    PlaylistMovie,
-    MediaLibrary,
-    Media,
-    MediaTag,
-    MediaMediaTag,
-    MediaThumbnail,
-    MediaThumbnailArchive,
-    MediaProgress,
-    MediaPoint,
-    MediaClip,
-    ClipCollection,
-    ClipCollectionItem,
-    MomentCollection,
-    MomentCollectionItem,
-    MomentRecommendation,
-    ImageSearchIndexState,
-    ImageSearchSession,
-    RankingItem,
-    RatingDimension,
-    DailyRecommendationItem,
-    BackgroundTaskRun,
-    SchemaMigration,
-    SystemNotification,
-    DownloadClient,
-    Indexer,
-    IndexerDownloadClient,
-    DownloadSelectionPolicy,
-    DownloadTask,
-    DownloadSubmissionRecord,
-    DownloadResourceBlacklist,
-    ViewHistory,
-]
+# 测试账号共用一份 4-round bcrypt 哈希，保留真实 bcrypt.checkpw 校验同时省去每用例 ~250ms 计算开销。
+_TEST_USER_PASSWORD_HASH = bcrypt.hashpw(
+    b"password123", bcrypt.gensalt(rounds=4)
+).decode("utf-8")
 
 
 # 本地测试库连接串（含账号密码）不入库：优先读真实环境变量，缺失时回退项目根 .env.test，
@@ -344,13 +239,6 @@ def fixed_file_signature_settings(monkeypatch):
         TEST_FILE_SIGNATURE_SECRET,
         raising=False,
     )
-
-    try:
-        from src.common import file_signatures
-    except ImportError:
-        yield
-        return
-
     monkeypatch.setattr(
         file_signatures,
         "_now_timestamp",
@@ -371,56 +259,8 @@ def fixed_runtime_timezone(monkeypatch):
 
 
 @pytest.fixture()
-def build_signed_image_url():
-    def _build(relative_path: str, expires: int = TEST_FILE_SIGNATURE_EXPIRES) -> str:
-        signature_payload = f"images:{relative_path}:{expires}"
-        signature = hmac.new(
-            TEST_FILE_SIGNATURE_SECRET.encode("utf-8"),
-            signature_payload.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        return (
-            f"/files/images/{quote(relative_path, safe='/')}"
-            f"?expires={expires}&signature={signature}"
-        )
-
-    return _build
-
-
-@pytest.fixture()
-def build_signed_subtitle_url():
-    def _build(subtitle_id: int, expires: int = TEST_FILE_SIGNATURE_EXPIRES) -> str:
-        signature_payload = f"subtitles:{subtitle_id}:{expires}"
-        signature = hmac.new(
-            TEST_FILE_SIGNATURE_SECRET.encode("utf-8"),
-            signature_payload.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        return f"/files/subtitles/{subtitle_id}?expires={expires}&signature={signature}"
-
-    return _build
-
-
-@pytest.fixture()
 def build_signed_media_url():
-    def _build(
-        media_id: int,
-        resource_path: str = "",
-        expires: int = TEST_FILE_SIGNATURE_EXPIRES,
-        delivery: str = "proxy",
-    ) -> str:
-        signature_payload = f"media:{media_id}:{resource_path}:{expires}"
-        signature = hmac.new(
-            TEST_FILE_SIGNATURE_SECRET.encode("utf-8"),
-            signature_payload.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        path = f"/media/{media_id}/play/"
-        if resource_path:
-            path += quote(resource_path, safe="/")
-        return f"{path}?expires={expires}&signature={signature}&delivery={delivery}"
-
-    return _build
+    return file_signatures.build_signed_media_url
 
 
 @pytest.fixture()
@@ -431,18 +271,12 @@ def client(app):
 
 @pytest.fixture()
 def account_user():
-    return User.create(
-        username="account",
-        password_hash=bcrypt.hashpw(b"password123", bcrypt.gensalt()).decode("utf-8"),
-    )
+    return User.create(username="account", password_hash=_TEST_USER_PASSWORD_HASH)
 
 
 @pytest.fixture()
 def normal_user():
-    return User.create(
-        username="alice",
-        password_hash=bcrypt.hashpw(b"password123", bcrypt.gensalt()).decode("utf-8"),
-    )
+    return User.create(username="alice", password_hash=_TEST_USER_PASSWORD_HASH)
 
 
 @pytest.fixture(autouse=True)

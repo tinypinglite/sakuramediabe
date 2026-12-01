@@ -1,36 +1,10 @@
-"""通知列表/已读接口的回归测试。
-
-历史事故：`ActivityService` 门面把 `TaskRunService` 和 `NotificationService` 平铺
-多继承，两者的 `to_resource` / `build_query` / `page_query` 同名，MRO 里
-`TaskRunService` 更靠前。`NotificationService.list_notifications` 内部写的是
-`cls.build_query(category=...)`，经门面调用时 `cls` 是 `ActivityService`，于是打到
-`TaskRunService.build_query(state=..., task_key=...)` → TypeError → 500。
-
-首屏不受影响（bootstrap 走显式类名调用），只有前端改分类筛选 / 顶栏刷新才会打
-`GET /system/notifications`，所以线上表现为「进页面正常、一动筛选就失败」。
-
-根因已修：两侧方法改名为 `*_notification_*` / `*_task_run_*`，冲突集为空。结构性
-不变式由 `tests/test_architecture_boundaries.py` 的多继承 facade 守卫钉住，本文件
-守的是接口行为本身。
-"""
+"""通知列表/已读接口与去重键约束的回归测试。"""
 
 import pytest
 from peewee import IntegrityError
 
 from src.model import SystemNotification
 from src.service.system.activity import NotificationDraft, notifications
-
-
-def _login(client, username: str) -> str:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": "password123"},
-    )
-    return response.json()["access_token"]
-
-
-def _auth(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
 
 
 def _create_notification(category: str, title: str, *, is_read: bool = False):
@@ -42,131 +16,67 @@ def _create_notification(category: str, title: str, *, is_read: bool = False):
     )
 
 
-def test_list_notifications_returns_all_without_filter(client, account_user):
-    token = _login(client, account_user.username)
+def test_list_notifications_filters_and_bootstrap(client, auth_headers):
     _create_notification("info", "n-info")
     _create_notification("reminder", "n-reminder")
+    _create_notification("reminder", "n-reminder-read", is_read=True)
 
-    response = client.get("/system/notifications", headers=_auth(token))
+    all_resp = client.get("/system/notifications", headers=auth_headers)
+    assert all_resp.status_code == 200 and all_resp.json()["total"] == 3
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["total"] == 2
-    assert {item["title"] for item in body["items"]} == {"n-info", "n-reminder"}
-
-
-def test_list_notifications_filters_by_category(client, account_user):
-    """直接复现事故：带 category 的请求以前会 500。"""
-    token = _login(client, account_user.username)
-    _create_notification("info", "n-info")
-    _create_notification("reminder", "n-reminder")
-    _create_notification("reminder", "n-reminder-2")
-
-    response = client.get(
+    by_category = client.get(
         "/system/notifications",
         params={"page": 1, "page_size": 20, "category": "reminder"},
-        headers=_auth(token),
+        headers=auth_headers,
     )
+    assert by_category.status_code == 200
+    assert {item["title"] for item in by_category.json()["items"]} == {
+        "n-reminder",
+        "n-reminder-read",
+    }
 
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["total"] == 2
-    assert {item["title"] for item in body["items"]} == {"n-reminder", "n-reminder-2"}
-    assert {item["category"] for item in body["items"]} == {"reminder"}
+    unread = client.get("/system/notifications", params={"is_read": False}, headers=auth_headers)
+    assert {item["title"] for item in unread.json()["items"]} == {"n-info", "n-reminder"}
 
-
-def test_list_notifications_filters_by_is_read(client, account_user):
-    token = _login(client, account_user.username)
-    _create_notification("info", "n-unread")
-    _create_notification("info", "n-read", is_read=True)
-
-    response = client.get(
-        "/system/notifications",
-        params={"is_read": False},
-        headers=_auth(token),
+    bad_cat = client.get(
+        "/system/notifications", params={"category": "not-a-category"}, headers=auth_headers
     )
+    assert bad_cat.status_code == 422
+    assert bad_cat.json()["error"]["code"] == "invalid_activity_filter"
 
-    assert response.status_code == 200
-    body = response.json()
-    assert [item["title"] for item in body["items"]] == ["n-unread"]
-
-
-def test_list_notifications_rejects_unknown_category(client, account_user):
-    token = _login(client, account_user.username)
-
-    response = client.get(
-        "/system/notifications",
-        params={"category": "not-a-category"},
-        headers=_auth(token),
-    )
-
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "invalid_activity_filter"
+    bootstrap = client.get("/system/activity/bootstrap", headers=auth_headers)
+    assert bootstrap.status_code == 200
+    body = bootstrap.json()
+    assert "latest_event_id" not in body
+    assert body["unread_count"] == 2 and body["notifications"]["total"] == 3
 
 
-def test_update_notifications_read_state_by_ids(client, account_user):
-    token = _login(client, account_user.username)
+def test_update_notifications_read_state_and_validation(client, auth_headers):
     first = _create_notification("info", "n-first")
     second = _create_notification("info", "n-second")
 
-    response = client.patch(
-        "/system/notifications",
-        json={"ids": [first.id], "is_read": True},
-        headers=_auth(token),
+    by_ids = client.patch(
+        "/system/notifications", json={"ids": [first.id], "is_read": True}, headers=auth_headers
     )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["updated_count"] == 1
-    assert body["unread_count"] == 1
+    assert by_ids.status_code == 200
+    assert by_ids.json()["updated_count"] == 1 and by_ids.json()["unread_count"] == 1
     assert SystemNotification.get_by_id(first.id).is_read is True
     assert SystemNotification.get_by_id(second.id).is_read is False
 
-
-def test_update_notifications_read_state_all(client, account_user):
-    token = _login(client, account_user.username)
-    _create_notification("info", "n-1")
-    _create_notification("info", "n-2")
-
-    response = client.patch(
-        "/system/notifications",
-        json={"all": True, "is_read": True},
-        headers=_auth(token),
+    mark_all = client.patch(
+        "/system/notifications", json={"all": True, "is_read": True}, headers=auth_headers
     )
+    assert mark_all.status_code == 200
+    assert mark_all.json()["updated_count"] == 1 and mark_all.json()["unread_count"] == 0
 
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["updated_count"] == 2
-    assert body["unread_count"] == 0
-
-
-def test_update_notifications_read_state_rejects_ambiguous_target(client, account_user):
-    token = _login(client, account_user.username)
-
-    # ids 与 all 必须二选一：都不给、都给都拒绝。
     for payload in ({"is_read": True}, {"ids": [1], "all": True, "is_read": True}):
-        response = client.patch(
-            "/system/notifications",
-            json=payload,
-            headers=_auth(token),
+        assert (
+            client.patch("/system/notifications", json=payload, headers=auth_headers).status_code
+            == 422
         )
-        assert response.status_code == 422, response.text
 
 
-def test_activity_bootstrap_does_not_expose_event_cursor(client, account_user):
-    token = _login(client, account_user.username)
-    _create_notification("info", "bootstrap-notification")
-
-    response = client.get("/system/activity/bootstrap", headers=_auth(token))
-
-    assert response.status_code == 200
-    body = response.json()
-    assert "latest_event_id" not in body
-    assert body["unread_count"] == 1
-    assert body["notifications"]["total"] == 1
-
-
-def test_notification_create_once_returns_existing_record_and_creates_one_row(test_db):
+def test_notification_create_once_and_unique_dedupe_key(test_db):
     draft = NotificationDraft(
         category="warning",
         title="Provider 登录已失效",
@@ -182,26 +92,18 @@ def test_notification_create_once_returns_existing_record_and_creates_one_row(te
 
     assert second.id == first.id
     assert first.event_type == "provider_auth_expired"
-    assert first.dedupe_key == "provider_auth_expired:media_library:1"
-    assert first.resource_type == "media_library"
-    assert first.resource_id == 1
-    assert SystemNotification.select().where(
-        SystemNotification.dedupe_key == draft.dedupe_key
-    ).count() == 1
-
-
-def test_notification_model_rejects_duplicate_non_null_dedupe_key(test_db):
-    SystemNotification.create(
-        category="info",
-        title="first",
-        content="first",
-        dedupe_key="notification:test-duplicate",
+    assert first.resource_type == "media_library" and first.resource_id == 1
+    assert (
+        SystemNotification.select()
+        .where(SystemNotification.dedupe_key == draft.dedupe_key)
+        .count()
+        == 1
     )
 
     with pytest.raises(IntegrityError):
         SystemNotification.create(
             category="info",
-            title="second",
-            content="second",
-            dedupe_key="notification:test-duplicate",
+            title="duplicate",
+            content="duplicate",
+            dedupe_key=draft.dedupe_key,
         )

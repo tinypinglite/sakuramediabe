@@ -1,6 +1,8 @@
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
+from src.api.exception.errors import ApiError
+from src.api.exception.exception import api_error_handler
 from src.config.config import settings
 
 
@@ -71,3 +73,36 @@ def test_lifespan_skips_embedded_scheduler_when_disabled(monkeypatch):
     calls = _run_lifespan_with_embedded_scheduler(monkeypatch, enabled=False)
 
     assert calls == ["runtime_config", "database_ready", "bootstrap_plugins"]
+
+
+def test_openapi_uses_oauth2_password_flow_for_authorize_button():
+    schema = create_app().openapi()
+    oauth_scheme = schema["components"]["securitySchemes"]["OAuth2PasswordBearer"]
+
+    assert oauth_scheme["type"] == "oauth2"
+    assert oauth_scheme["flows"]["password"]["tokenUrl"] == "/auth/docs-token"
+
+
+async def test_api_error_handler_preserves_response_headers():
+    response = await api_error_handler(
+        None,
+        ApiError(
+            503,
+            "upstream_unavailable",
+            "上游服务暂时不可用",
+            response_headers={"Retry-After": "300"},
+        ),
+    )
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "300"
+
+
+def test_healthz_is_reachable_without_authentication(client):
+    response = client.get("/healthz")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert isinstance(body["boot_id"], str)
+    assert body["boot_id"]

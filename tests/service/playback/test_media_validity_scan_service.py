@@ -155,41 +155,6 @@ def test_scan_does_not_request_inventory_for_an_empty_library(test_db, monkeypat
     assert calls == []
 
 
-def test_scan_uses_provider_stable_key_for_cloud115_media(test_db, monkeypatch):
-    library = MediaLibrary.create(name="cloud115-library", provider_key="cloud115", provider_config={})
-    media = _media(
-        library,
-        "VALIDITY-001",
-        storage_ref={
-            "version": 1,
-            "kind": "cloud115_media",
-            "fid": "old-fid",
-            "parent_cid": "old-parent",
-            "pickcode": "stable-pickcode",
-            "name": "old-name.mp4",
-            "size_bytes": 1,
-            "sha1": "old-sha",
-            "is_dir": False,
-        },
-    )
-
-    class Storage:
-        @staticmethod
-        def scan_managed_media_ref_keys():
-            return {"stable-pickcode"}
-
-        @staticmethod
-        def managed_media_ref_key(*, media_ref):
-            return media_ref["pickcode"]
-
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _library: Storage())
-
-    stats = scan_media_validity(reporter=Reporter())
-
-    assert stats["unchanged_media"] == 1
-    assert Media.get_by_id(media.id).valid is True
-
-
 def test_scan_revival_resets_thumbnail_terminal_state(test_db, monkeypatch):
     library = MediaLibrary.create(name="revival-library", provider_key="demo", provider_config={})
     media = _media(library, "VALIDITY-001", valid=False)

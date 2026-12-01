@@ -509,8 +509,6 @@ class VideoApi:
 class MediaApi:
     """``context.media``：按影片读取只读媒体快照。"""
 
-    _validate_positive_id = staticmethod(_validate_positive_id)
-
     @staticmethod
     def _to_snapshot(
         media,
@@ -547,9 +545,9 @@ class MediaApi:
         library_id: int | None = None,
     ) -> tuple[PluginMediaSnapshot, ...]:
         """读取一部影片的全部媒体，可按媒体库过滤。"""
-        self._validate_positive_id(movie_id, "movie_id")
+        _validate_positive_id(movie_id, "movie_id")
         if library_id is not None:
-            self._validate_positive_id(library_id, "library_id")
+            _validate_positive_id(library_id, "library_id")
 
         from src.model import Media, MediaLibrary, Movie
 
@@ -582,9 +580,9 @@ class MediaApi:
         """批量读取影片媒体存在性，避免插件逐部查询造成 N+1。"""
         movie_ids = tuple(dict.fromkeys(movie_ids))
         for movie_id in movie_ids:
-            self._validate_positive_id(movie_id, "movie_id")
+            _validate_positive_id(movie_id, "movie_id")
         if library_id is not None:
-            self._validate_positive_id(library_id, "library_id")
+            _validate_positive_id(library_id, "library_id")
         if not movie_ids:
             return MappingProxyType({})
 
@@ -697,8 +695,6 @@ class MediaApi:
 class PluginDownloadService:
     """``context.downloads``：按目标下载器调用宿主搜索与提交链路。"""
 
-    _validate_positive_id = staticmethod(_validate_positive_id)
-
     @staticmethod
     def _to_target(client) -> PluginDownloadTarget:
         from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
@@ -757,7 +753,7 @@ class PluginDownloadService:
 
     def get_target(self, download_client_id: int) -> PluginDownloadTarget:
         """读取下载器当前关联的媒体库目标。"""
-        self._validate_positive_id(download_client_id, "download_client_id")
+        _validate_positive_id(download_client_id, "download_client_id")
         from src.service.transfers.downloads.common import require_client
 
         return self._to_target(require_client(download_client_id))
@@ -771,7 +767,7 @@ class PluginDownloadService:
     ) -> tuple[PluginDownloadCandidate, ...]:
         """可限定下载器；省略时沿用宿主索引器绑定路由，固定每条候选的目标。"""
         if download_client_id is not None:
-            self._validate_positive_id(download_client_id, "download_client_id")
+            _validate_positive_id(download_client_id, "download_client_id")
         from src.service.transfers.downloads import search_service
         from src.service.transfers.downloads.common import require_client
 
@@ -860,7 +856,7 @@ class PluginDownloadService:
         """提交完整种子字节；目标 provider 必须原生支持，禁止降级为磁力。"""
         if not isinstance(torrent_bytes, bytes):
             raise TypeError("torrent_bytes 必须是 bytes")
-        self._validate_positive_id(download_client_id, "download_client_id")
+        _validate_positive_id(download_client_id, "download_client_id")
 
         from src.common.errors import ApiError
         from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
@@ -988,8 +984,8 @@ class PluginDownloadService:
             tasks.append(
                 PluginDownloadTask(
                     task_id=task.id,
-                    movie_number=str(task.movie),
-                    state=str(task.state),
+                    movie_number=task.movie,
+                    state=task.state,
                     is_active=is_active,
                 )
             )
@@ -1005,7 +1001,7 @@ class SubscriptionApi:
             movie_id=item.movie_id,
             movie_number=item.movie_number,
             title=item.title,
-            status=item.status.value if hasattr(item.status, "value") else str(item.status),
+            status=item.status.value,
             subscribed_at=item.subscribed_at,
             is_fresh=item.is_fresh,
             attempt_count=item.attempt_count,

@@ -16,7 +16,7 @@ from src.common.media_formats import normalize_media_resolution
 from src.common.media_paths import image_pack_relative_path, media_image_root_path
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
-from src.model import Image, Media, MediaLibrary, MediaThumbnail
+from src.model import Image, Media, MediaLibrary, MediaThumbnail, get_database
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
@@ -182,7 +182,7 @@ def _save_missing_info(media: Media, info: dict) -> bool:
 
     updated = False
     # 技术信息须与探测前一致，其他字段须仍缺失，避免覆盖并发写入。
-    with Media._meta.database.atomic():
+    with get_database().atomic():
         for field, condition, value in values:
             count = (
                 Media.update({field: value, Media.updated_at: utc_now_for_db()})

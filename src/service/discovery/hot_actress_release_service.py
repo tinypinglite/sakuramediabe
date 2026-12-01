@@ -14,10 +14,10 @@ from src.model import Actor, Movie, MovieActor
 from src.schema.common.pagination import PageResponse
 from src.schema.discovery import HotActressReleaseMovieResource, HotActressResource
 from src.service.catalog import actor_service
+from src.service.catalog.actor_service import FEMALE_GENDER
 from src.service.catalog.movie_query_service import load_movie_cards_by_ids
 from src.service.helpers import validate_page
 
-FEMALE_GENDER = 1
 CANDIDATE_PAST_DAYS = 90
 CANDIDATE_FUTURE_DAYS = 90
 HISTORY_LOOKBACK_DAYS = 180
@@ -200,18 +200,16 @@ def list_items(
     page: int = 1,
     page_size: int = 20,
 ) -> PageResponse[HotActressReleaseMovieResource]:
-    safe_page = int(page)
-    safe_page_size = int(page_size)
     validate_page(
-        safe_page,
-        safe_page_size,
+        page,
+        page_size,
         error_code="invalid_hot_actress_release_filter",
     )
     scored_movies = _scored_movies(_today())
-    start = (safe_page - 1) * safe_page_size
+    start = (page - 1) * page_size
     return PageResponse[HotActressReleaseMovieResource](
-        items=_page_resources(scored_movies[start : start + safe_page_size]),
-        page=safe_page,
-        page_size=safe_page_size,
+        items=_page_resources(scored_movies[start : start + page_size]),
+        page=page,
+        page_size=page_size,
         total=len(scored_movies),
     )

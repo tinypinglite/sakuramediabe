@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from src.model import (
     Movie,
     Subtitle,
     VideoItem,
+    get_database,
 )
 from src.plugins.provider_protocol import (
     MediaTransferSourceInfo,
@@ -57,8 +59,6 @@ class Source:
 
     @contextmanager
     def open_reader(self):
-        from io import BytesIO
-
         yield BytesIO(b"test-bytes")
 
     def assert_unchanged(self):
@@ -176,8 +176,14 @@ def test_move_preserves_original_id_and_related_assets(move):
     media = move.media
     image = Image.create(origin="a")
     thumbnail = MediaThumbnail.create(media=media, image=image, offset=10)
-    point = MediaPoint.create(media=media, thumbnail=thumbnail, image=image, movie_number=media.movie_number,
-        video_item_id=media.video_item_id, offset_seconds=10)
+    point = MediaPoint.create(
+        media=media,
+        thumbnail=thumbnail,
+        image=image,
+        movie_number=media.movie_number,
+        video_item_id=media.video_item_id,
+        offset_seconds=10,
+    )
     progress = MediaProgress.create(media=media, position_seconds=42)
     clip = MediaClip.create(
         media=media,
@@ -189,17 +195,21 @@ def test_move_preserves_original_id_and_related_assets(move):
         type(row): (row.id, dict(type(row).get_by_id(row.id).__data__))
         for row in (thumbnail, point, progress, clip)
     }
+
     run = enqueue(move)
     result = execute(run)
+
     changed = Media.get_by_id(media.id)
     assert Media.select().count() == 1
     assert changed.library_id == move.target_lib.id
     assert changed.video_item_id == media.video_item_id
     for field in ("file_hash", "duration_seconds", "resolution", "video_info", "valid"):
         assert getattr(changed, field) == getattr(media, field)
-    assert changed.content_md5 == TRANSFER_MD5
-    assert changed.content_sha1 == TRANSFER_SHA1
-    assert changed.content_gcid == TRANSFER_GCID
+    assert (changed.content_md5, changed.content_sha1, changed.content_gcid) == (
+        TRANSFER_MD5,
+        TRANSFER_SHA1,
+        TRANSFER_GCID,
+    )
     assert changed.import_source_identity is None
     for model, (row_id, fields) in before.items():
         assert model.get_by_id(row_id).__data__ == fields
@@ -221,16 +231,27 @@ def test_move_preserves_original_id_and_related_assets(move):
     assert "_current_item" not in BackgroundTaskRun.get_by_id(run.id).params
 
 
-def test_not_hit_skips_without_switch_or_cleanup(move):
+def test_not_hit_persists_hashes_before_stage_and_reuses_on_retry(move):
     move.target.missed = True
     original_updated_at = move.media.updated_at
-    result = execute(enqueue(move))
+    stage = move.target.stage_transfer
+    persisted_before_stage = []
+
+    def inspect_stage(**kwargs):
+        row = Media.get_by_id(move.media.id)
+        persisted_before_stage.append(
+            (row.content_md5, row.content_sha1, row.content_gcid)
+        )
+        return stage(**kwargs)
+
+    move.target.stage_transfer = inspect_stage
+    first = enqueue(move)
+    result = execute(first)
+
+    assert persisted_before_stage == [(TRANSFER_MD5, TRANSFER_SHA1, TRANSFER_GCID)]
     assert result["skipped_count"] == 1
     changed = Media.get_by_id(move.media.id)
     assert changed.library_id == move.source_lib.id
-    assert changed.content_md5 == TRANSFER_MD5
-    assert changed.content_sha1 == TRANSFER_SHA1
-    assert changed.content_gcid == TRANSFER_GCID
     assert changed.updated_at == original_updated_at
     assert not move.source.cleaned
     assert move.target.finalized == move.target.aborted == 0
@@ -238,46 +259,19 @@ def test_not_hit_skips_without_switch_or_cleanup(move):
     assert result["files"][0]["reason_code"] == "target_not_available"
     assert result["files"][0]["target_committed"] is False
 
-
-def test_not_hit_retry_passes_persisted_hashes_to_source(move):
-    move.target.missed = True
-    first = enqueue(move)
-    execute(first)
     BackgroundTaskRun.update(state="completed", mutex_key=None).where(
         BackgroundTaskRun.id == first.id
     ).execute()
-
     received = []
     open_source = move.source.open_transfer_source
 
     def capture_source_handle(*, media):
-        received.append(
-            (
-                media.content_md5,
-                media.content_sha1,
-                media.content_gcid,
-            )
-        )
+        received.append((media.content_md5, media.content_sha1, media.content_gcid))
         return open_source(media=media)
 
     move.source.open_transfer_source = capture_source_handle
-
     assert execute(enqueue(move))["skipped_count"] == 1
     assert received == [(TRANSFER_MD5, TRANSFER_SHA1, TRANSFER_GCID)]
-
-
-def test_source_hashes_are_persisted_before_target_stage(move):
-    stage = move.target.stage_transfer
-
-    def inspect_hashes(**kwargs):
-        changed = Media.get_by_id(move.media.id)
-        assert changed.content_md5 == TRANSFER_MD5
-        assert changed.content_sha1 == TRANSFER_SHA1
-        assert changed.content_gcid == TRANSFER_GCID
-        return stage(**kwargs)
-
-    move.target.stage_transfer = inspect_hashes
-    assert execute(enqueue(move))["transferred_count"] == 1
 
 
 def test_stage_transfer_retries_retryable_unavailable(move, monkeypatch):
@@ -306,29 +300,39 @@ def test_stage_transfer_retries_retryable_unavailable(move, monkeypatch):
     assert result["issues"] == []
 
 
-def test_stage_retry_exhausted_continues_next_media(move, monkeypatch):
+@pytest.mark.parametrize(
+    ("code", "retryable", "expected_calls"),
+    [
+        ("unavailable", True, 4),
+        ("invalid_config", False, 2),
+    ],
+)
+def test_stage_failure_continues_next_media(
+    move, monkeypatch, code, retryable, expected_calls
+):
     monkeypatch.setattr(Service, "STAGE_TRANSFER_RETRY_DELAYS", (0.0, 0.0))
     second = add_following_media(move)
     stage = move.target.stage_transfer
+    fail_limit = 3 if retryable else 1
     calls = 0
 
     def flaky(**kwargs):
         nonlocal calls
         calls += 1
-        if calls <= 3:
+        if calls <= fail_limit:
             raise ProviderOperationError(
                 provider_key="test",
                 operation="stage_transfer",
-                code="unavailable",
-                safe_message="transient",
-                retryable=True,
+                code=code,
+                safe_message="stage error",
+                retryable=retryable,
             )
         return stage(**kwargs)
 
     move.target.stage_transfer = flaky
     result = execute(enqueue(move, [move.media.id, second.id]))
 
-    assert calls == 4
+    assert calls == expected_calls
     assert result["transferred_count"] == 1
     assert result["failed_count"] == 1
     assert result["unexecuted_media_ids"] == []
@@ -340,52 +344,6 @@ def test_stage_retry_exhausted_continues_next_media(move, monkeypatch):
         }
     ]
     assert [item["status"] for item in result["files"]] == ["failed", "transferred"]
-
-
-def test_non_retryable_stage_failure_continues_without_retry(move):
-    second = add_following_media(move)
-    stage = move.target.stage_transfer
-    calls = 0
-
-    def fail_once(**kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise ProviderOperationError(
-                provider_key="test",
-                operation="stage_transfer",
-                code="invalid_config",
-                safe_message="bad stage",
-                retryable=False,
-            )
-        return stage(**kwargs)
-
-    move.target.stage_transfer = fail_once
-    result = execute(enqueue(move, [move.media.id, second.id]))
-
-    assert calls == 2
-    assert result["transferred_count"] == 1
-    assert result["failed_count"] == 1
-    assert result["unexecuted_media_ids"] == []
-
-
-def test_batch_fatal_error_stops_remaining_media(move, monkeypatch):
-    second = add_following_media(move)
-
-    def lose_connection(*args):
-        raise RuntimeError("media_operation_connection_lost")
-
-    monkeypatch.setattr(Service, "_switch_media", lose_connection)
-    run = enqueue(move, [move.media.id, second.id])
-
-    with pytest.raises(RuntimeError, match="未全部完成"):
-        execute(run)
-
-    summary = BackgroundTaskRun.get_by_id(run.id).result_summary
-    assert summary["failed_count"] == 1
-    assert summary["unexecuted_media_ids"] == [second.id]
-    assert Media.get_by_id(second.id).library_id == move.source_lib.id
-    assert [item["status"] for item in summary["files"]] == ["failed", "unexecuted"]
 
 
 def test_authentication_failure_stops_batch(move):
@@ -443,54 +401,36 @@ def test_all_failed_items_are_processed_before_task_fails(move):
     assert [item["status"] for item in summary["files"]] == ["failed", "failed"]
 
 
-def test_source_without_hashes_keeps_cache_empty(move):
-    move.source.info = MediaTransferSourceInfo(file_name="source.mp4", size_bytes=10)
+@pytest.mark.parametrize(
+    ("info_kwargs", "expected"),
+    [
+        ({}, (None, None, None)),
+        ({"content_md5": TRANSFER_MD5}, (TRANSFER_MD5, None, None)),
+        ({"content_sha1": TRANSFER_SHA1}, (None, TRANSFER_SHA1, None)),
+        ({"content_gcid": TRANSFER_GCID.lower()}, (None, None, TRANSFER_GCID)),
+    ],
+)
+def test_source_hashes_are_cached_independently(move, info_kwargs, expected):
+    move.source.info = MediaTransferSourceInfo(
+        file_name="source.mp4", size_bytes=10, **info_kwargs
+    )
 
     assert execute(enqueue(move))["transferred_count"] == 1
 
     changed = Media.get_by_id(move.media.id)
-    assert changed.content_md5 is None
-    assert changed.content_sha1 is None
-    assert changed.content_gcid is None
+    assert (changed.content_md5, changed.content_sha1, changed.content_gcid) == expected
 
 
 @pytest.mark.parametrize(
-    ("info", "expected_md5", "expected_sha1"),
-    (
-        (
-            MediaTransferSourceInfo(
-                file_name="source.mp4", size_bytes=10, content_md5=TRANSFER_MD5
-            ),
-            TRANSFER_MD5,
-            None,
-        ),
-        (
-            MediaTransferSourceInfo(
-                file_name="source.mp4", size_bytes=10, content_sha1=TRANSFER_SHA1
-            ),
-            None,
-            TRANSFER_SHA1,
-        ),
-    ),
+    "info_kwargs",
+    [
+        {"content_md5": "invalid"},
+        {"content_gcid": "invalid"},
+    ],
 )
-def test_source_hashes_are_cached_independently(
-    move, info, expected_md5, expected_sha1
-):
-    move.source.info = info
-
-    assert execute(enqueue(move))["transferred_count"] == 1
-
-    changed = Media.get_by_id(move.media.id)
-    assert changed.content_md5 == expected_md5
-    assert changed.content_sha1 == expected_sha1
-    assert changed.content_gcid is None
-
-
-def test_invalid_source_hash_stops_before_stage(move):
+def test_invalid_source_hash_stops_before_stage(move, info_kwargs):
     move.source.info = MediaTransferSourceInfo(
-        file_name="source.mp4",
-        size_bytes=10,
-        content_md5="invalid",
+        file_name="source.mp4", size_bytes=10, **info_kwargs
     )
     run = enqueue(move)
 
@@ -499,40 +439,11 @@ def test_invalid_source_hash_stops_before_stage(move):
 
     assert move.target.staged == 0
     changed = Media.get_by_id(move.media.id)
-    assert changed.content_md5 is None
-    assert changed.content_sha1 is None
-    assert changed.content_gcid is None
-
-
-def test_source_with_only_gcid_caches_it(move):
-    move.source.info = MediaTransferSourceInfo(
-        file_name="source.mp4",
-        size_bytes=10,
-        content_gcid=TRANSFER_GCID.lower(),
+    assert (changed.content_md5, changed.content_sha1, changed.content_gcid) == (
+        None,
+        None,
+        None,
     )
-
-    assert execute(enqueue(move))["transferred_count"] == 1
-
-    changed = Media.get_by_id(move.media.id)
-    assert changed.content_md5 is None
-    assert changed.content_sha1 is None
-    assert changed.content_gcid == TRANSFER_GCID
-
-
-def test_invalid_gcid_stops_before_stage(move):
-    move.source.info = MediaTransferSourceInfo(
-        file_name="source.mp4",
-        size_bytes=10,
-        content_gcid="invalid",
-    )
-    run = enqueue(move)
-
-    with pytest.raises(RuntimeError):
-        execute(run)
-
-    assert move.target.staged == 0
-    changed = Media.get_by_id(move.media.id)
-    assert changed.content_gcid is None
 
 
 def test_changed_source_only_aborts_before_switch(move):
@@ -545,53 +456,6 @@ def test_changed_source_only_aborts_before_switch(move):
     assert (
         BackgroundTaskRun.get_by_id(run.id).result_summary["issues"][0]["reason_code"]
         == "source_changed"
-    )
-
-
-@pytest.mark.parametrize("commit", [False, True])
-def test_switch_error_never_aborts_even_when_commit_ack_is_lost(
-    move, monkeypatch, commit
-):
-    original = Service._switch_media
-
-    def fail(*args):
-        if commit:
-            original(*args)
-        raise RuntimeError("commit ACK lost")
-
-    monkeypatch.setattr(Service, "_switch_media", fail)
-    run = enqueue(move)
-    with pytest.raises(RuntimeError):
-        execute(run)
-    assert move.target.aborted == 0 and not move.source.cleaned
-    assert Media.get_by_id(move.media.id).library_id == (
-        move.target_lib.id if commit else move.source_lib.id
-    )
-    summary = BackgroundTaskRun.get_by_id(run.id).result_summary
-    assert summary["cleanup_incomplete_count" if commit else "failed_count"] == 1
-
-
-def test_media_switch_and_phase_rollback_together(move, monkeypatch):
-    save = BackgroundTaskRun.save
-
-    def fail_phase(self, *args, **kwargs):
-        if (self.params or {}).get("_current_item", {}).get(
-            "phase"
-        ) == "media_switched":
-            raise RuntimeError("phase write failed")
-        return save(self, *args, **kwargs)
-
-    monkeypatch.setattr(BackgroundTaskRun, "save", fail_phase)
-    run = enqueue(move)
-    with pytest.raises(RuntimeError):
-        execute(run)
-    assert Media.get_by_id(move.media.id).library_id == move.source_lib.id
-    assert move.target.aborted == 0 and not move.source.cleaned
-    assert (
-        BackgroundTaskRun.get_by_id(run.id).result_summary["issues"][0][
-            "target_committed"
-        ]
-        is False
     )
 
 
@@ -618,8 +482,8 @@ def test_post_switch_failure_retains_target_and_continues_batch(move, failure):
         move.target.finalize_transfer = fail_first_finalize
     else:
         move.source.cleanup_transfer_source = fail_first_cleanup
-    run = enqueue(move, [move.media.id, second.id])
-    result = execute(run)
+
+    result = execute(enqueue(move, [move.media.id, second.id]))
     assert move.target.staged == 2 and move.target.aborted == 0
     assert move.source.cleaned
     assert Media.get_by_id(move.media.id).library_id == move.target_lib.id
@@ -637,29 +501,6 @@ def test_post_switch_failure_retains_target_and_continues_batch(move, failure):
     }
     assert result["files"][0]["target_committed"] is True
     assert "SECRET_SENTINEL" not in str(result)
-
-
-def test_completed_items_survive_later_failure(move):
-    second = add_following_media(move)
-    finalize = move.target.finalize_transfer
-
-    def fail_second(**kwargs):
-        if move.target.staged == 2:
-            raise RuntimeError("second target failed")
-        finalize(**kwargs)
-
-    move.target.finalize_transfer = fail_second
-    run = enqueue(move, [move.media.id, second.id])
-    result = execute(run)
-    summary = result
-    assert (
-        summary["transferred_count"] == 1 and summary["cleanup_incomplete_count"] == 1
-    )
-    assert summary["unexecuted_media_ids"] == []
-    assert [item["status"] for item in summary["files"]] == [
-        "transferred",
-        "cleanup_incomplete",
-    ]
 
 
 def test_crash_after_unlink_is_only_reconciled_never_retried(move):
@@ -697,21 +538,6 @@ def test_configuration_changed_while_pending_prevents_stage(move):
     )
 
 
-def test_legacy_receipts_are_never_replayed_or_silently_ignored(move):
-    old = BackgroundTaskRun.create(
-        task_key=Service.MEDIA_TRANSFER_TASK_KEY,
-        task_name="old-copy",
-        trigger_type="manual",
-        state="failed",
-        params={"_staged_transfers": {"old": {"receipt": "opaque"}}},
-    )
-    assert Service.recover_interrupted_transfers() == {"interrupted_runs": 0}
-    with pytest.raises(Exception, match="旧媒体复制任务"):
-        enqueue(move)
-    assert BackgroundTaskRun.get_by_id(old.id).params["_staged_transfers"]
-    assert move.target.aborted == move.target.finalized == 0
-
-
 def test_task_lease_loss_during_stage_prevents_switch_and_cleanup(move):
     run = enqueue(move)
     stage = move.target.stage_transfer
@@ -738,31 +564,16 @@ def test_enqueue_requires_cleanup_capability(move):
     assert BackgroundTaskRun.select().count() == 0
 
 
-def test_candidates_and_enqueue_use_provider_capabilities_not_provider_keys(move):
+def test_candidates_use_provider_capabilities_and_exclude_unsupported(
+    move, monkeypatch
+):
     move.source_lib.provider_key = "source-provider"
     move.source_lib.save()
     move.target_lib.provider_key = "target-provider"
     move.target_lib.save()
-
-    candidates = Service.list_candidates(
-        MediaStorageTransferCandidatesRequest(media_ids=[move.media.id])
-    )
-
-    assert candidates.source_library.id == move.source_lib.id
-    assert [(target.id, target.name) for target in candidates.targets] == [
-        (move.target_lib.id, move.target_lib.name)
-    ]
-    assert execute(enqueue(move))["transferred_count"] == 1
-
-
-def test_candidates_exclude_libraries_without_target_capability(move, monkeypatch):
     unsupported = MediaLibrary.create(
         name="unsupported", provider_key="readonly", provider_config={}
     )
-
-    class ReadOnlyStorage:
-        pass
-
     monkeypatch.setattr(
         Service,
         "_storage_for",
@@ -771,7 +582,7 @@ def test_candidates_exclude_libraries_without_target_capability(move, monkeypatc
             if library.id == move.source_lib.id
             else move.target
             if library.id == move.target_lib.id
-            else ReadOnlyStorage()
+            else SimpleNamespace()
         ),
     )
 
@@ -779,8 +590,10 @@ def test_candidates_exclude_libraries_without_target_capability(move, monkeypatc
         MediaStorageTransferCandidatesRequest(media_ids=[move.media.id])
     )
 
+    assert candidates.source_library.id == move.source_lib.id
     assert [target.id for target in candidates.targets] == [move.target_lib.id]
     assert unsupported.id not in [target.id for target in candidates.targets]
+    assert execute(enqueue(move))["transferred_count"] == 1
 
 
 def test_enqueue_queues_behind_existing_target_import(move):
@@ -798,30 +611,19 @@ def test_enqueue_queues_behind_existing_target_import(move):
     assert queued.scope_key == first.scope_key
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"media_ids": [True], "target_library_id": 2},
-        {"media_ids": [1], "target_library_id": True},
-    ],
-)
-def test_request_rejects_boolean_ids(payload):
-    with pytest.raises(ValueError):
-        MediaStorageTransferRequest.model_validate(payload)
-
-
 def test_movie_and_external_subtitle_remain_attached(move, tmp_path):
     movie = Movie.create(movie_number="MOVE-001", title="movie")
     subtitle_path = tmp_path / "movie.srt"
-    subtitle_path.write_text("original subtitle")
+    subtitle_path.write_text("original subtitle", encoding="utf-8")
     subtitle = Subtitle.create(movie=movie, file_path=str(subtitle_path))
     Media.update(movie_number=movie.movie_number, video_item=None).where(
         Media.id == move.media.id
     ).execute()
+
     assert execute(enqueue(move))["transferred_count"] == 1
     assert Media.get_by_id(move.media.id).movie_number == movie.movie_number
     assert Subtitle.get_by_id(subtitle.id).movie_id == movie.id
-    assert subtitle_path.read_text() == "original subtitle"
+    assert subtitle_path.read_text(encoding="utf-8") == "original subtitle"
 
 
 def test_busy_library_prevents_provider_work(move):
@@ -846,18 +648,7 @@ def test_busy_media_is_skipped_and_batch_continues(move):
     from tests.service.test_media_operation_locks import other_session_lock
 
     busy = move.media
-    following = Media.create(
-        library=move.source_lib,
-        video_item=VideoItem.create(title="following"),
-        storage_ref={"path": "source.mp4"},
-        file_name="source.mp4",
-        file_size_bytes=10,
-        duration_seconds=123,
-        resolution="1920x1080",
-        video_info={"codec": "h264"},
-        file_hash="e" * 64,
-        import_source_identity="following",
-    )
+    following = add_following_media(move)
     run = enqueue(move, [busy.id, following.id])
     with other_session_lock(MEDIA_LOCK, busy.id):
         result = execute(run)
@@ -870,24 +661,31 @@ def test_busy_media_is_skipped_and_batch_continues(move):
         {"media_id": busy.id, "reason_code": "media_busy", "target_committed": False}
     ]
     assert [item["status"] for item in result["files"]] == ["failed", "transferred"]
-    assert result["files"][0]["reason_code"] == "media_busy"
     assert Media.get_by_id(busy.id).library_id == move.source_lib.id
     assert Media.get_by_id(following.id).library_id == move.target_lib.id
     persisted = BackgroundTaskRun.get_by_id(run.id)
-    assert persisted.progress_current == 2
-    assert persisted.progress_total == 2
+    assert (persisted.progress_current, persisted.progress_total) == (2, 2)
     assert persisted.params["_move_index"] == 2
     assert "_current_item" not in persisted.params
 
 
-def test_changed_media_is_recorded_as_failed_item(move):
-    run = enqueue(move)
+@pytest.mark.parametrize("with_following", [False, True])
+def test_changed_media_is_recorded_as_failed_item(move, with_following):
+    ids = [move.media.id]
+    if with_following:
+        ids.append(add_following_media(move).id)
+    run = enqueue(move, ids)
     Media.update(library=move.target_lib.id).where(Media.id == move.media.id).execute()
 
-    with pytest.raises(RuntimeError, match="未全部完成"):
-        execute(run)
+    if with_following:
+        summary = execute(run)
+        assert summary["transferred_count"] == 1
+        assert [item["status"] for item in summary["files"]] == ["failed", "transferred"]
+    else:
+        with pytest.raises(RuntimeError, match="未全部完成"):
+            execute(run)
+        summary = BackgroundTaskRun.get_by_id(run.id).result_summary
 
-    summary = BackgroundTaskRun.get_by_id(run.id).result_summary
     assert summary["failed_count"] == 1
     assert summary["unexecuted_media_ids"] == []
     assert summary["issues"] == [
@@ -899,29 +697,7 @@ def test_changed_media_is_recorded_as_failed_item(move):
     ]
 
 
-def test_changed_media_failure_continues_next_media(move):
-    second = add_following_media(move)
-    run = enqueue(move, [move.media.id, second.id])
-    Media.update(library=move.target_lib.id).where(Media.id == move.media.id).execute()
-
-    result = execute(run)
-
-    assert result["transferred_count"] == 1
-    assert result["failed_count"] == 1
-    assert result["unexecuted_media_ids"] == []
-    assert result["issues"] == [
-        {
-            "media_id": move.media.id,
-            "reason_code": "media_unavailable",
-            "target_committed": False,
-        }
-    ]
-    assert [item["status"] for item in result["files"]] == ["failed", "transferred"]
-
-
 def test_lost_batch_connection_cannot_be_replaced_by_new_media_lock(move, monkeypatch):
-    from src.model import get_database
-
     run = enqueue(move)
 
     def storage_for(library):

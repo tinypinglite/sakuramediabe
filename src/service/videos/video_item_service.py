@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -195,7 +196,9 @@ def media_stats(video_ids: list[int]) -> dict[int, tuple[int, bool]]:
     return {row.video_item_id: (row.media_count, bool(row.valid_count)) for row in rows}
 
 
-def _collections_map(video_ids: list[int]) -> dict[int, list[VideoCollectionRef]]:
+def collections_by_video_id(
+    video_ids: Sequence[int],
+) -> dict[int, list[VideoCollectionRef]]:
     if not video_ids:
         return {}
     rows = (
@@ -289,7 +292,7 @@ def list_videos(
     )
     video_ids = [video.id for video in videos]
     stats = media_stats(video_ids)
-    collections_map = _collections_map(video_ids)
+    collections_map = collections_by_video_id(video_ids)
     items = []
     for video in videos:
         cover_width, cover_height = parse_resolution(video.first_resolution)
@@ -317,7 +320,7 @@ def get_video_detail(video_id: int) -> VideoItemDetailResource:
     cover_width, cover_height = parse_resolution(
         first_media.resolution if first_media else None
     )
-    collections = _collections_map([video.id]).get(video.id, [])
+    collections = collections_by_video_id([video.id]).get(video.id, [])
     return VideoItemDetailResource(
         id=video.id,
         title=video.title,

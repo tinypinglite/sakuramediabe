@@ -1,3 +1,4 @@
+import zipfile
 from io import BytesIO
 
 from PIL import Image as PILImage
@@ -377,3 +378,30 @@ def test_force_reset_regenerates_instead_of_adopting(test_db, monkeypatch, tmp_p
     assert generated_media_ids == [target.id]
     assert MediaThumbnail.select().where(MediaThumbnail.media == target).count() == 1
     assert Media.get_by_id(target.id).thumbnail_adoption_blocked is False
+
+
+def test_persist_reuses_existing_image_row_for_same_origin(
+    test_db, monkeypatch, tmp_path
+):
+    image_root = tmp_path / "assets"
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(image_root))
+    library = _library("persist-library")
+    media = _media(library, movie=_movie("PERSIST-001"), file_name="persist.mp4")
+    thumbnails_dir = media_thumbnail_storage.thumbnail_directory(media)
+    relative_path = (thumbnails_dir / "10.webp").relative_to(image_root).as_posix()
+    existing = Image.create(origin=relative_path)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    artifact_file = workspace / "10.webp"
+    artifact_file.write_bytes(b"new-10")
+
+    count = media_thumbnail_storage.persist_thumbnails(
+        media,
+        [(ThumbnailArtifact(offset_seconds=10, relative_path="10.webp"), artifact_file)],
+    )
+
+    assert count == 1
+    assert MediaThumbnail.get(MediaThumbnail.media == media).image_id == existing.id
+    with zipfile.ZipFile(media_thumbnail_storage.thumbnail_pack_file(media)) as archive:
+        assert archive.read("10.webp") == b"new-10"

@@ -43,6 +43,7 @@ from src.schema.system.status import (
     StatusWatchTrendRange,
     StatusWatchTrendResource,
 )
+from src.service.catalog.actor_service import FEMALE_GENDER
 from src.service.discovery import image_search_index_service
 from src.service.playback import (
     media_library_service,
@@ -50,7 +51,6 @@ from src.service.playback import (
     media_thumbnail_service,
 )
 
-FEMALE_GENDER = 1
 BACKEND_VERSION_ENV_KEY = "SAKURAMEDIA_BACKEND_VERSION"
 BACKEND_VERSION_DEFAULT = "dev-local"
 # 下载任务六分类字段名，作为分桶结果的唯一真相源。
@@ -197,19 +197,19 @@ def get_status() -> StatusResource:
     return StatusResource(
         backend_version=resolve_backend_version(),
         actors=StatusActorSummary(
-            female_total=int(female_total),
-            female_subscribed=int(female_subscribed),
+            female_total=female_total,
+            female_subscribed=female_subscribed,
         ),
         movies=StatusMovieSummary(
-            total=int(movie_total),
-            subscribed=int(movie_subscribed),
-            playable=int(movie_playable),
+            total=movie_total,
+            subscribed=movie_subscribed,
+            playable=movie_playable,
         ),
         media_files=StatusMediaFileSummary(
-            total=int(media_file_total),
-            total_size_bytes=int(media_file_total_size_bytes),
+            total=media_file_total,
+            total_size_bytes=media_file_total_size_bytes,
         ),
-        media_libraries=StatusMediaLibrarySummary(total=int(media_library_total)),
+        media_libraries=StatusMediaLibrarySummary(total=media_library_total),
         thumbnails=StatusThumbnailSummary(
             pending_media=thumbnail_counts.pending_media,
             retry_wait_media=thumbnail_counts.retry_wait_media,

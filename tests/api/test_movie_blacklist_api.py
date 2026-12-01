@@ -1,14 +1,7 @@
 from src.model import Movie
+from src.plugins.context import MovieApi
 
 BLACKLIST_PATH = "/movies/blacklist"
-
-
-def _login(client, username: str) -> str:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": "password123"},
-    )
-    return response.json()["access_token"]
 
 
 def _create_movie(movie_number: str, *, is_subscribed: bool = False) -> Movie:
@@ -19,150 +12,102 @@ def _create_movie(movie_number: str, *, is_subscribed: bool = False) -> Movie:
     )
 
 
-def test_plugin_blacklist_hides_movie_and_manual_unblock_wins(client, account_user):
-    from src.plugins.context import MovieApi
-
+def test_plugin_blacklist_hides_movie_and_manual_unblock_wins(client, auth_headers):
     movie = _create_movie("FILTER-001")
     api = MovieApi("filter_plugin")
-    headers = {"Authorization": f"Bearer {_login(client, account_user.username)}"}
     assert api.patch(movie.id, {"is_blacklisted": True}, expected_revision=0)
-    response = client.get("/movies", headers=headers)
-    assert response.status_code == 200
-    assert response.json()["items"] == []
+    assert client.get("/movies", headers=auth_headers).json()["items"] == []
 
     response = client.request(
-        "DELETE", BLACKLIST_PATH, headers=headers,
-        json={"movie_numbers": [movie.movie_number]},
+        "DELETE", BLACKLIST_PATH, headers=auth_headers, json={"movie_numbers": [movie.movie_number]}
     )
     assert response.status_code == 204
     snapshot = api.get(movie.id)
     assert snapshot.owners["is_blacklisted"] == "host:manual"
     assert not api.patch(movie.id, {"is_blacklisted": True}, snapshot.revision)
-    response = client.get("/movies", headers=headers)
-    assert response.status_code == 200
-    assert [item["movie_number"] for item in response.json()["items"]] == [movie.movie_number]
+    assert [
+        item["movie_number"] for item in client.get("/movies", headers=auth_headers).json()["items"]
+    ] == [movie.movie_number]
 
 
-def test_batch_blacklist_hides_movies_and_can_be_reversed(client, account_user):
-    token = _login(client, account_user.username)
+def test_batch_blacklist_hides_reverses_and_validates(client, auth_headers):
     first = _create_movie("BL-001")
     second = _create_movie("BL-002")
-    headers = {"Authorization": f"Bearer {token}"}
+    subscribed = _create_movie("BL-003", is_subscribed=True)
 
-    response = client.put(
+    # 含已订阅影片时原子拒绝，不做部分更新。
+    conflict = client.put(
         BLACKLIST_PATH,
-        headers=headers,
-        json={"movie_numbers": [first.movie_number, second.movie_number]},
+        headers=auth_headers,
+        json={"movie_numbers": [first.movie_number, subscribed.movie_number]},
     )
+    assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "movie_is_subscribed"
+    assert Movie.get_by_id(first.id).is_blacklisted is False and Movie.get_by_id(first.id).mutation_revision == 0
 
-    assert response.status_code == 204
+    assert (
+        client.put(
+            BLACKLIST_PATH,
+            headers=auth_headers,
+            json={"movie_numbers": [first.movie_number, second.movie_number]},
+        ).status_code
+        == 204
+    )
     assert Movie.get_by_id(first.id).is_blacklisted is True
-    assert Movie.get_by_id(second.id).is_blacklisted is True
     assert Movie.get_by_id(first.id).field_owners == {"is_blacklisted": "host:manual"}
     assert Movie.get_by_id(first.id).mutation_revision == 1
+    assert {
+        item["movie_number"]
+        for item in client.get("/movies?blacklisted=true", headers=auth_headers).json()["items"]
+    } == {"BL-001", "BL-002"}
 
-    visible_response = client.get("/movies", headers=headers)
-    assert visible_response.status_code == 200
-    assert visible_response.json()["items"] == []
-
-    blacklisted_response = client.get("/movies?blacklisted=true", headers=headers)
-    assert blacklisted_response.status_code == 200
-    assert {item["movie_number"] for item in blacklisted_response.json()["items"]} == {
-        "BL-001",
-        "BL-002",
-    }
-
-    response = client.request(
-        "DELETE",
-        BLACKLIST_PATH,
-        headers=headers,
-        json={"movie_numbers": [first.movie_number, second.movie_number]},
+    assert (
+        client.request(
+            "DELETE",
+            BLACKLIST_PATH,
+            headers=auth_headers,
+            json={"movie_numbers": [first.movie_number, second.movie_number]},
+        ).status_code
+        == 204
     )
-
-    assert response.status_code == 204
     assert Movie.get_by_id(first.id).is_blacklisted is False
-    assert Movie.get_by_id(second.id).is_blacklisted is False
-    assert Movie.get_by_id(first.id).field_owners == {"is_blacklisted": "host:manual"}
     assert Movie.get_by_id(first.id).mutation_revision == 2
 
-
-def test_batch_blacklist_rejects_subscribed_movies_without_partial_update(client, account_user):
-    token = _login(client, account_user.username)
-    normal = _create_movie("BL-010")
-    subscribed = _create_movie("BL-011", is_subscribed=True)
-
-    response = client.put(
+    # 超过 1000 条拒绝。
+    too_many = client.put(
         BLACKLIST_PATH,
-        headers={"Authorization": f"Bearer {token}"},
-        json={"movie_numbers": [normal.movie_number, subscribed.movie_number]},
-    )
-
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "movie_is_subscribed"
-    assert Movie.get_by_id(normal.id).is_blacklisted is False
-    assert Movie.get_by_id(subscribed.id).is_blacklisted is False
-    assert Movie.get_by_id(normal.id).field_owners == {}
-    assert Movie.get_by_id(normal.id).mutation_revision == 0
-
-
-def test_subscribing_blacklisted_movie_auto_unblacklists(client, account_user):
-    token = _login(client, account_user.username)
-    movie = _create_movie("BL-020")
-    headers = {"Authorization": f"Bearer {token}"}
-    client.put(BLACKLIST_PATH, headers=headers, json={"movie_numbers": [movie.movie_number]})
-
-    response = client.put(f"/movies/{movie.movie_number}/subscription", headers=headers)
-
-    assert response.status_code == 204
-    fresh = Movie.get_by_id(movie.id)
-    assert fresh.is_subscribed is True
-    assert fresh.is_blacklisted is False
-    assert fresh.field_owners == {"is_blacklisted": "host:manual"}
-
-
-def test_list_movies_supports_include_blacklisted_for_search(client, account_user):
-    token = _login(client, account_user.username)
-    headers = {"Authorization": f"Bearer {token}"}
-    normal = _create_movie("SRCH-001")
-    blacklisted = Movie.create(
-        movie_number="SRCH-002",
-        title="SRCH-002",
-        is_blacklisted=True,
-    )
-
-    default_resp = client.get("/movies?query=SRCH", headers=headers)
-    assert default_resp.status_code == 200
-    assert [item["movie_number"] for item in default_resp.json()["items"]] == [
-        normal.movie_number
-    ]
-
-    included_resp = client.get(
-        "/movies?query=SRCH&include_blacklisted=true", headers=headers
-    )
-    assert included_resp.status_code == 200
-    items_by_number = {
-        item["movie_number"]: item for item in included_resp.json()["items"]
-    }
-    assert set(items_by_number) == {normal.movie_number, blacklisted.movie_number}
-    assert items_by_number[normal.movie_number]["is_blacklisted"] is False
-    assert items_by_number[blacklisted.movie_number]["is_blacklisted"] is True
-
-    only_blacklisted_resp = client.get(
-        "/movies?query=SRCH&blacklisted=true&include_blacklisted=true", headers=headers
-    )
-    assert only_blacklisted_resp.status_code == 200
-    assert [
-        item["movie_number"] for item in only_blacklisted_resp.json()["items"]
-    ] == [blacklisted.movie_number]
-
-
-def test_batch_blacklist_rejects_more_than_1000_numbers(client, account_user):
-    token = _login(client, account_user.username)
-
-    response = client.put(
-        BLACKLIST_PATH,
-        headers={"Authorization": f"Bearer {token}"},
+        headers=auth_headers,
         json={"movie_numbers": [f"BL-{index}" for index in range(1001)]},
     )
+    assert too_many.status_code == 422
 
-    assert response.status_code == 422
+
+def test_subscribing_and_search_include_blacklisted(client, auth_headers):
+    normal = _create_movie("SRCH-001")
+    blacklisted = Movie.create(movie_number="SRCH-002", title="SRCH-002", is_blacklisted=True)
+
+    assert [
+        item["movie_number"]
+        for item in client.get("/movies?query=SRCH", headers=auth_headers).json()["items"]
+    ] == [normal.movie_number]
+
+    included = {
+        item["movie_number"]: item["is_blacklisted"]
+        for item in client.get(
+            "/movies?query=SRCH&include_blacklisted=true", headers=auth_headers
+        ).json()["items"]
+    }
+    assert included == {normal.movie_number: False, blacklisted.movie_number: True}
+
+    only_bl = client.get(
+        "/movies?query=SRCH&blacklisted=true&include_blacklisted=true", headers=auth_headers
+    )
+    assert [item["movie_number"] for item in only_bl.json()["items"]] == [blacklisted.movie_number]
+
+    # 单条订阅黑名单影片自动解除拉黑。
+    assert (
+        client.put(f"/movies/{blacklisted.movie_number}/subscription", headers=auth_headers).status_code
+        == 204
+    )
+    fresh = Movie.get_by_id(blacklisted.id)
+    assert fresh.is_subscribed is True and fresh.is_blacklisted is False
+    assert fresh.field_owners == {"is_blacklisted": "host:manual"}

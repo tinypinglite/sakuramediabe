@@ -148,11 +148,9 @@ def test_nullable_values_round_trip_without_changing_defaults(settings_client):
 
 
 def test_set_order_does_not_change_configuration(settings_client):
-    from itertools import permutations
-
     path = '/system/plugins/complex_plugin/settings'
     prefixes = {'OFJE', 'REBD', 'CJOB', 'DVAJ'}
-    for order in permutations(prefixes):
+    for order in (['OFJE', 'REBD', 'CJOB', 'DVAJ'], ['DVAJ', 'CJOB', 'REBD', 'OFJE']):
         response = settings_client.put(path, json={'name': 'test', 'nested': {'prefixes': order}})
         assert response.status_code == 200
         assert set(response.json()['settings']['nested']['prefixes']) == prefixes

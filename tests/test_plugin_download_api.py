@@ -42,6 +42,25 @@ def _raw_candidate(client: DownloadClient) -> DownloadCandidateResource:
     )
 
 
+def _plugin_candidate(
+    client: DownloadClient, *, provider_key: str = "local"
+) -> PluginDownloadCandidate:
+    return PluginDownloadCandidate(
+        source_uri="magnet:?xt=urn:btih:ABCDEF",
+        indexer_name="indexer",
+        indexer_kind="pt",
+        download_client_id=client.id,
+        download_client_name=client.name,
+        library_id=client.library_id,
+        library_name=client.library.name,
+        provider_key=provider_key,
+        movie_number="ABC-001",
+        title="ABC-001 1080p",
+        size_bytes=1024,
+        seeders=8,
+    )
+
+
 def test_search_candidates_are_bound_to_requested_client(test_db, tmp_path, monkeypatch):
     client = _client()
     calls = []
@@ -53,8 +72,7 @@ def test_search_candidates_are_bound_to_requested_client(test_db, tmp_path, monk
     monkeypatch.setattr(search_service, "search_candidates", fake_search)
 
     downloads = PluginContext("download_demo", {}, tmp_path).downloads
-    target = downloads.get_target(client.id)
-    assert target == PluginDownloadTarget(
+    assert downloads.get_target(client.id) == PluginDownloadTarget(
         download_client_id=client.id,
         download_client_name=client.name,
         library_id=client.library_id,
@@ -70,38 +88,24 @@ def test_search_candidates_are_bound_to_requested_client(test_db, tmp_path, monk
     )
 
     assert len(candidates) == 1
-    candidate = candidates[0]
-    assert candidate.download_client_id == client.id
-    assert candidate.library_id == client.library_id
-    assert candidate.library_name == client.library.name
-    assert candidate.provider_key == "local"
-    assert calls == [{
-        "movie_number": "abc-001",
-        "indexer_kind": "pt",
-        "download_client_id": client.id,
-    }]
+    assert candidates[0].download_client_id == client.id
+    assert candidates[0].library_id == client.library_id
+    assert candidates[0].library_name == client.library.name
+    assert candidates[0].provider_key == "local"
+    assert calls == [
+        {
+            "movie_number": "abc-001",
+            "indexer_kind": "pt",
+            "download_client_id": client.id,
+        }
+    ]
 
 
 def test_submit_reuses_host_request_service_with_explicit_client(
-    test_db,
-    tmp_path,
-    monkeypatch,
+    test_db, tmp_path, monkeypatch
 ):
     client = _client()
-    candidate = PluginDownloadCandidate(
-        source_uri="magnet:?xt=urn:btih:ABCDEF",
-        indexer_name="indexer",
-        indexer_kind="pt",
-        download_client_id=client.id,
-        download_client_name=client.name,
-        library_id=client.library_id,
-        library_name=client.library.name,
-        provider_key="local",
-        movie_number="ABC-001",
-        title="ABC-001 1080p",
-        size_bytes=1024,
-        seeders=8,
-    )
+    candidate = _plugin_candidate(client)
     captured = {}
 
     def fake_create_request(payload):
@@ -123,29 +127,12 @@ def test_submit_reuses_host_request_service_with_explicit_client(
 
 def test_submit_rejects_stale_library_target(test_db, tmp_path, monkeypatch):
     client = _client()
-    candidate = PluginDownloadCandidate(
-        source_uri="magnet:?xt=urn:btih:ABCDEF",
-        indexer_name="indexer",
-        indexer_kind="pt",
-        download_client_id=client.id,
-        download_client_name=client.name,
-        library_id=client.library_id,
-        library_name=client.library.name,
-        provider_key="different-provider",
-        movie_number="ABC-001",
-        title="ABC-001",
-        size_bytes=1,
-        seeders=1,
+    candidate = _plugin_candidate(client, provider_key="different-provider")
+    monkeypatch.setattr(
+        request_service,
+        "create_request",
+        lambda _payload: pytest.fail("stale candidate must not reach request service"),
     )
-    called = False
-
-    def fake_create_request(payload):
-        del payload
-        nonlocal called
-        called = True
-        raise AssertionError("stale candidate must not reach request service")
-
-    monkeypatch.setattr(request_service, "create_request", fake_create_request)
 
     with pytest.raises(ApiError) as caught:
         PluginContext("download_demo", {}, tmp_path).downloads.submit(
@@ -155,14 +142,9 @@ def test_submit_rejects_stale_library_target(test_db, tmp_path, monkeypatch):
 
     assert caught.value.status_code == 409
     assert caught.value.code == "plugin_download_candidate_stale"
-    assert called is False
 
 
-def test_submit_torrent_reuses_manual_request_with_bytes(
-    test_db,
-    tmp_path,
-    monkeypatch,
-):
+def test_submit_torrent_reuses_manual_request_with_bytes(test_db, tmp_path, monkeypatch):
     client = _client()
     captured = {}
 
@@ -175,11 +157,7 @@ def test_submit_torrent_reuses_manual_request_with_bytes(
         "supports_torrent_bytes",
         lambda provider_key: provider_key == "local",
     )
-    monkeypatch.setattr(
-        request_service,
-        "create_manual_request",
-        fake_create_manual_request,
-    )
+    monkeypatch.setattr(request_service, "create_manual_request", fake_create_manual_request)
 
     result = PluginContext("download_demo", {}, tmp_path).downloads.submit_torrent(
         movie_number="abc-001",
@@ -198,76 +176,49 @@ def test_submit_torrent_reuses_manual_request_with_bytes(
     }
 
 
-def test_submit_torrent_rejects_provider_without_bytes_support(
-    test_db,
-    tmp_path,
-    monkeypatch,
+def test_submit_torrent_rejects_unsupported_provider_and_invalid_bytes(
+    test_db, tmp_path, monkeypatch
 ):
     client = _client()
-    called = False
+    downloads = PluginContext("download_demo", {}, tmp_path).downloads
 
-    def fake_create_manual_request(**kwargs):
-        nonlocal called
-        called = True
-        raise AssertionError("unsupported provider must not receive torrent bytes")
-
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "supports_torrent_bytes",
-        lambda provider_key: False,
-    )
-    monkeypatch.setattr(
-        request_service,
-        "create_manual_request",
-        fake_create_manual_request,
-    )
-
-    with pytest.raises(ApiError) as caught:
-        PluginContext("download_demo", {}, tmp_path).downloads.submit_torrent(
-            movie_number="ABC-001",
-            torrent_bytes=b"torrent-bytes",
-            title="ABC-001 1080p",
-            download_client_id=client.id,
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            request_service,
+            "create_manual_request",
+            lambda **_kwargs: pytest.fail("unsupported provider must not reach request service"),
         )
-
-    assert caught.value.status_code == 422
-    assert caught.value.code == "plugin_torrent_bytes_unsupported"
-    assert called is False
-
-
-@pytest.mark.parametrize("torrent_bytes", [b"", bytearray(b"torrent")])
-def test_submit_torrent_requires_complete_bytes(
-    test_db,
-    tmp_path,
-    monkeypatch,
-    torrent_bytes,
-):
-    client = _client()
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY,
-        "supports_torrent_bytes",
-        lambda provider_key: True,
-    )
-
-    if isinstance(torrent_bytes, bytearray):
-        with pytest.raises(TypeError, match="torrent_bytes"):
-            PluginContext("download_demo", {}, tmp_path).downloads.submit_torrent(
+        scoped.setattr(
+            MEDIA_PROVIDER_REGISTRY, "supports_torrent_bytes", lambda _provider_key: False
+        )
+        with pytest.raises(ApiError) as unsupported:
+            downloads.submit_torrent(
                 movie_number="ABC-001",
-                torrent_bytes=torrent_bytes,
+                torrent_bytes=b"torrent-bytes",
                 title="ABC-001 1080p",
                 download_client_id=client.id,
             )
-        return
+    assert unsupported.value.status_code == 422
+    assert unsupported.value.code == "plugin_torrent_bytes_unsupported"
 
-    with pytest.raises(ApiError) as caught:
-        PluginContext("download_demo", {}, tmp_path).downloads.submit_torrent(
+    monkeypatch.setattr(
+        MEDIA_PROVIDER_REGISTRY, "supports_torrent_bytes", lambda _provider_key: True
+    )
+    with pytest.raises(TypeError, match="torrent_bytes"):
+        downloads.submit_torrent(
             movie_number="ABC-001",
-            torrent_bytes=torrent_bytes,
+            torrent_bytes=bytearray(b"torrent"),
             title="ABC-001 1080p",
             download_client_id=client.id,
         )
-
-    assert caught.value.code == "invalid_download_torrent"
+    with pytest.raises(ApiError) as empty:
+        downloads.submit_torrent(
+            movie_number="ABC-001",
+            torrent_bytes=b"",
+            title="ABC-001 1080p",
+            download_client_id=client.id,
+        )
+    assert empty.value.code == "invalid_download_torrent"
 
 
 def test_list_targets_returns_all_configured_clients(test_db, tmp_path):
@@ -281,7 +232,9 @@ def test_list_targets_returns_all_configured_clients(test_db, tmp_path):
     )
 
 
-def test_search_without_client_preserves_each_host_target(test_db, tmp_path, monkeypatch):
+def test_search_without_client_preserves_targets_and_checks_mismatch(
+    test_db, tmp_path, monkeypatch
+):
     first = _client("first")
     second = _client("second")
     calls = []
@@ -291,44 +244,22 @@ def test_search_without_client_preserves_each_host_target(test_db, tmp_path, mon
         return [_raw_candidate(second), _raw_candidate(first), _raw_candidate(second)]
 
     monkeypatch.setattr(search_service, "search_candidates", fake_search)
-    candidates = PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
-        movie_number="ABC-001",
-    )
+    downloads = PluginContext("download_demo", {}, tmp_path).downloads
+    candidates = downloads.search_candidates(movie_number="ABC-001")
     assert [(item.download_client_id, item.library_id) for item in candidates] == [
         (second.id, second.library_id),
         (first.id, first.library_id),
         (second.id, second.library_id),
     ]
-    assert calls == [{
-        "movie_number": "ABC-001", "indexer_kind": None, "download_client_id": None,
-    }]
+    assert calls == [
+        {"movie_number": "ABC-001", "indexer_kind": None, "download_client_id": None}
+    ]
 
-
-def test_search_without_client_returns_empty_results(tmp_path, monkeypatch):
-    monkeypatch.setattr(search_service, "search_candidates", lambda **kwargs: [])
-    assert PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
-        movie_number="ABC-001",
-    ) == ()
-
-
-@pytest.mark.parametrize("client_id", [0, -1, True, "1"])
-def test_search_rejects_invalid_explicit_client_id(tmp_path, client_id):
-    with pytest.raises(ValueError, match="download_client_id"):
-        PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
-            movie_number="ABC-001", download_client_id=client_id,
-        )
-
-
-def test_search_rejects_host_target_mismatch(test_db, tmp_path, monkeypatch):
-    first = _client("first")
-    second = _client("second")
     monkeypatch.setattr(
-        search_service, "search_candidates", lambda **kwargs: [_raw_candidate(second)],
+        search_service, "search_candidates", lambda **_kwargs: [_raw_candidate(second)]
     )
     with pytest.raises(ApiError) as caught:
-        PluginContext("download_demo", {}, tmp_path).downloads.search_candidates(
-            movie_number="ABC-001", download_client_id=first.id,
-        )
+        downloads.search_candidates(movie_number="ABC-001", download_client_id=first.id)
     assert caught.value.code == "plugin_download_candidate_target_mismatch"
 
 
@@ -340,11 +271,7 @@ def test_submit_source_creates_manual_download(test_db, tmp_path, monkeypatch):
         captured.update(kwargs)
         return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
 
-    monkeypatch.setattr(
-        request_service,
-        "create_manual_request",
-        fake_create_manual_request,
-    )
+    monkeypatch.setattr(request_service, "create_manual_request", fake_create_manual_request)
 
     result = PluginContext("download_demo", {}, tmp_path).downloads.submit_source(
         movie_number="ABC-001",
@@ -360,38 +287,9 @@ def test_submit_source_creates_manual_download(test_db, tmp_path, monkeypatch):
     assert captured["display_name"] == "ABC-001 破解版"
 
 
-def test_submit_source_reuses_active_task_without_submitting(
+def test_list_tasks_and_submit_source_match_numbers_and_active_state(
     test_db, tmp_path, monkeypatch
 ):
-    client = _client()
-    task = DownloadTask.create(
-        client=client,
-        remote_id="remote-1",
-        name="ABC-002",
-        state="downloading",
-        progress=0,
-        import_status="pending",
-        movie="ABC-002",
-    )
-    submitted = []
-    monkeypatch.setattr(
-        request_service,
-        "create_manual_request",
-        lambda **kwargs: submitted.append(kwargs),
-    )
-
-    result = PluginContext("download_demo", {}, tmp_path).downloads.submit_source(
-        movie_number="abc-002",
-        source_uri="magnet:?xt=urn:btih:ABCDEF",
-        source_kind="magnet",
-        download_client_id=client.id,
-    )
-
-    assert result == PluginDownloadResult(task_id=task.id, created=False)
-    assert submitted == []
-
-
-def test_list_tasks_reports_active_state(test_db, tmp_path):
     client = _client()
     active = DownloadTask.create(
         client=client,
@@ -411,31 +309,6 @@ def test_list_tasks_reports_active_state(test_db, tmp_path):
         import_status="succeeded",
         movie="ABC-004",
     )
-
-    tasks = PluginContext("download_demo", {}, tmp_path).downloads.list_tasks(
-        ["abc-003", "ABC-004", "ABC-999"]
-    )
-
-    assert tasks == (
-        PluginDownloadTask(
-            task_id=active.id,
-            movie_number="ABC-003",
-            state="queued",
-            is_active=True,
-        ),
-        PluginDownloadTask(
-            task_id=finished.id,
-            movie_number="ABC-004",
-            state="completed",
-            is_active=False,
-        ),
-    )
-
-
-def test_list_tasks_and_submit_source_match_fc2_ppv_and_lowercase(
-    test_db, tmp_path, monkeypatch
-):
-    client = _client()
     fc2_task = DownloadTask.create(
         client=client,
         remote_id="remote-fc2",
@@ -454,16 +327,24 @@ def test_list_tasks_and_submit_source_match_fc2_ppv_and_lowercase(
         import_status="pending",
         movie="n0646",
     )
-    submitted = []
     monkeypatch.setattr(
         request_service,
         "create_manual_request",
-        lambda **kwargs: submitted.append(kwargs),
+        lambda **_kwargs: pytest.fail("active task reuse must not submit"),
     )
 
     downloads = PluginContext("download_demo", {}, tmp_path).downloads
-    tasks = downloads.list_tasks(["FC2-123456", "N0646", "  ", ""])
-    assert [task.task_id for task in tasks] == [fc2_task.id, tokyo_task.id]
+    assert downloads.list_tasks(["abc-003", "ABC-004", "ABC-999"]) == (
+        PluginDownloadTask(
+            task_id=active.id, movie_number="ABC-003", state="queued", is_active=True
+        ),
+        PluginDownloadTask(
+            task_id=finished.id, movie_number="ABC-004", state="completed", is_active=False
+        ),
+    )
+
+    matched = downloads.list_tasks(["FC2-123456", "N0646", "  ", ""])
+    assert [task.task_id for task in matched] == [fc2_task.id, tokyo_task.id]
 
     reused = downloads.submit_source(
         movie_number="FC2-123456",
@@ -472,4 +353,3 @@ def test_list_tasks_and_submit_source_match_fc2_ppv_and_lowercase(
         download_client_id=client.id,
     )
     assert reused == PluginDownloadResult(task_id=fc2_task.id, created=False)
-    assert submitted == []

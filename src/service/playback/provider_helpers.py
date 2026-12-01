@@ -103,9 +103,9 @@ def media_handle_for(media: Media) -> MediaHandle:
         file_name=media.file_name,
         file_size_bytes=media.file_size_bytes,
         duration_seconds=media.duration_seconds,
-        content_md5=getattr(media, "content_md5", None),
-        content_sha1=getattr(media, "content_sha1", None),
-        content_gcid=getattr(media, "content_gcid", None),
+        content_md5=media.content_md5,
+        content_sha1=media.content_sha1,
+        content_gcid=media.content_gcid,
     )
 
 

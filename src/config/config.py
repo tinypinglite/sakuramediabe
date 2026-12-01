@@ -106,9 +106,6 @@ class Metadata(BaseModel):
 
 
 
-_PLUGIN_ID_PATTERN = PLUGIN_ID_PATTERN
-
-
 class Plugins(BaseModel):
     """仓库内可信插件配置；插件必须出现在 enabled 中才会被导入。"""
 
@@ -127,7 +124,7 @@ class Plugins(BaseModel):
         if len(value) != len(set(value)):
             raise ValueError("plugins.enabled 不允许包含重复插件 ID")
         for plugin_id in value:
-            if not _PLUGIN_ID_PATTERN.fullmatch(plugin_id):
+            if not PLUGIN_ID_PATTERN.fullmatch(plugin_id):
                 raise ValueError(
                     f"插件 ID 只能包含小写字母、数字、下划线且必须以字母开头: {plugin_id}"
                 )
@@ -139,7 +136,7 @@ class Plugins(BaseModel):
         if value is None:
             return None
         normalized = value.strip()
-        if not _PLUGIN_ID_PATTERN.fullmatch(normalized):
+        if not PLUGIN_ID_PATTERN.fullmatch(normalized):
             raise ValueError(
                 f"绑定插件 ID 只能包含小写字母、数字、下划线且必须以字母开头: {value}"
             )
@@ -153,7 +150,7 @@ class Plugins(BaseModel):
             ("settings", self.settings),
         ):
             for plugin_id in section:
-                if not _PLUGIN_ID_PATTERN.fullmatch(plugin_id):
+                if not PLUGIN_ID_PATTERN.fullmatch(plugin_id):
                     raise ValueError(
                         f"plugins.{section_name} 包含非法插件 ID: {plugin_id}"
                     )
@@ -214,7 +211,6 @@ class Downloads(BaseModel):
     # 新片持续查询，老片连续未找到达到上限后进入 exhausted，等待用户显式重开。
     subscription_search_fresh_days: int = Field(default=90, ge=1)
     subscription_search_stale_attempt_limit: int = Field(default=3, ge=1)
-    # Torznab 单次搜索请求超时时间
     torznab_timeout_seconds: float = Field(default=60.0, gt=0)
 
 

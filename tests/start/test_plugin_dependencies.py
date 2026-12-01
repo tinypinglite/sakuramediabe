@@ -119,13 +119,8 @@ def test_sync_installs_declared_dependencies_and_loader_can_import_them(
 
     monkeypatch.setattr("src.plugins.dependencies.subprocess.run", fake_run)
 
-    assert (
-        sync_plugin_dependencies(
-            Plugins(enabled=["dependency_plugin"]),
-            root_dir=root,
-        )
-        == {}
-    )
+    enabled = Plugins(enabled=["dependency_plugin"])
+    assert sync_plugin_dependencies(enabled, root_dir=root) == {}
     site_packages = dependency_site_packages_dir(root)
     assert commands == [
         [
@@ -140,20 +135,11 @@ def test_sync_installs_declared_dependencies_and_loader_can_import_them(
             "demo-dependency>=1",
         ]
     ]
-    assert (
-        sync_plugin_dependencies(
-            Plugins(enabled=["dependency_plugin"]),
-            root_dir=root,
-        )
-        == {}
-    )
+    assert sync_plugin_dependencies(enabled, root_dir=root) == {}
     assert len(commands) == 1
 
     try:
-        loaded = load_enabled_plugins(
-            Plugins(enabled=["dependency_plugin"]),
-            root_dir=root,
-        )
+        loaded = load_enabled_plugins(enabled, root_dir=root)
     finally:
         sys.path.remove(str(site_packages))
         sys.modules.pop("demo_dependency", None)
@@ -162,52 +148,10 @@ def test_sync_installs_declared_dependencies_and_loader_can_import_them(
     assert PLUGIN_LOAD_ERRORS == {}
 
 
-def test_dependency_install_failure_is_persisted_and_isolates_plugin(
+def test_dependency_install_failure_isolates_plugin_and_resync_recovers(
     monkeypatch,
     tmp_path,
 ):
-    root = tmp_path / "plugins"
-    _write_plugin(
-        root,
-        "broken_dependency_plugin",
-        dependencies=["missing-package>=1"],
-    )
-    monkeypatch.setattr(
-        "src.plugins.dependencies.subprocess.run",
-        lambda command, **_kwargs: subprocess.CompletedProcess(
-            command,
-            1,
-            "",
-            "ERROR: No matching distribution found\n",
-        ),
-    )
-
-    failures = sync_plugin_dependencies(
-        Plugins(enabled=["broken_dependency_plugin"]),
-        root_dir=root,
-    )
-
-    assert failures == {
-        "broken_dependency_plugin": "依赖安装失败: ERROR: No matching distribution found"
-    }
-    assert (
-        load_enabled_plugins(
-            Plugins(enabled=["broken_dependency_plugin"]),
-            root_dir=root,
-        )
-        == ()
-    )
-    assert PLUGIN_LOAD_ERRORS["broken_dependency_plugin"]["stage"] == "dependencies"
-
-    PLUGIN_LOAD_ERRORS.clear()
-    monkeypatch.setattr(settings.plugins, "enabled", ["broken_dependency_plugin"])
-    detail = PluginManager(root_dir=root).get_plugin("broken_dependency_plugin")
-    assert detail is not None
-    assert detail["load_status"] == "error"
-    assert "No matching distribution" in detail["load_error"]
-
-
-def test_successful_resync_clears_saved_dependency_failure(monkeypatch, tmp_path):
     root = tmp_path / "plugins"
     _write_plugin(
         root,
@@ -220,13 +164,23 @@ def test_successful_resync_clears_saved_dependency_failure(monkeypatch, tmp_path
             command,
             1,
             "",
-            "ERROR: temporary package index failure\n",
+            "ERROR: No matching distribution found\n",
         ),
     )
-    assert sync_plugin_dependencies(
-        Plugins(enabled=["recovering_plugin"]),
-        root_dir=root,
-    )
+
+    enabled = Plugins(enabled=["recovering_plugin"])
+    failures = sync_plugin_dependencies(enabled, root_dir=root)
+    assert failures == {
+        "recovering_plugin": "依赖安装失败: ERROR: No matching distribution found"
+    }
+    assert load_enabled_plugins(enabled, root_dir=root) == ()
+    assert PLUGIN_LOAD_ERRORS["recovering_plugin"]["stage"] == "dependencies"
+
+    PLUGIN_LOAD_ERRORS.clear()
+    monkeypatch.setattr(settings.plugins, "enabled", ["recovering_plugin"])
+    detail = PluginManager(root_dir=root).get_plugin("recovering_plugin")
+    assert detail is not None and detail["load_status"] == "error"
+    assert "No matching distribution" in detail["load_error"]
 
     def fake_success(command, **_kwargs):
         target = Path(command[command.index("--target") + 1])
@@ -238,19 +192,10 @@ def test_successful_resync_clears_saved_dependency_failure(monkeypatch, tmp_path
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr("src.plugins.dependencies.subprocess.run", fake_success)
-    assert (
-        sync_plugin_dependencies(
-            Plugins(enabled=["recovering_plugin"]),
-            root_dir=root,
-        )
-        == {}
-    )
+    assert sync_plugin_dependencies(enabled, root_dir=root) == {}
     site_packages = dependency_site_packages_dir(root)
     try:
-        loaded = load_enabled_plugins(
-            Plugins(enabled=["recovering_plugin"]),
-            root_dir=root,
-        )
+        loaded = load_enabled_plugins(enabled, root_dir=root)
     finally:
         sys.path.remove(str(site_packages))
 
@@ -267,42 +212,24 @@ def test_legacy_plugin_does_not_run_dependency_installer(monkeypatch, tmp_path):
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
 
-    assert (
-        sync_plugin_dependencies(
-            Plugins(enabled=["legacy_plugin"]),
-            root_dir=root,
-        )
-        == {}
-    )
+    assert sync_plugin_dependencies(Plugins(enabled=["legacy_plugin"]), root_dir=root) == {}
     assert calls == []
     assert PluginManager(root_dir=root).pending_restart_for("legacy_plugin") == ["app"]
 
 
 def test_dependency_version_conflict_is_reported_as_load_failure(monkeypatch, tmp_path):
     root = tmp_path / "plugins"
-    _write_plugin(
-        root,
-        "conflicting_plugin",
-        dependencies=["packaging<1"],
-    )
+    _write_plugin(root, "conflicting_plugin", dependencies=["packaging<1"])
     monkeypatch.setattr(
         "src.plugins.dependencies.subprocess.run",
         lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, "", ""),
     )
 
-    failures = sync_plugin_dependencies(
-        Plugins(enabled=["conflicting_plugin"]),
-        root_dir=root,
-    )
+    enabled = Plugins(enabled=["conflicting_plugin"])
+    failures = sync_plugin_dependencies(enabled, root_dir=root)
 
     assert "不满足 packaging<1" in failures["conflicting_plugin"]
-    assert (
-        load_enabled_plugins(
-            Plugins(enabled=["conflicting_plugin"]),
-            root_dir=root,
-        )
-        == ()
-    )
+    assert load_enabled_plugins(enabled, root_dir=root) == ()
     assert PLUGIN_LOAD_ERRORS["conflicting_plugin"]["stage"] == "dependencies"
 
 

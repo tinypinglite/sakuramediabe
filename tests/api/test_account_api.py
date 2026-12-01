@@ -1,94 +1,45 @@
-def _login(client, username="account", password="password123"):
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": password},
-    )
-    return response.json()["access_token"]
-
-
-def test_get_account_returns_current_account(client, account_user):
-    token = _login(client, username=account_user.username)
-
-    response = client.get("/account", headers={"Authorization": f"Bearer {token}"})
+def test_get_account_returns_current_account(client, account_user, auth_headers):
+    response = client.get("/account", headers=auth_headers)
 
     assert response.status_code == 200
     body = response.json()
     assert body["username"] == account_user.username
     assert body["language"] is None
-    assert "created_at" in body
-    assert "last_login_at" in body
-    assert "Z" not in body["created_at"]
-    assert "Z" not in body["last_login_at"]
+    assert "created_at" in body and "last_login_at" in body
+    assert "Z" not in body["created_at"] and "Z" not in body["last_login_at"]
 
 
-def test_patch_account_updates_language(client, account_user):
-    token = _login(client, username=account_user.username)
-
-    response = client.patch(
-        "/account",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"language": "en-US"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["language"] == "en"
+def test_patch_account_updates_language_username_and_validates(
+    client, account_user, auth_headers
+):
+    updated_lang = client.patch("/account", headers=auth_headers, json={"language": "en-US"})
+    assert updated_lang.status_code == 200
+    assert updated_lang.json()["language"] == "en"
     assert account_user.__class__.get_by_id(account_user.id).language == "en"
 
-
-def test_patch_account_rejects_unsupported_language(client, account_user):
-    token = _login(client, username=account_user.username)
-
-    response = client.patch(
+    invalid_lang = client.patch(
         "/account",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept-Language": "en",
-        },
+        headers={**auth_headers, "Accept-Language": "en"},
         json={"language": "fr"},
     )
+    assert invalid_lang.status_code == 422
+    assert invalid_lang.json()["error"]["code"] == "invalid_language"
+    assert invalid_lang.json()["error"]["message"] == "Unsupported language: fr"
 
-    assert response.status_code == 422
-    body = response.json()
-    assert body["error"]["code"] == "invalid_language"
-    assert body["error"]["message"] == "Unsupported language: fr"
+    empty = client.patch("/account", headers=auth_headers, json={})
+    assert empty.status_code == 422
+    assert empty.json()["error"]["code"] == "validation_error"
 
-
-def test_patch_account_rejects_empty_payload(client, account_user):
-    token = _login(client, username=account_user.username)
-
-    response = client.patch(
-        "/account",
-        headers={"Authorization": f"Bearer {token}"},
-        json={},
-    )
-
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "validation_error"
+    renamed = client.patch("/account", headers=auth_headers, json={"username": "renamed-account"})
+    assert renamed.status_code == 200
+    assert renamed.json()["username"] == "renamed-account"
 
 
-def test_patch_account_updates_username(client, account_user):
-    token = _login(client, username=account_user.username)
-
-    response = client.patch(
-        "/account",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"username": "renamed-account"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["username"] == "renamed-account"
-
-
-def test_change_password_replaces_old_password(client, account_user):
-    token = _login(client, username=account_user.username)
-
+def test_change_password_replaces_old_password(client, account_user, auth_headers):
     response = client.post(
         "/account/password",
-        headers={"Authorization": f"Bearer {token}"},
-        json={
-            "current_password": "password123",
-            "new_password": "new-password123",
-        },
+        headers=auth_headers,
+        json={"current_password": "password123", "new_password": "new-password123"},
     )
     old_login = client.post(
         "/auth/tokens",

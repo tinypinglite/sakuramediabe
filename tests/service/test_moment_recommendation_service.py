@@ -1,27 +1,23 @@
+from playhouse.test_utils import count_queries
+
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, Movie
 from src.service.discovery import moment_recommendation_service
 
 
-def test_generate_recommendations_emits_visible_progress(test_db):
+def test_generate_recommendations_empty_and_batched_popular_candidates(test_db):
     payloads: list[dict] = []
-
-    stats = moment_recommendation_service.generate_recommendations(
+    empty_stats = moment_recommendation_service.generate_recommendations(
         progress_callback=payloads.append
     )
+    assert empty_stats["stored_items"] == 0
+    assert payloads and all(p.get("text") and "current" in p and "total" in p for p in payloads)
 
-    assert stats["stored_items"] == 0
-    assert payloads
-    assert all(payload.get("text") for payload in payloads)
-    assert all("current" in payload and "total" in payload for payload in payloads)
-
-
-def test_popular_candidates_batch_loads_thumbnails_without_n_plus_1(test_db, monkeypatch):
-    library = MediaLibrary.create(name="moment-lib", provider_key="local", provider_config={})
+    library = MediaLibrary.create(
+        name="moment-lib", provider_key="local", provider_config={}
+    )
     for idx in range(5):
         movie = Movie.create(
-            movie_number=f"MOMENT-{idx:03d}",
-            title=f"moment {idx}",
-            heat=100 - idx,
+            movie_number=f"MOMENT-{idx:03d}", title=f"moment {idx}", heat=100 - idx
         )
         media = Media.create(
             movie=movie,
@@ -33,23 +29,12 @@ def test_popular_candidates_batch_loads_thumbnails_without_n_plus_1(test_db, mon
         image = Image.create(origin=f"thumbs/moment-{idx}.jpg")
         MediaThumbnail.create(media=media, image=image, offset=350)
 
-    batch_calls: list[list[int]] = []
-    original_loader = moment_recommendation_service._load_thumbnails_by_movie_ids
-
-    def _spy(movie_ids):
-        batch_calls.append(list(movie_ids))
-        return original_loader(movie_ids)
-
-    monkeypatch.setattr(
-        moment_recommendation_service,
-        "_load_thumbnails_by_movie_ids",
-        _spy,
-    )
-
-    stats = moment_recommendation_service.generate_recommendations(limit=5)
+    with count_queries(only_select=True) as one_item:
+        moment_recommendation_service.generate_recommendations(limit=1)
+    with count_queries(only_select=True) as five_items:
+        stats = moment_recommendation_service.generate_recommendations(limit=5)
 
     assert stats["popular_candidates"] == 5
     assert stats["stored_items"] == 5
-    # 5 部候选影片在一次批量查询内加载缩略图，不再逐部 N+1 查询。
-    assert len(batch_calls) == 1
-    assert len(batch_calls[0]) == 5
+    # 批量加载缩略图，候选数从 1 增到 5 不增加查询次数。
+    assert one_item.count == five_items.count

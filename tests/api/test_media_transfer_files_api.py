@@ -1,14 +1,6 @@
 from src.model import BackgroundTaskRun
 
 
-def _auth_headers(client, username: str) -> dict[str, str]:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": "password123"},
-    )
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
-
-
 def _transfer_file(
     *,
     media_id: int = 11,
@@ -28,7 +20,7 @@ def _transfer_file(
     }
 
 
-def test_media_transfer_files_endpoint_returns_file_details(client, account_user):
+def test_media_transfer_files_and_task_run_summary(client, auth_headers):
     task = BackgroundTaskRun.create(
         task_key="media_storage_transfer",
         task_name="媒体存储迁移",
@@ -37,6 +29,7 @@ def test_media_transfer_files_endpoint_returns_file_details(client, account_user
         result_summary={
             "transferred_count": 1,
             "failed_count": 1,
+            "unexecuted_media_ids": [],
             "files": [
                 _transfer_file(target_committed=True),
                 _transfer_file(
@@ -49,21 +42,22 @@ def test_media_transfer_files_endpoint_returns_file_details(client, account_user
         },
     )
 
-    response = client.get(
-        f"/media-transfers/{task.id}/files",
-        headers=_auth_headers(client, account_user.username),
-    )
-
-    assert response.status_code == 200
-    body = response.json()
+    files_resp = client.get(f"/media-transfers/{task.id}/files", headers=auth_headers)
+    assert files_resp.status_code == 200
+    body = files_resp.json()
     assert [item["status"] for item in body] == ["transferred", "failed"]
-    assert body[1]["reason_code"] == "media_busy"
-    assert body[1]["file_name"] == "ABC-002.mp4"
+    assert body[1]["reason_code"] == "media_busy" and body[1]["file_name"] == "ABC-002.mp4"
+
+    # 任务运行详情里 files 明细折叠为 file_details.count。
+    run_resp = client.get(f"/system/task-runs/{task.id}", headers=auth_headers)
+    assert run_resp.status_code == 200
+    summary = run_resp.json()["result_summary"]
+    assert "files" not in summary
+    assert summary["file_details"] == {"count": 2}
+    assert summary["transferred_count"] == 1
 
 
-def test_media_transfer_files_endpoint_rejects_other_task_type(
-    client, account_user
-):
+def test_media_transfer_files_endpoint_rejects_other_task_type(client, auth_headers):
     task = BackgroundTaskRun.create(
         task_key="library_import",
         task_name="媒体库导入",
@@ -72,37 +66,7 @@ def test_media_transfer_files_endpoint_rejects_other_task_type(
         result_summary={"files": [_transfer_file()]},
     )
 
-    response = client.get(
-        f"/media-transfers/{task.id}/files",
-        headers=_auth_headers(client, account_user.username),
-    )
+    response = client.get(f"/media-transfers/{task.id}/files", headers=auth_headers)
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "media_transfer_task_not_found"
-
-
-def test_task_run_resource_replaces_transfer_files_with_count(
-    client, account_user
-):
-    task = BackgroundTaskRun.create(
-        task_key="media_storage_transfer",
-        task_name="媒体存储迁移",
-        trigger_type="manual",
-        state="completed",
-        result_summary={
-            "transferred_count": 1,
-            "unexecuted_media_ids": [],
-            "files": [_transfer_file()],
-        },
-    )
-
-    response = client.get(
-        f"/system/task-runs/{task.id}",
-        headers=_auth_headers(client, account_user.username),
-    )
-
-    assert response.status_code == 200
-    summary = response.json()["result_summary"]
-    assert "files" not in summary
-    assert summary["file_details"] == {"count": 1}
-    assert summary["transferred_count"] == 1

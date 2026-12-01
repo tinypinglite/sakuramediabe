@@ -126,7 +126,7 @@ def _ranked_actresses(
     movie_weights: dict[int, float],
 ) -> tuple[list[tuple[int, int, float]], dict[int, bool]]:
     if not movie_weights:
-        return [], []
+        return [], {}
     stats: dict[int, list[float]] = defaultdict(lambda: [0, 0.0])
     subscriptions: dict[int, bool] = {}
     rows = (

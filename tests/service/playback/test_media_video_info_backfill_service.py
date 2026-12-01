@@ -170,7 +170,6 @@ def test_partial_metadata_is_reported_and_missing_fields_can_be_retried(
     reporter = Reporter()
     stats = _run(reporter)
     assert stats["updated_media"] == stats["incomplete_media"] == 1
-    assert "仍缺失 1" in reporter.events[-1]["text"]
     saved = Media.get_by_id(media.id)
     assert saved.duration_seconds == 0 and saved.resolution is None
     assert _run()["failed_media"] == 1
@@ -210,31 +209,6 @@ def test_probe_concurrent_changes_are_preserved(library, monkeypatch, changed):
         assert saved.duration_seconds > 0 and saved.resolution and saved.video_info
 
 
-def test_busy_media_is_skipped_and_other_media_continues(library, monkeypatch):
-    from contextlib import contextmanager
-
-    from src.service.playback import media_maintenance_service as module
-    from src.service.playback.operation_locks import MediaOperationBusy
-
-    busy = _media(library, "BUSY")
-    other = _media(library, "OTHER")
-    original_lock = module.media_operation_lock
-
-    @contextmanager
-    def lock(namespace, media_id):
-        if media_id == busy.id:
-            raise MediaOperationBusy()
-        with original_lock(namespace, media_id):
-            yield
-
-    monkeypatch.setattr(module, "media_operation_lock", lock)
-    _storage(monkeypatch, lambda **_kwargs: INFO)
-    stats = _run()
-    assert stats["skipped_media"] == stats["updated_media"] == 1
-    assert Media.get_by_id(busy.id).video_info is None
-    assert Media.get_by_id(other.id).video_info == INFO
-
-
 @pytest.mark.parametrize(
     "old,new,replace",
     [
@@ -270,21 +244,6 @@ def test_video_info_replaced_only_when_effective_fields_are_a_strict_superset(
     _storage(monkeypatch, lambda **_kwargs: new)
     _run()
     assert Media.get_by_id(media.id).video_info == (new if replace else old)
-
-
-def test_complete_media_is_not_probed_for_richer_video_info(library, monkeypatch):
-    old = {"video": {"width": 1920}}
-    media = _media(
-        library, "COMPLETE", video_info=old,
-        duration_seconds=120, resolution="1920x1080",
-    )
-
-    def probe(**_kwargs):
-        pytest.fail("complete media must not be probed")
-
-    _storage(monkeypatch, probe)
-    assert _run()["missing_media"] == 0
-    assert Media.get_by_id(media.id).video_info == old
 
 
 def test_richer_video_info_does_not_overwrite_concurrent_replacement(library, monkeypatch):

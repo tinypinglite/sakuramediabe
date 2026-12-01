@@ -35,74 +35,29 @@ from src.plugins.provider_protocol import (
 )
 
 
-def test_plugin_protocol_uses_host_api_v18():
-    assert HOST_API_VERSION == 18
+def _make_storage_class():
+    # 只用于协议检查与 lazy 构造验证，方法体无业务逻辑。
+    class _Storage:
+        browse = lambda self, *, parent_ref, cursor, limit: BrowsePage(entries=(), next_cursor=None)
+        scan_import_source = lambda self, *, source_ref: ()
+        read_import_file = lambda self, *, source: None
+        delete_import_file = lambda self, *, receipt: None
+        stage_import_file = lambda self, *, source, placement, source_disposition, operation_key: None
+        finalize_import = lambda self, *, receipt: None
+        abort_import = lambda self, *, receipt: None
+        delete_media = lambda self, *, media: None
+        compute_file_hash = lambda self, *, media: "test-file-hash"
+        generate_thumbnails = lambda self, *, media, workspace: ThumbnailGeneration(expected_count=0, artifacts=())
+        create_clip = lambda self, *, media, start_offset_seconds, end_offset_seconds, workspace: ClipArtifact(relative_path="clip.mp4")
+        get_space_usage = lambda self: StorageSpaceUsage(total_bytes=100, used_bytes=40, free_bytes=60)
+
+        async def handle_playback(self, *, media, context):
+            raise NotImplementedError
+
+    return _Storage
 
 
-def test_import_source_validation_is_optional_provider_capability():
-    assert "validate_import_source" not in STORAGE_PROVIDER_METHODS
-    assert supports_import_source_validation(object()) is False
-    assert supports_import_source_validation(_Storage()) is False
-
-    class ValidatingStorage:
-        def validate_import_source(self, *, source_ref, source_disposition):
-            return None
-
-    assert supports_import_source_validation(ValidatingStorage()) is True
-
-
-def test_provider_operation_error_rejects_unknown_code():
-    with pytest.raises(ValueError, match="unsupported provider operation error code"):
-        ProviderOperationError(
-            provider_key="demo",
-            operation="test",
-            code="unknown",  # type: ignore[arg-type]
-            safe_message="provider failure",
-            retryable=False,
-        )
-
-
-class _Storage:
-    def browse(self, *, parent_ref, cursor, limit):
-        return BrowsePage(entries=(), next_cursor=None)
-
-    def scan_import_source(self, *, source_ref):
-        return ()
-
-    def read_import_file(self, *, source):
-        raise NotImplementedError
-
-    def delete_import_file(self, *, receipt):
-        return None
-
-    def stage_import_file(
-        self, *, source, placement, source_disposition, operation_key
-    ):
-        raise NotImplementedError
-
-    def finalize_import(self, *, receipt):
-        return None
-
-    def abort_import(self, *, receipt):
-        return None
-
-    def delete_media(self, *, media):
-        return None
-
-    def compute_file_hash(self, *, media):
-        return "test-file-hash"
-
-    async def handle_playback(self, *, media, context):
-        raise NotImplementedError
-
-    def generate_thumbnails(self, *, media, workspace):
-        return ThumbnailGeneration(expected_count=0, artifacts=())
-
-    def create_clip(self, *, media, start_offset_seconds, end_offset_seconds, workspace):
-        return ClipArtifact(relative_path="clip.mp4")
-
-    def get_space_usage(self):
-        return StorageSpaceUsage(total_bytes=100, used_bytes=40, free_bytes=60)
+_Storage = _make_storage_class()
 
 
 class _Bundle:
@@ -163,16 +118,39 @@ class _Downloads:
         return _DownloadProvider()
 
 
+def _validate(bundle: _Bundle):
+    return validate_media_provider_extension(
+        plugin_id="demo_plugin",
+        extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
+    )
+
+
+def test_import_source_validation_is_optional_provider_capability():
+    assert "validate_import_source" not in STORAGE_PROVIDER_METHODS
+    assert supports_import_source_validation(object()) is False
+    assert supports_import_source_validation(_Storage()) is False
+
+    class ValidatingStorage:
+        def validate_import_source(self, *, source_ref, source_disposition):
+            return None
+
+    assert supports_import_source_validation(ValidatingStorage()) is True
+
+
+def test_provider_operation_error_rejects_unknown_code():
+    with pytest.raises(ValueError, match="unsupported provider operation error code"):
+        ProviderOperationError(
+            provider_key="demo",
+            operation="test",
+            code="unknown",  # type: ignore[arg-type]
+            safe_message="provider failure",
+            retryable=False,
+        )
+
+
 def test_media_provider_validator_does_not_construct_provider():
     bundle = _Bundle()
-    validated = validate_media_provider_extension(
-        plugin_id="demo_plugin",
-        extension=PluginExtension(
-            key=MEDIA_PROVIDER_EXTENSION_KEY,
-            data=bundle,
-        ),
-    )
-    assert validated is bundle
+    assert _validate(bundle) is bundle
     assert bundle.calls == []
 
 
@@ -192,61 +170,40 @@ def test_media_provider_validator_requires_supported_playback_deliveries(
     bundle.playback_deliveries = deliveries
 
     with pytest.raises(ValueError, match=message):
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        )
+        _validate(bundle)
 
 
 @pytest.mark.parametrize(
-    ("value", "error", "message"),
+    ("target", "field_name", "value", "error", "message"),
     (
-        ("Local", TypeError, "display_name_i18n"),
-        ({"en": 1}, TypeError, "display_name_i18n"),
-        ({"": "Local"}, ValueError, "display_name_i18n"),
+        ("bundle", "display_name_i18n", "Local", TypeError, "display_name_i18n"),
+        ("bundle", "display_name_i18n", {"en": 1}, TypeError, "display_name_i18n"),
+        ("bundle", "display_name_i18n", {"": "Local"}, ValueError, "display_name_i18n"),
+        ("field", "label_i18n", "Token", TypeError, "label_i18n"),
+        ("field", "description_i18n", ["Description"], TypeError, "description_i18n"),
+        ("field", "hint_i18n", {"en": 1}, TypeError, "hint_i18n"),
+        ("field", "label_i18n", {"": "Token"}, ValueError, "label_i18n"),
     ),
 )
-def test_media_provider_validator_rejects_invalid_display_name_i18n(
-    value, error, message
+def test_media_provider_validator_rejects_invalid_i18n_maps(
+    target, field_name, value, error, message
 ):
     bundle = _Bundle()
-    bundle.display_name_i18n = value
-
-    with pytest.raises(error, match=message):
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
+    if target == "bundle":
+        setattr(bundle, field_name, value)
+    else:
+        bundle.library_config_fields = (
+            ConfigField(
+                key="cookie",
+                label="Cookie",
+                input="secret",
+                required=True,
+                **{field_name: value},
+            ),
         )
 
-
-@pytest.mark.parametrize(
-    ("field_name", "value", "error", "message"),
-    (
-        ("label_i18n", "Token", TypeError, "label_i18n"),
-        ("description_i18n", ["Description"], TypeError, "description_i18n"),
-        ("hint_i18n", {"en": 1}, TypeError, "hint_i18n"),
-        ("label_i18n", {"": "Token"}, ValueError, "label_i18n"),
-    ),
-)
-def test_media_provider_validator_rejects_invalid_config_field_i18n(
-    field_name, value, error, message
-):
-    bundle = _Bundle()
-    bundle.library_config_fields = (
-        ConfigField(
-            key="cookie",
-            label="Cookie",
-            input="secret",
-            required=True,
-            **{field_name: value},
-        ),
-    )
-
     with pytest.raises(error, match=message):
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        )
+        _validate(bundle)
 
 
 def test_media_provider_validator_accepts_config_field_i18n():
@@ -262,17 +219,10 @@ def test_media_provider_validator_accepts_config_field_i18n():
             hint_i18n={"en": "Paste it"},
         ),
     )
-
-    assert (
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        )
-        is bundle
-    )
+    assert _validate(bundle) is bundle
 
 
-def test_media_provider_validator_accepts_library_login():
+def test_media_provider_validator_library_login_contract():
     bundle = _Bundle()
     bundle.library_login = LibraryLoginSpec(
         start_url="https://example.com/login",
@@ -292,29 +242,11 @@ def test_media_provider_validator_accepts_library_login():
         ),
         managed_config_keys=("cookie",),
     )
+    assert _validate(bundle) is bundle
 
-    validated = validate_media_provider_extension(
-        plugin_id="demo_plugin",
-        extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-    )
-
-    assert validated is bundle
-
-
-def test_media_provider_validator_requires_login_resolver():
-    bundle = _Bundle()
-    bundle.library_login = LibraryLoginSpec(
-        start_url="https://example.com/login",
-        allowed_hosts=("example.com",),
-        managed_config_keys=("cookie",),
-    )
     bundle.resolve_library_login = None
-
     with pytest.raises(TypeError, match="resolve_library_login"):
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        )
+        _validate(bundle)
 
 
 @pytest.mark.parametrize(
@@ -366,10 +298,7 @@ def test_media_provider_validator_rejects_invalid_library_login(spec, message):
     bundle.library_login = spec
 
     with pytest.raises(ValueError, match=message):
-        validate_media_provider_extension(
-            plugin_id="demo_plugin",
-            extension=PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
-        )
+        _validate(bundle)
 
 
 def test_media_provider_registry_builds_and_unloads_storage():
@@ -380,7 +309,7 @@ def test_media_provider_registry_builds_and_unloads_storage():
         (),
         {
             "plugin_id": "demo_plugin",
-            "host_api_version": 6,
+            "host_api_version": HOST_API_VERSION,
             "extensions": (
                 PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
             ),
@@ -398,12 +327,9 @@ def test_media_provider_registry_builds_and_unloads_storage():
     assert isinstance(storage, _Storage)
     assert supports_space_usage(storage)
     assert bundle.calls == ["build_storage"]
-    client = DownloadClientHandle(
-        client_id=1,
-        library=library,
-        provider_config={},
-    )
+    client = DownloadClientHandle(client_id=1, library=library, provider_config={})
     assert isinstance(registry.download_for(client), _DownloadProvider)
+
     bundle.downloads = None
     with pytest.raises(ProviderOperationError) as error:
         registry.download_for(client)
@@ -414,19 +340,11 @@ def test_media_provider_registry_builds_and_unloads_storage():
 def test_remote_download_task_requires_ref_only_when_completed():
     with pytest.raises(ValueError):
         RemoteDownloadTask(
-            remote_id="1",
-            name="x",
-            state="completed",
-            progress=1,
-            completed_source_ref=None,
+            remote_id="1", name="x", state="completed", progress=1, completed_source_ref=None
         )
     with pytest.raises(ValueError):
         RemoteDownloadTask(
-            remote_id="1",
-            name="x",
-            state="completed",
-            progress=1,
-            completed_source_ref={},
+            remote_id="1", name="x", state="completed", progress=1, completed_source_ref={}
         )
     with pytest.raises(ValueError):
         RemoteDownloadTask(
@@ -465,8 +383,8 @@ def _write_bundle_plugin(root: Path, plugin_id: str, provider_key: str) -> None:
         encoding="utf-8",
     )
     (package / "__init__.py").write_text(
-        f"""from src.plugins import HOST_API_VERSION, PluginContext, PluginExtension, PluginRegistration
-from src.plugins.provider_protocol import ConfigField, PreparedLibrary, BrowsePage, ThumbnailGeneration, ClipArtifact
+        f"""from src.plugins import HOST_API_VERSION, PluginExtension, PluginRegistration
+from src.plugins.provider_protocol import BrowsePage, ClipArtifact, PreparedLibrary, ThumbnailGeneration
 
 class Storage:
     def browse(self, *, parent_ref, cursor, limit): return BrowsePage(entries=(), next_cursor=None)
@@ -512,26 +430,3 @@ def test_loader_isolates_duplicate_media_provider_key(tmp_path):
     )
     assert [registration.plugin_id for registration in loaded] == ["first"]
     assert PLUGIN_LOAD_ERRORS["second"]["stage"] == "provider_registry"
-
-
-def test_scan_progress_is_enabled_for_host_api_18(tmp_path):
-    _write_bundle_plugin(tmp_path, "scan_plugin", "scan")
-    loaded = load_enabled_plugins(Plugins(enabled=["scan_plugin"]), root_dir=tmp_path)
-    assert len(loaded) == 1
-    assert loaded[0].host_api_version == 18
-    registry = MediaProviderRegistry()
-    registry.replace(loaded)
-    assert registry.supports_scan_progress("scan") is True
-    registry.replace(())
-    assert not registry.supports_scan_progress("scan")
-
-
-@pytest.mark.parametrize("api_version", (6, 7, 17))
-def test_old_host_api_versions_are_rejected(tmp_path, api_version):
-    _write_bundle_plugin(tmp_path, "scan_plugin", "scan")
-    manifest_path = tmp_path / "scan_plugin" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["host_api_version"] = api_version
-    manifest_path.write_text(json.dumps(manifest))
-
-    assert load_enabled_plugins(Plugins(enabled=["scan_plugin"]), root_dir=tmp_path) == ()

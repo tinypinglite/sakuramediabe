@@ -583,10 +583,8 @@ def generate_recommendations(
 def list_items(
     page: int = 1, page_size: int = 20
 ) -> MomentRecommendationPageResource:
-    validate_page(
-        int(page), int(page_size), error_code="invalid_moment_recommendation_filter"
-    )
-    start = (int(page) - 1) * int(page_size)
+    validate_page(page, page_size, error_code="invalid_moment_recommendation_filter")
+    start = (page - 1) * page_size
     valid_recommendation_query = (
         MomentRecommendation.select()
         .join(Media)
@@ -606,13 +604,13 @@ def list_items(
     rows = list(
         valid_recommendation_query.order_by(MomentRecommendation.rank.asc())
         .offset(start)
-        .limit(int(page_size))
+        .limit(page_size)
     )
     if not rows:
         return MomentRecommendationPageResource(
             items=[],
-            page=int(page),
-            page_size=int(page_size),
+            page=page,
+            page_size=page_size,
             total=total,
             generated_at=generated_row.generated_at if generated_row is not None else None,
         )
@@ -642,8 +640,8 @@ def list_items(
         )
     return MomentRecommendationPageResource(
         items=items,
-        page=int(page),
-        page_size=int(page_size),
+        page=page,
+        page_size=page_size,
         total=total,
         generated_at=generated_row.generated_at if generated_row is not None else None,
     )

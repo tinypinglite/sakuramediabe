@@ -2,31 +2,17 @@ import io
 import zipfile
 from datetime import timedelta
 
+import pytest
+
 from src.common.runtime_time import runtime_now
 from src.service.system import log_export_service
-
-
-def _login(client, username="account", password="password123"):
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": password},
-    )
-    return response.json()["access_token"]
-
-
-def _auth_headers(client, account_user):
-    token = _login(client, username=account_user.username)
-    return {"Authorization": f"Bearer {token}"}
 
 
 def _write_recent_logs(tmp_path):
     now = runtime_now().replace(tzinfo=None)
     recent = f"{now:%Y-%m-%d %H:%M:%S}.000 | INFO | recent"
     old = f"{now - timedelta(days=2):%Y-%m-%d %H:%M:%S}.000 | INFO | old"
-    (tmp_path / "app.log").write_text(
-        f"{recent} token=secret\n{old}\n",
-        encoding="utf-8",
-    )
+    (tmp_path / "app.log").write_text(f"{recent} token=secret\n{old}\n", encoding="utf-8")
     (tmp_path / "app.log.1").write_text(
         f"{now - timedelta(hours=1):%Y-%m-%d %H:%M:%S}.000 | WARNING | rotated\n",
         encoding="utf-8",
@@ -40,97 +26,67 @@ def test_log_archive_requires_authentication(client):
     assert response.json()["error"]["code"] == "unauthorized"
 
 
-def test_log_archive_returns_filtered_zip(
-    client, account_user, tmp_path, monkeypatch
+def test_log_archive_returns_zip_and_toggles_redaction(
+    client, auth_headers, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
     _write_recent_logs(tmp_path)
 
-    response = client.get(
+    redacted = client.get(
         "/system/logs/archive",
         params={"range": "24h", "redact_sensitive": "true"},
-        headers=_auth_headers(client, account_user),
+        headers=auth_headers,
     )
-
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "application/zip"
-    assert response.headers["cache-control"] == "no-store"
-    assert "sakuramedia-logs-24h-" in response.headers["content-disposition"]
-    assert response.headers["content-length"] == str(len(response.content))
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert archive.namelist() == ["app.log"]
+    assert redacted.status_code == 200
+    assert redacted.headers["content-type"] == "application/zip"
+    assert redacted.headers["cache-control"] == "no-store"
+    assert "sakuramedia-logs-24h-" in redacted.headers["content-disposition"]
+    assert redacted.headers["content-length"] == str(len(redacted.content))
+    with zipfile.ZipFile(io.BytesIO(redacted.content)) as archive:
         app_log = archive.read("app.log").decode("utf-8")
-        assert "rotated" in app_log
-        assert "recent" in app_log
-        assert "old" not in app_log
-        assert "secret" not in app_log
-        assert "[REDACTED]" in app_log
+        assert archive.namelist() == ["app.log"]
+        assert "rotated" in app_log and "recent" in app_log and "old" not in app_log
+        assert "secret" not in app_log and "[REDACTED]" in app_log
 
-
-def test_log_archive_can_disable_redaction(
-    client, account_user, tmp_path, monkeypatch
-):
-    monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
-    _write_recent_logs(tmp_path)
-
-    response = client.get(
+    raw = client.get(
         "/system/logs/archive",
         params={"range": "24h", "redact_sensitive": "false"},
-        headers=_auth_headers(client, account_user),
+        headers=auth_headers,
     )
-
-    assert response.status_code == 200
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+    assert raw.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(raw.content)) as archive:
         assert "token=secret" in archive.read("app.log").decode("utf-8")
 
 
-def test_log_archive_returns_localized_empty_error(
-    client, account_user, tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("scenario", "expected_status", "expected_code"),
+    [
+        ("empty", 404, "log_entries_not_found"),
+        ("missing_dir", 404, "logs_unavailable"),
+        ("too_large", 413, "log_export_too_large"),
+    ],
+)
+def test_log_archive_error_responses(
+    client, auth_headers, tmp_path, monkeypatch, scenario, expected_status, expected_code
 ):
-    monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
-    (tmp_path / "app.log").write_text("", encoding="utf-8")
+    if scenario == "missing_dir":
+        monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path / "missing")
+    else:
+        monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
+        if scenario == "empty":
+            (tmp_path / "app.log").write_text("", encoding="utf-8")
+        else:
+            monkeypatch.setattr(log_export_service, "MAX_FILTERED_CONTENT_BYTES", 1)
+            _write_recent_logs(tmp_path)
 
     response = client.get(
         "/system/logs/archive",
-        headers={
-            **_auth_headers(client, account_user),
-            "Accept-Language": "en",
-        },
+        headers={**auth_headers, "Accept-Language": "en"},
     )
-
-    assert response.status_code == 404
-    assert response.json()["error"] == {
-        "code": "log_entries_not_found",
-        "message": "No logs are available in the selected time range",
-        "details": None,
-    }
-
-
-def test_log_archive_returns_unavailable_error(
-    client, account_user, tmp_path, monkeypatch
-):
-    monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path / "missing")
-
-    response = client.get(
-        "/system/logs/archive",
-        headers=_auth_headers(client, account_user),
-    )
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "logs_unavailable"
-
-
-def test_log_archive_returns_too_large_error(
-    client, account_user, tmp_path, monkeypatch
-):
-    monkeypatch.setattr(log_export_service, "LOG_DIR", tmp_path)
-    monkeypatch.setattr(log_export_service, "MAX_FILTERED_CONTENT_BYTES", 1)
-    _write_recent_logs(tmp_path)
-
-    response = client.get(
-        "/system/logs/archive",
-        headers=_auth_headers(client, account_user),
-    )
-
-    assert response.status_code == 413
-    assert response.json()["error"]["code"] == "log_export_too_large"
+    assert response.status_code == expected_status
+    assert response.json()["error"]["code"] == expected_code
+    if scenario == "empty":
+        assert (
+            response.json()["error"]["message"]
+            == "No logs are available in the selected time range"
+        )

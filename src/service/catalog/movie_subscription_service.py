@@ -268,14 +268,12 @@ def unsubscribe_movie(movie_number: str) -> None:
     movie.save(only=[Movie.is_subscribed, Movie.subscribed_at])
 
 
-def batch_set_subscription(movie_numbers: list[str]) -> MovieSubscriptionBatchResponse:
-    requested_count = len(movie_numbers)
+def _resolve_batch_movies(
+    movie_numbers: list[str],
+) -> tuple[list[Movie], list[MovieSubscriptionSkippedItem]]:
     ordered_keys, display_by_key = dedup_movie_number_keys(movie_numbers)
     if not ordered_keys:
-        return MovieSubscriptionBatchResponse(
-            requested_count=requested_count, updated_count=0
-        )
-
+        return [], []
     matched_movies = list(
         Movie.select().where(fn.UPPER(Movie.movie_number).in_(ordered_keys))
     )
@@ -288,10 +286,18 @@ def batch_set_subscription(movie_numbers: list[str]) -> MovieSubscriptionBatchRe
         for key in ordered_keys
         if key not in matched_keys
     ]
-    eligible = list(matched_movies)
-    blacklisted_ids = [
-        movie.id for movie in eligible if movie.is_blacklisted
-    ]
+    return matched_movies, skipped
+
+
+def batch_set_subscription(movie_numbers: list[str]) -> MovieSubscriptionBatchResponse:
+    requested_count = len(movie_numbers)
+    eligible, skipped = _resolve_batch_movies(movie_numbers)
+    if not eligible and not skipped:
+        return MovieSubscriptionBatchResponse(
+            requested_count=requested_count, updated_count=0
+        )
+
+    blacklisted_ids = [movie.id for movie in eligible if movie.is_blacklisted]
     reset_ids = [
         movie.id
         for movie in eligible
@@ -320,24 +326,11 @@ def batch_unsubscribe_movies(
     movie_numbers: list[str],
 ) -> MovieSubscriptionBatchResponse:
     requested_count = len(movie_numbers)
-    ordered_keys, display_by_key = dedup_movie_number_keys(movie_numbers)
-    if not ordered_keys:
+    matched_movies, skipped = _resolve_batch_movies(movie_numbers)
+    if not matched_movies and not skipped:
         return MovieSubscriptionBatchResponse(
             requested_count=requested_count, updated_count=0
         )
-
-    matched_movies = list(
-        Movie.select().where(fn.UPPER(Movie.movie_number).in_(ordered_keys))
-    )
-    matched_keys = {movie.movie_number.strip().upper() for movie in matched_movies}
-    skipped = [
-        MovieSubscriptionSkippedItem(
-            movie_number=display_by_key[key],
-            reason=SUBSCRIPTION_SKIP_MOVIE_NOT_FOUND,
-        )
-        for key in ordered_keys
-        if key not in matched_keys
-    ]
 
     # Media.movie 外键对应 movie_number 字符串列，in_ 必须传番号列表。
     matched_numbers = [movie.movie_number for movie in matched_movies]

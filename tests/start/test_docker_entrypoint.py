@@ -3,6 +3,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
@@ -40,12 +42,14 @@ def _build_fake_bin(
     server_body: str = _DEFAULT_SERVER_BODY,
     fake_sleep: bool = True,
 ) -> None:
-    # 这些桩命令只用于隔离入口脚本的系统副作用，不改动真实用户和进程。
-    _write_executable(bin_dir / "id", "#!/usr/bin/env bash\nexit 0\n")
-    _write_executable(bin_dir / "getent", "#!/usr/bin/env bash\nexit 1\n")
-    _write_executable(bin_dir / "usermod", "#!/usr/bin/env bash\nexit 0\n")
-    _write_executable(bin_dir / "groupmod", "#!/usr/bin/env bash\nexit 0\n")
-    _write_executable(bin_dir / "useradd", "#!/usr/bin/env bash\nexit 0\n")
+    for name, code in (
+        ("id", 0),
+        ("getent", 1),
+        ("usermod", 0),
+        ("groupmod", 0),
+        ("useradd", 0),
+    ):
+        _write_executable(bin_dir / name, f"#!/usr/bin/env bash\nexit {code}\n")
     # entrypoint 用 GNU stat -c 语法查目录属主，macOS 上 BSD stat 参数不同，必须桩掉；
     # 固定回 0 让属主检查始终视为不匹配，从而触发下方 chown 桩记录调用。
     _write_executable(
@@ -82,7 +86,6 @@ def _build_fake_bin(
         "esac\n"
         "exit 0\n",
     )
-    # 轻量桩模拟 log-rotator：忽略 TERM，把 stdin 同时写入目标 app.log 并镜像到 stdout。
     _write_executable(
         bin_dir / "log-rotator",
         "#!/usr/bin/env bash\n"
@@ -137,26 +140,9 @@ def _prepare_entrypoint_env(
     return script_path, log_path, env
 
 
-def _run_entrypoint(
-    tmp_path: Path,
-    *,
-    fail_migrate: bool = False,
-    fail_wait_db: bool = False,
-    args: list[str] | None = None,
-    create_config: bool = True,
-    chown_log: bool = False,
-    server_body: str = _DEFAULT_SERVER_BODY,
-):
-    script_path, log_path, env = _prepare_entrypoint_env(
-        tmp_path,
-        fail_migrate=fail_migrate,
-        fail_wait_db=fail_wait_db,
-        create_config=create_config,
-        chown_log=chown_log,
-        server_body=server_body,
-    )
+def _run_entrypoint(tmp_path: Path, *, args: list[str] | None = None, **kwargs):
+    script_path, log_path, env = _prepare_entrypoint_env(tmp_path, **kwargs)
     command = ["bash", str(script_path), *(args or ["start"])]
-    # 入口脚本的退出码由各用例自行断言，这里显式 check=False 不抛异常。
     result = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
     lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
     return result, lines
@@ -166,12 +152,27 @@ def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     result, lines = _run_entrypoint(tmp_path)
 
     assert result.returncode == 0, result.stderr
-    assert "Waiting for database to become ready..." in result.stdout
-    assert "Running database migrations..." in result.stdout
-    assert "Bootstrapping default account and system playlists..." in result.stdout
-    assert "Syncing plugin dependencies..." in result.stdout
-    assert "Starting server..." in result.stdout
+    for message in (
+        "Waiting for database to become ready...",
+        "Running database migrations...",
+        "Bootstrapping default account and system playlists...",
+        "Syncing plugin dependencies...",
+        "Starting server...",
+    ):
+        assert message in result.stdout
     su_lines = [line for line in lines if line.startswith("su:")]
+    assert [
+        step
+        for step in (
+            'cli.py" wait-db',
+            'cli.py" migrate',
+            'cli.py" initdb',
+            'cli.py" plugins install-bundled',
+            'cli.py" plugins sync-dependencies',
+            'cli.py" plugins validate-installation',
+        )
+        if any(step in line for line in su_lines)
+    ]
     assert len(su_lines) == 6
     assert 'cli.py" wait-db' in su_lines[0]
     assert 'cli.py" migrate' in su_lines[1]
@@ -187,16 +188,12 @@ def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     ) in lines
     assert "home:/home/app" in lines
     assert "managed_restart:1" in lines
-    # stdout 与 stderr 全量落盘 app.log 且镜像回容器 stdout。
     app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
-    assert "stdout-from-server" in app_log
-    assert "stderr-from-server" in app_log
-    assert "stdout-from-server" in result.stdout
-    assert "stderr-from-server" in result.stdout
+    assert "stdout-from-server" in app_log and "stderr-from-server" in app_log
+    assert "stdout-from-server" in result.stdout and "stderr-from-server" in result.stdout
 
 
 def test_docker_entrypoint_waits_for_server_graceful_exit_on_sigterm(tmp_path):
-    # 模拟真实 uvicorn：收到 SIGTERM 后耗时收尾并输出最后日志，入口脚本必须等两者刷完再退出。
     ready_file = tmp_path / "server.ready"
     done_file = tmp_path / "server.done"
     server_body = (
@@ -221,7 +218,14 @@ def test_docker_entrypoint_waits_for_server_graceful_exit_on_sigterm(tmp_path):
     assert "final-shutdown-line" in app_log
 
 
-def test_docker_entrypoint_restarts_immediately_after_clean_exit(tmp_path):
+@pytest.mark.parametrize(
+    ("first_exit", "expected_sleeps", "expected_log"),
+    [
+        (0, [], "boot-2"),
+        (1, ["sleep:1"], "Server exited with status 1, restarting in 1s..."),
+    ],
+)
+def test_docker_entrypoint_restart_policy(tmp_path, first_exit, expected_sleeps, expected_log):
     counter = tmp_path / "server.calls"
     server_body = (
         "count=0\n"
@@ -230,82 +234,46 @@ def test_docker_entrypoint_restarts_immediately_after_clean_exit(tmp_path):
         f'echo "$count" > "{counter}"\n'
         'printf "server:%s\\n" "$count" >> "$LOG_PATH"\n'
         'echo "boot-$count"\n'
-        'if [ "$count" -eq 1 ]; then exit 0; fi\n'
+        f'if [ "$count" -eq 1 ]; then exit {first_exit}; fi\n'
         'kill -TERM "$PPID" 2>/dev/null || true\n'
     )
 
     result, lines = _run_entrypoint(tmp_path, server_body=server_body)
 
     assert result.returncode == 0, result.stderr
-    assert [line for line in lines if line.startswith("server:")] == [
-        "server:1",
-        "server:2",
-    ]
-    assert not [line for line in lines if line.startswith("sleep:")]
-    # 自重启前后两次启动日志都连续落进同一个 app.log。
+    assert [line for line in lines if line.startswith("server:")] == ["server:1", "server:2"]
+    assert [line for line in lines if line.startswith("sleep:")] == expected_sleeps
     app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
-    assert "boot-1" in app_log
-    assert "boot-2" in app_log
+    assert "boot-1" in app_log and expected_log in app_log
 
 
-def test_docker_entrypoint_backs_off_before_restart_after_crash(tmp_path):
-    counter = tmp_path / "server.calls"
-    server_body = (
-        "count=0\n"
-        f'[ -f "{counter}" ] && count=$(cat "{counter}")\n'
-        "count=$((count + 1))\n"
-        f'echo "$count" > "{counter}"\n'
-        'printf "server:%s\\n" "$count" >> "$LOG_PATH"\n'
-        'if [ "$count" -eq 1 ]; then exit 1; fi\n'
-        'kill -TERM "$PPID" 2>/dev/null || true\n'
-    )
-
-    result, lines = _run_entrypoint(tmp_path, server_body=server_body)
-
-    assert result.returncode == 0, result.stderr
-    app_log = (tmp_path / "data" / "logs" / "app.log").read_text(encoding="utf-8")
-    assert "Server exited with status 1, restarting in 1s..." in app_log
-    assert [line for line in lines if line.startswith("server:")] == [
-        "server:1",
-        "server:2",
-    ]
-    assert [line for line in lines if line.startswith("sleep:")] == ["sleep:1"]
-
-
-def test_docker_entrypoint_stops_when_database_is_not_ready(tmp_path):
-    result, lines = _run_entrypoint(tmp_path, fail_wait_db=True)
+@pytest.mark.parametrize(
+    ("fail_kwargs", "expected_stdout"),
+    [
+        ({"fail_wait_db": True}, "Waiting for database to become ready..."),
+        ({"fail_migrate": True}, "Running database migrations..."),
+    ],
+)
+def test_docker_entrypoint_stops_on_bootstrap_failure(tmp_path, fail_kwargs, expected_stdout):
+    result, lines = _run_entrypoint(tmp_path, **fail_kwargs)
 
     assert result.returncode != 0
-    assert "Waiting for database to become ready..." in result.stdout
+    assert expected_stdout in result.stdout
     assert "Starting server..." not in result.stdout
     assert not [line for line in lines if line.startswith("setpriv:")]
 
 
-def test_docker_entrypoint_stops_when_migration_fails(tmp_path):
-    result, lines = _run_entrypoint(tmp_path, fail_migrate=True)
-
-    assert result.returncode != 0
-    assert "Running database migrations..." in result.stdout
-    assert "Starting server..." not in result.stdout
-    assert not [line for line in lines if line.startswith("setpriv:")]
-
-
-def test_docker_entrypoint_starts_without_config_file(tmp_path):
-    result, lines = _run_entrypoint(tmp_path, create_config=False)
-
+def test_docker_entrypoint_starts_without_config_and_passthrough_works(tmp_path):
+    result, lines = _run_entrypoint(tmp_path / "no-cfg", create_config=False)
     assert result.returncode == 0, result.stderr
     assert "Starting server..." in result.stdout
-    su_lines = [line for line in lines if line.startswith("su:")]
-    assert len(su_lines) == 6
+    assert len([line for line in lines if line.startswith("su:")]) == 6
     assert any(line.startswith("setpriv:") for line in lines)
 
-
-def test_docker_entrypoint_passthrough_for_non_start_commands(tmp_path):
-    result, lines = _run_entrypoint(tmp_path, args=["echo", "hello"])
-
-    assert result.returncode == 0
-    assert result.stdout.strip() == "hello"
-    assert lines == []
+    passthrough, pt_lines = _run_entrypoint(tmp_path / "pt", args=["echo", "hello"])
+    assert passthrough.returncode == 0
+    assert passthrough.stdout.strip() == "hello"
+    assert pt_lines == []
 
 
 def test_docker_entrypoint_chowns_managed_dirs_only(tmp_path):
@@ -332,7 +300,6 @@ def test_docker_entrypoint_chowns_managed_dirs_only(tmp_path):
         )
     }
     assert chown_targets == expected, chown_targets
-    # 顶层 DATA_ROOT 和用户自建目录都不能被 chown 触碰。
     assert str(data_root) not in chown_targets
     assert str(data_root / "user-stuff") not in chown_targets
     assert str(data_root / "backup") not in chown_targets

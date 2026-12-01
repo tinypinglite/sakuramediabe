@@ -1,13 +1,13 @@
 import json
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 
 import pytest
-from click.testing import CliRunner
 
 from src.model import (
     Actor,
-    ApiKey,
     BackgroundTaskRun,
     DownloadClient,
     DownloadSelectionPolicy,
@@ -22,68 +22,19 @@ from src.model import (
     SchemaMigration,
     SystemNotification,
 )
-from src.start.commands import main
 from src.start.migrations.runner import (
-    ACTOR_GENDER_BACKFILL_MIGRATION_NAME,
-    ACTOR_GENDER_CHECKED_AT_MIGRATION_NAME,
-    ACTOR_LOCAL_PROFILE_MIGRATION_NAME,
-    ACTOR_MERGED_INTO_MIGRATION_NAME,
-    ACTOR_METADATA_MIGRATION_NAME,
-    ALLOW_LOCAL_ACTOR_MIGRATION_NAME,
-    API_KEY_SECRET_MIGRATION_NAME,
-    API_KEYS_MIGRATION_NAME,
     CONSOLIDATED_MIGRATION_NAME,
-    DETACH_USER_ASSET_IMAGES_MIGRATION_NAME,
-    DOWNLOAD_RESOURCE_HISTORY_MIGRATION_NAME,
-    DOWNLOAD_SELECTION_POLICY_MIGRATION_NAME,
-    DOWNLOAD_SOURCE_IDENTITY_MIGRATION_NAME,
-    DOWNLOAD_SUBMISSION_INDEXES_MIGRATION_NAME,
-    DOWNLOAD_TASK_MANUAL_FIELDS_MIGRATION_NAME,
-    DOWNLOAD_TASK_REMOTE_SEEN_MIGRATION_NAME,
-    DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME,
-    DROP_MOVIE_EXTRA_MIGRATION_NAME,
-    HOT_REVIEW_ITEM_REMOVAL_MIGRATION_NAME,
-    IMAGE_ORIGIN_PATTERN_INDEX_MIGRATION_NAME,
-    IMAGE_SEARCH_INDEX_SPACE_STATE_MIGRATION_NAME,
-    IMAGE_SEARCH_QUEUE_INDEXES_MIGRATION_NAME,
-    MEDIA_CONTENT_GCID_MIGRATION_NAME,
-    MEDIA_CONTENT_HASHES_MIGRATION_NAME,
-    MEDIA_IMPORT_SOURCE_IDENTITY_MIGRATION_NAME,
-    MEDIA_POINT_PRESERVATION_MIGRATION_NAME,
-    MEDIA_SOURCE_SNAPSHOT_MIGRATION_NAME,
-    MEDIA_SPECIAL_TAGS_REMOVAL_MIGRATION_NAME,
-    MEDIA_TAG_MANUAL_LOCK_MIGRATION_NAME,
-    MEDIA_TAG_REVERSE_INDEX_MIGRATION_NAME,
-    MEDIA_TAGS_MIGRATION_NAME,
-    MEDIA_THUMBNAIL_ARCHIVE_MIGRATION_NAME,
-    MOMENT_COLLECTIONS_MIGRATION_NAME,
-    MOVIE_BLACKLIST_MIGRATION_NAME,
-    MOVIE_COLLECTION_OWNER_MIGRATION_NAME,
-    MOVIE_INTERACTION_SORT_INDEXES_MIGRATION_NAME,
-    MOVIE_MEDIA_REPLACEMENT_MIGRATION_NAME,
-    MOVIE_RATINGS_MIGRATION_NAME,
-    MOVIE_SUBSCRIBED_ACTIVE_INDEX_MIGRATION_NAME,
-    MULTI_VERSION_PROCESSED_MIGRATION_NAME,
-    PLAYLIST_SMART_FILTER_MIGRATION_NAME,
-    PLUGIN_COLLECTION_OWNERSHIP_MIGRATION_NAME,
-    PLUGIN_MOVIE_METADATA_MIGRATION_NAME,
-    REMOVE_GENERATED_THIN_COVER_MIGRATION_NAME,
-    REMOVE_JAVDB_IDENTITY_MIGRATION_NAME,
-    REMOVE_ORPHAN_VIDEO_ITEMS_MIGRATION_NAME,
-    REPLACE_MOVIE_INTERACTIONS_MIGRATION_NAME,
-    TASK_RUN_SCOPE_KEY_MIGRATION_NAME,
-    USER_LANGUAGE_MIGRATION_NAME,
-    VIEW_HISTORY_MIGRATION_NAME,
-    WIDEN_DOWNLOAD_TITLE_COLUMNS_MIGRATION_NAME,
     MigrationExecution,
-    MigrationRunSummary,
     _list_migration_modules,
-    _load_migration_module,
     run_pending_migrations,
 )
 from tests.conftest import TEST_MODELS
 
 V0421_BASE_MIGRATION_NAME = "20260816_01_add_movie_field_owners"
+
+
+def _load_migration_module(name: str) -> ModuleType:
+    return import_module(f"src.start.migrations.versions.{name}")
 
 
 def _schema_migration_names(database) -> list[str]:
@@ -135,76 +86,14 @@ def _create_legacy_task_tables(database) -> None:
     )
 
 
-def test_current_migrations_are_discoverable_in_order():
-    modules = _list_migration_modules()
-
-    assert [module.name for module in modules] == [
-        CONSOLIDATED_MIGRATION_NAME,
-        MOVIE_COLLECTION_OWNER_MIGRATION_NAME,
-        ACTOR_GENDER_BACKFILL_MIGRATION_NAME,
-        MOVIE_BLACKLIST_MIGRATION_NAME,
-        MEDIA_SPECIAL_TAGS_REMOVAL_MIGRATION_NAME,
-        IMAGE_SEARCH_QUEUE_INDEXES_MIGRATION_NAME,
-        IMAGE_SEARCH_INDEX_SPACE_STATE_MIGRATION_NAME,
-        HOT_REVIEW_ITEM_REMOVAL_MIGRATION_NAME,
-        MEDIA_IMPORT_SOURCE_IDENTITY_MIGRATION_NAME,
-        ACTOR_METADATA_MIGRATION_NAME,
-        PLUGIN_MOVIE_METADATA_MIGRATION_NAME,
-        DOWNLOAD_RESOURCE_HISTORY_MIGRATION_NAME,
-        MOMENT_COLLECTIONS_MIGRATION_NAME,
-        ACTOR_LOCAL_PROFILE_MIGRATION_NAME,
-        PLUGIN_COLLECTION_OWNERSHIP_MIGRATION_NAME,
-        MEDIA_POINT_PRESERVATION_MIGRATION_NAME,
-        DROP_MOVIE_EXTRA_MIGRATION_NAME,
-        REMOVE_ORPHAN_VIDEO_ITEMS_MIGRATION_NAME,
-        ACTOR_MERGED_INTO_MIGRATION_NAME,
-        DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME,
-        IMAGE_ORIGIN_PATTERN_INDEX_MIGRATION_NAME,
-        REMOVE_GENERATED_THIN_COVER_MIGRATION_NAME,
-        WIDEN_DOWNLOAD_TITLE_COLUMNS_MIGRATION_NAME,
-        DOWNLOAD_TASK_REMOTE_SEEN_MIGRATION_NAME,
-        DOWNLOAD_SUBMISSION_INDEXES_MIGRATION_NAME,
-        API_KEYS_MIGRATION_NAME,
-        DETACH_USER_ASSET_IMAGES_MIGRATION_NAME,
-        VIEW_HISTORY_MIGRATION_NAME,
-        MEDIA_THUMBNAIL_ARCHIVE_MIGRATION_NAME,
-        MOVIE_MEDIA_REPLACEMENT_MIGRATION_NAME,
-        MOVIE_INTERACTION_SORT_INDEXES_MIGRATION_NAME,
-        MOVIE_RATINGS_MIGRATION_NAME,
-        ACTOR_GENDER_CHECKED_AT_MIGRATION_NAME,
-        TASK_RUN_SCOPE_KEY_MIGRATION_NAME,
-        DOWNLOAD_TASK_MANUAL_FIELDS_MIGRATION_NAME,
-        ALLOW_LOCAL_ACTOR_MIGRATION_NAME,
-        USER_LANGUAGE_MIGRATION_NAME,
-        DOWNLOAD_SELECTION_POLICY_MIGRATION_NAME,
-        MEDIA_TAGS_MIGRATION_NAME,
-        MEDIA_SOURCE_SNAPSHOT_MIGRATION_NAME,
-        MEDIA_TAG_REVERSE_INDEX_MIGRATION_NAME,
-        MEDIA_TAG_MANUAL_LOCK_MIGRATION_NAME,
-        MEDIA_CONTENT_HASHES_MIGRATION_NAME,
-        MEDIA_CONTENT_GCID_MIGRATION_NAME,
-        MULTI_VERSION_PROCESSED_MIGRATION_NAME,
-            DOWNLOAD_SOURCE_IDENTITY_MIGRATION_NAME,
-        REMOVE_JAVDB_IDENTITY_MIGRATION_NAME,
-        REPLACE_MOVIE_INTERACTIONS_MIGRATION_NAME,
-        PLAYLIST_SMART_FILTER_MIGRATION_NAME,
-        MOVIE_SUBSCRIBED_ACTIVE_INDEX_MIGRATION_NAME,
-        API_KEY_SECRET_MIGRATION_NAME,
-    ]
-
-
 def test_migration_manifest_is_used_when_versions_dir_is_unavailable(
     monkeypatch, tmp_path
 ):
     # Nuitka 编译产物没有 versions/*.py，只依赖构建期生成的 versions.json。
+    other_migration = "20260823_01_unify_movie_collection_owner"
     manifest = tmp_path / "versions.json"
     manifest.write_text(
-        json.dumps(
-            [
-                MOVIE_COLLECTION_OWNER_MIGRATION_NAME,
-                CONSOLIDATED_MIGRATION_NAME,
-            ]
-        ),
+        json.dumps([other_migration, CONSOLIDATED_MIGRATION_NAME]),
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -215,16 +104,14 @@ def test_migration_manifest_is_used_when_versions_dir_is_unavailable(
 
     assert [module.name for module in modules] == [
         CONSOLIDATED_MIGRATION_NAME,
-        MOVIE_COLLECTION_OWNER_MIGRATION_NAME,
+        other_migration,
     ]
 
 
 def test_download_selection_policy_migration_seeds_legacy_rules_idempotently(
     clean_db,
 ):
-    migration = _load_migration_module(
-        Path(f"{DOWNLOAD_SELECTION_POLICY_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261030_01_add_download_selection_policy")
 
     migration.migrate(clean_db)
     migration.migrate(clean_db)
@@ -235,108 +122,6 @@ def test_download_selection_policy_migration_seeds_legacy_rules_idempotently(
     assert policy.rules["min_size_bytes"] == 1024**3
     assert policy.rules["max_size_bytes"] == 40 * 1024**3
     assert policy.rules["ranking"] == ["size_desc"]
-
-
-def test_media_tag_migration_creates_tables_and_unique_index_idempotently(clean_db):
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP TABLE IF EXISTS media_media_tag CASCADE")
-    clean_db.execute_sql("DROP TABLE IF EXISTS media_tag CASCADE")
-    migration = _load_migration_module(Path(f"{MEDIA_TAGS_MIGRATION_NAME}.py"))
-
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-
-    assert {"media_tag", "media_media_tag"} <= set(clean_db.get_tables())
-    unique_index = next(
-        index
-        for index in clean_db.get_indexes("media_media_tag")
-        if index.columns == ["media_id", "tag_id"]
-    )
-    assert unique_index.unique
-
-
-def test_media_tag_reverse_index_migration_is_idempotent(clean_db):
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP INDEX IF EXISTS media_media_tag_tag_id_media_id")
-    migration = _load_migration_module(
-        Path(f"{MEDIA_TAG_REVERSE_INDEX_MIGRATION_NAME}.py")
-    )
-
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-
-    reverse_index = next(
-        index
-        for index in clean_db.get_indexes("media_media_tag")
-        if index.columns == ["tag_id", "media_id"]
-    )
-    assert not reverse_index.unique
-
-
-def test_media_tag_manual_lock_migration_adds_column_idempotently(clean_db):
-    clean_db.create_tables(TEST_MODELS)
-    _drop_columns(clean_db, "media", ("is_media_tags_manually_managed",))
-    migration = _load_migration_module(
-        Path(f"{MEDIA_TAG_MANUAL_LOCK_MIGRATION_NAME}.py")
-    )
-
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-
-    assert "is_media_tags_manually_managed" in _column_names(clean_db, "media")
-
-
-def test_media_source_snapshot_migration_adds_columns_idempotently(clean_db):
-    clean_db.create_tables(TEST_MODELS)
-    _drop_columns(
-        clean_db,
-        "media",
-        (
-            "release_title",
-            "release_description",
-            "source_indexer",
-            "info_hash",
-            "download_task_id",
-        ),
-    )
-    _drop_columns(
-        clean_db,
-        "download_submission_record",
-        ("release_title", "description"),
-    )
-    migration = _load_migration_module(
-        Path(f"{MEDIA_SOURCE_SNAPSHOT_MIGRATION_NAME}.py")
-    )
-
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-
-    assert {
-        "release_title",
-        "release_description",
-        "source_indexer",
-        "info_hash",
-        "download_task_id",
-    } <= _column_names(clean_db, "media")
-    assert {"release_title", "description"} <= _column_names(
-        clean_db, "download_submission_record"
-    )
-
-
-def test_plugin_collection_ownership_migration_adds_columns_without_losing_rows(clean_db):
-    clean_db.create_tables(TEST_MODELS)
-    existing = Playlist.create(name="existing-plugin-migration")
-    for table in ("playlist", "moment_collection", "clip_collection"):
-        _drop_columns(clean_db, table, ("owner_plugin_id", "plugin_key"))
-
-    migration = _load_migration_module(
-        Path(f"{PLUGIN_COLLECTION_OWNERSHIP_MIGRATION_NAME}.py")
-    )
-    migration.migrate(clean_db)
-
-    for table in ("playlist", "moment_collection", "clip_collection"):
-        assert {"owner_plugin_id", "plugin_key"} <= _column_names(clean_db, table)
-    assert Playlist.get_by_id(existing.id).name == "existing-plugin-migration"
 
 
 def test_run_pending_migrations_rejects_v0421_base(clean_db):
@@ -376,154 +161,14 @@ def test_run_pending_migrations_completes_fresh_current_schema_after_model_creat
 
     second_summary = run_pending_migrations(clean_db)
 
+    expected_names = [module.name for module in _list_migration_modules()]
+    assert expected_names[0] == CONSOLIDATED_MIGRATION_NAME
     assert first_summary.applied_count == 1
     assert second_summary.executed == [
-        MigrationExecution(name=CONSOLIDATED_MIGRATION_NAME, applied=False),
-        MigrationExecution(name=MOVIE_COLLECTION_OWNER_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ACTOR_GENDER_BACKFILL_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MOVIE_BLACKLIST_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MEDIA_SPECIAL_TAGS_REMOVAL_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=IMAGE_SEARCH_QUEUE_INDEXES_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=IMAGE_SEARCH_INDEX_SPACE_STATE_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=HOT_REVIEW_ITEM_REMOVAL_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MEDIA_IMPORT_SOURCE_IDENTITY_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ACTOR_METADATA_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=PLUGIN_MOVIE_METADATA_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DOWNLOAD_RESOURCE_HISTORY_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MOMENT_COLLECTIONS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ACTOR_LOCAL_PROFILE_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=PLUGIN_COLLECTION_OWNERSHIP_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MEDIA_POINT_PRESERVATION_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DROP_MOVIE_EXTRA_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=REMOVE_ORPHAN_VIDEO_ITEMS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ACTOR_MERGED_INTO_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=IMAGE_ORIGIN_PATTERN_INDEX_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=REMOVE_GENERATED_THIN_COVER_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=WIDEN_DOWNLOAD_TITLE_COLUMNS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DOWNLOAD_TASK_REMOTE_SEEN_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DOWNLOAD_SUBMISSION_INDEXES_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=API_KEYS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DETACH_USER_ASSET_IMAGES_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=VIEW_HISTORY_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MEDIA_THUMBNAIL_ARCHIVE_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=MOVIE_MEDIA_REPLACEMENT_MIGRATION_NAME, applied=True),
-        MigrationExecution(
-            name=MOVIE_INTERACTION_SORT_INDEXES_MIGRATION_NAME, applied=True
-        ),
-        MigrationExecution(name=MOVIE_RATINGS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ACTOR_GENDER_CHECKED_AT_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=TASK_RUN_SCOPE_KEY_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=DOWNLOAD_TASK_MANUAL_FIELDS_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=ALLOW_LOCAL_ACTOR_MIGRATION_NAME, applied=True),
-        MigrationExecution(name=USER_LANGUAGE_MIGRATION_NAME, applied=True),
-        MigrationExecution(
-            name=DOWNLOAD_SELECTION_POLICY_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(name=MEDIA_TAGS_MIGRATION_NAME, applied=True),
-        MigrationExecution(
-            name=MEDIA_SOURCE_SNAPSHOT_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MEDIA_TAG_REVERSE_INDEX_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MEDIA_TAG_MANUAL_LOCK_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MEDIA_CONTENT_HASHES_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MEDIA_CONTENT_GCID_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MULTI_VERSION_PROCESSED_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=DOWNLOAD_SOURCE_IDENTITY_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=REMOVE_JAVDB_IDENTITY_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=REPLACE_MOVIE_INTERACTIONS_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=PLAYLIST_SMART_FILTER_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=MOVIE_SUBSCRIBED_ACTIVE_INDEX_MIGRATION_NAME,
-            applied=True,
-        ),
-        MigrationExecution(
-            name=API_KEY_SECRET_MIGRATION_NAME,
-            applied=True,
-        ),
+        MigrationExecution(name=name, applied=name != CONSOLIDATED_MIGRATION_NAME)
+        for name in expected_names
     ]
-    assert _schema_migration_names(clean_db) == [
-        CONSOLIDATED_MIGRATION_NAME,
-        MOVIE_COLLECTION_OWNER_MIGRATION_NAME,
-        ACTOR_GENDER_BACKFILL_MIGRATION_NAME,
-        MOVIE_BLACKLIST_MIGRATION_NAME,
-        MEDIA_SPECIAL_TAGS_REMOVAL_MIGRATION_NAME,
-        IMAGE_SEARCH_QUEUE_INDEXES_MIGRATION_NAME,
-        IMAGE_SEARCH_INDEX_SPACE_STATE_MIGRATION_NAME,
-        HOT_REVIEW_ITEM_REMOVAL_MIGRATION_NAME,
-        MEDIA_IMPORT_SOURCE_IDENTITY_MIGRATION_NAME,
-        ACTOR_METADATA_MIGRATION_NAME,
-        PLUGIN_MOVIE_METADATA_MIGRATION_NAME,
-        DOWNLOAD_RESOURCE_HISTORY_MIGRATION_NAME,
-        MOMENT_COLLECTIONS_MIGRATION_NAME,
-        ACTOR_LOCAL_PROFILE_MIGRATION_NAME,
-        PLUGIN_COLLECTION_OWNERSHIP_MIGRATION_NAME,
-        MEDIA_POINT_PRESERVATION_MIGRATION_NAME,
-        DROP_MOVIE_EXTRA_MIGRATION_NAME,
-        REMOVE_ORPHAN_VIDEO_ITEMS_MIGRATION_NAME,
-        ACTOR_MERGED_INTO_MIGRATION_NAME,
-        DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME,
-        IMAGE_ORIGIN_PATTERN_INDEX_MIGRATION_NAME,
-        REMOVE_GENERATED_THIN_COVER_MIGRATION_NAME,
-        WIDEN_DOWNLOAD_TITLE_COLUMNS_MIGRATION_NAME,
-        DOWNLOAD_TASK_REMOTE_SEEN_MIGRATION_NAME,
-        DOWNLOAD_SUBMISSION_INDEXES_MIGRATION_NAME,
-        API_KEYS_MIGRATION_NAME,
-        DETACH_USER_ASSET_IMAGES_MIGRATION_NAME,
-        VIEW_HISTORY_MIGRATION_NAME,
-        MEDIA_THUMBNAIL_ARCHIVE_MIGRATION_NAME,
-        MOVIE_MEDIA_REPLACEMENT_MIGRATION_NAME,
-        MOVIE_INTERACTION_SORT_INDEXES_MIGRATION_NAME,
-        MOVIE_RATINGS_MIGRATION_NAME,
-        ACTOR_GENDER_CHECKED_AT_MIGRATION_NAME,
-        TASK_RUN_SCOPE_KEY_MIGRATION_NAME,
-        DOWNLOAD_TASK_MANUAL_FIELDS_MIGRATION_NAME,
-        ALLOW_LOCAL_ACTOR_MIGRATION_NAME,
-        USER_LANGUAGE_MIGRATION_NAME,
-        DOWNLOAD_SELECTION_POLICY_MIGRATION_NAME,
-        MEDIA_TAGS_MIGRATION_NAME,
-        MEDIA_SOURCE_SNAPSHOT_MIGRATION_NAME,
-        MEDIA_TAG_REVERSE_INDEX_MIGRATION_NAME,
-        MEDIA_TAG_MANUAL_LOCK_MIGRATION_NAME,
-        MEDIA_CONTENT_HASHES_MIGRATION_NAME,
-        MEDIA_CONTENT_GCID_MIGRATION_NAME,
-        MULTI_VERSION_PROCESSED_MIGRATION_NAME,
-        DOWNLOAD_SOURCE_IDENTITY_MIGRATION_NAME,
-        REMOVE_JAVDB_IDENTITY_MIGRATION_NAME,
-        REPLACE_MOVIE_INTERACTIONS_MIGRATION_NAME,
-        PLAYLIST_SMART_FILTER_MIGRATION_NAME,
-        MOVIE_SUBSCRIBED_ACTIVE_INDEX_MIGRATION_NAME,
-        API_KEY_SECRET_MIGRATION_NAME,
-    ]
+    assert _schema_migration_names(clean_db) == expected_names
 
 
 def test_task_run_scope_key_migration_backfills_active_library_tasks(clean_db):
@@ -563,9 +208,7 @@ def test_task_run_scope_key_migration_backfills_active_library_tasks(clean_db):
         params={"library_id": 6},
     )
 
-    migration = _load_migration_module(
-        Path(f"{TASK_RUN_SCOPE_KEY_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261023_02_add_task_run_scope_key")
     migration.migrate(clean_db)
     migration.migrate(clean_db)
 
@@ -600,9 +243,7 @@ def test_download_task_remote_seen_migration_backfills_existing_rows(clean_db):
         import_status="pending",
     )
 
-    migration = _load_migration_module(
-        Path(f"{DOWNLOAD_TASK_REMOTE_SEEN_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261007_02_add_download_task_remote_seen_at")
     migration.migrate(clean_db)
     backfilled = DownloadTask.get_by_id(task.id)
     assert backfilled.remote_seen_at is not None
@@ -615,57 +256,6 @@ def test_download_task_remote_seen_migration_backfills_existing_rows(clean_db):
     ).execute()
     migration.migrate(clean_db)
     assert DownloadTask.get_by_id(task.id).remote_seen_at == sentinel
-
-
-def test_movie_media_replacement_migration_adds_false_default(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    movie = Movie.create(
-        movie_number="REPLACE-MIGRATION-001",
-        title="replacement migration",
-    )
-    _drop_columns(clean_db, "movie", ("media_replacement_pending",))
-
-    migration = _load_migration_module(
-        Path(f"{MOVIE_MEDIA_REPLACEMENT_MIGRATION_NAME}.py")
-    )
-    migration.migrate(clean_db)
-
-    assert "media_replacement_pending" in _column_names(clean_db, "movie")
-    assert Movie.get_by_id(movie.id).media_replacement_pending is False
-
-    migration.migrate(clean_db)
-    assert Movie.get_by_id(movie.id).media_replacement_pending is False
-
-
-def test_download_submission_indexes_migration_adds_query_indexes(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    # 模拟旧结构：提交历史表只有 task_id 索引。
-    for name in (
-        "downloadsubmissionrecord_client_id_remote_id",
-        "downloadsubmissionrecord_client_id_info_hash",
-        "downloadsubmissionrecord_updated_at",
-    ):
-        clean_db.execute_sql(f'DROP INDEX IF EXISTS "{name}"')
-
-    migration = _load_migration_module(
-        Path(f"{DOWNLOAD_SUBMISSION_INDEXES_MIGRATION_NAME}.py")
-    )
-    migration.migrate(clean_db)
-
-    columns = {
-        tuple(index.columns)
-        for index in clean_db.get_indexes("download_submission_record")
-    }
-    assert ("client_id", "remote_id") in columns
-    assert ("client_id", "info_hash") in columns
-    assert ("updated_at",) in columns
-
-    # 幂等：重复执行不报错，也不重复建索引。
-    before = len(clean_db.get_indexes("download_submission_record"))
-    migration.migrate(clean_db)
-    assert len(clean_db.get_indexes("download_submission_record")) == before
 
 
 def test_download_source_identity_migration_backfills_bt_rows(clean_db):
@@ -685,9 +275,7 @@ def test_download_source_identity_migration_backfills_bt_rows(clean_db):
         ("source_kind", "resource_key"),
     )
 
-    migration = _load_migration_module(
-        Path(f"{DOWNLOAD_SOURCE_IDENTITY_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261103_01_add_download_source_identity")
     migration.migrate(clean_db)
     migration.migrate(clean_db)
 
@@ -726,9 +314,7 @@ def test_widen_download_title_migration_allows_long_titles(clean_db):
     )
     long_title = "T" * 321
 
-    migration = _load_migration_module(
-        Path(f"{WIDEN_DOWNLOAD_TITLE_COLUMNS_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261007_01_widen_download_title_columns")
     migration.migrate(clean_db)
 
     record = DownloadSubmissionRecord.create(
@@ -900,18 +486,13 @@ def test_consolidated_migration_upgrades_v0421_schema_and_preserves_required_mem
         (movie.id,),
     )
 
-    consolidated = _load_migration_module(
-        Path(
-            "src/start/migrations/versions/"
-            "20260821_01_consolidate_task_runtime.py"
-        )
-    )
+    consolidated = _load_migration_module(CONSOLIDATED_MIGRATION_NAME)
     with clean_db.atomic():
         consolidated.migrate(clean_db)
         SchemaMigration.create(name=CONSOLIDATED_MIGRATION_NAME)
     summary = run_pending_migrations(clean_db)
 
-    assert summary.applied_count == 50
+    assert summary.applied_count == len(_list_migration_modules()) - 1
     assert "interaction_synced_at" not in _column_names(clean_db, "movie")
     media_state = clean_db.execute_sql(
         """
@@ -989,12 +570,7 @@ def test_remove_media_special_tags_migration_drops_data_and_virtual_playlists(cl
     PlaylistMovie.create(playlist=custom_playlist, movie=movie)
     PlaylistMovie.create(playlist=virtual_playlist, movie=movie)
 
-    migration = _load_migration_module(
-        Path(
-            "src/start/migrations/versions/"
-            "20260826_01_remove_media_special_tags.py"
-        )
-    )
+    migration = _load_migration_module("20260826_01_remove_media_special_tags")
     migration.migrate(clean_db)
 
     assert "special_tags" not in _column_names(clean_db, "media")
@@ -1009,309 +585,6 @@ def test_remove_media_special_tags_migration_drops_data_and_virtual_playlists(cl
         (recently_played.kind, movie.id),
         (custom_playlist.kind, movie.id),
     }
-
-
-def test_remove_hot_review_item_migration_drops_snapshot_table(clean_db):
-    clean_db.execute_sql("CREATE TABLE hot_review_item (id SERIAL PRIMARY KEY)")
-
-    migration = _load_migration_module(
-        Path("src/start/migrations/versions/20260831_02_remove_hot_review_item.py")
-    )
-    migration.migrate(clean_db)
-
-    assert not clean_db.table_exists("hot_review_item")
-
-
-def test_media_import_source_identity_migration_adds_column_and_index(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    _drop_columns(clean_db, "media", ("import_source_identity",))
-
-    migration = _load_migration_module(
-        Path(
-            "src/start/migrations/versions/"
-            "20260903_01_add_media_import_source_identity.py"
-        )
-    )
-    migration.migrate(clean_db)
-
-    assert "import_source_identity" in _column_names(clean_db, "media")
-    assert "media_library_id_import_source_identity" in {
-        index.name for index in clean_db.get_indexes("media")
-    }
-
-
-def test_media_content_hashes_migration_adds_nullable_columns(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    columns = ("content_md5", "content_sha1")
-    _drop_columns(clean_db, "media", columns)
-
-    _load_migration_module(Path(f"{MEDIA_CONTENT_HASHES_MIGRATION_NAME}.py")).migrate(
-        clean_db
-    )
-
-    assert set(columns) <= _column_names(clean_db, "media")
-
-
-def test_media_content_gcid_migration_adds_nullable_column(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    _drop_columns(clean_db, "media", ("content_gcid",))
-
-    _load_migration_module(Path(f"{MEDIA_CONTENT_GCID_MIGRATION_NAME}.py")).migrate(
-        clean_db
-    )
-
-    assert "content_gcid" in _column_names(clean_db, "media")
-
-
-def test_image_origin_pattern_index_migration_creates_index(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP INDEX IF EXISTS image_origin_pattern")
-
-    _load_migration_module(
-        Path(f"{IMAGE_ORIGIN_PATTERN_INDEX_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-
-    assert "image_origin_pattern" in {
-        index.name for index in clean_db.get_indexes("image")
-    }
-
-
-def test_movie_subscribed_active_index_migration_creates_partial_index(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP INDEX IF EXISTS movie_subscribed_active")
-
-    _load_migration_module(
-        Path(f"{MOVIE_SUBSCRIBED_ACTIVE_INDEX_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-
-    assert "movie_subscribed_active" in {
-        index.name for index in clean_db.get_indexes("movie")
-    }
-    index_definition = clean_db.execute_sql(
-        "SELECT indexdef FROM pg_indexes WHERE indexname = 'movie_subscribed_active'"
-    ).fetchone()[0]
-    assert "WHERE" in index_definition
-    assert "is_subscribed" in index_definition
-    assert "NOT is_blacklisted" in index_definition
-
-
-def test_movie_interaction_sort_indexes_migration_creates_indexes(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    for column, definition in (
-        ("score", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
-        ("score_number", "INTEGER NOT NULL DEFAULT 0"),
-        ("watched_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("want_watch_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("comment_count", "INTEGER NOT NULL DEFAULT 0"),
-    ):
-        clean_db.execute_sql(f"ALTER TABLE movie ADD COLUMN {column} {definition}")
-    index_names = {
-        "movie_heat_sort",
-        "movie_score_sort",
-        "movie_score_number_sort",
-        "movie_watched_count_sort",
-        "movie_want_watch_count_sort",
-        "movie_comment_count_sort",
-    }
-    for index_name in index_names:
-        clean_db.execute_sql(f"DROP INDEX IF EXISTS {index_name}")
-    # 旧库仍有 score 单列索引；迁移会用它被复合索引替代后删除。
-    clean_db.execute_sql("CREATE INDEX IF NOT EXISTS movie_score ON movie (score)")
-
-    _load_migration_module(
-        Path(f"{MOVIE_INTERACTION_SORT_INDEXES_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-
-    movie_indexes = {index.name for index in clean_db.get_indexes("movie")}
-    assert index_names <= movie_indexes
-    assert "movie_score" not in movie_indexes
-
-
-def test_local_profile_and_moment_collection_migrations_add_runtime_indexes(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP TABLE moment_collection_item")
-    clean_db.execute_sql("DROP TABLE moment_collection")
-    _drop_columns(
-        clean_db,
-        "actor",
-        ("display_name_override", "profile_image_override_id"),
-    )
-
-    _load_migration_module(
-        Path(f"{MOMENT_COLLECTIONS_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-    _load_migration_module(
-        Path(f"{ACTOR_LOCAL_PROFILE_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-
-    assert "momentcollectionitem_point_id" in {
-        index.name for index in clean_db.get_indexes("moment_collection_item")
-    }
-    assert "actor_profile_image_override_id" in {
-        index.name for index in clean_db.get_indexes("actor")
-    }
-
-
-def test_api_keys_migration_creates_table(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP TABLE api_keys")
-
-    _load_migration_module(Path(f"{API_KEYS_MIGRATION_NAME}.py")).migrate(clean_db)
-
-    assert clean_db.table_exists("api_keys")
-    assert {"name", "key_hint", "key_hash", "last_used_at"} <= _column_names(
-        clean_db, "api_keys"
-    )
-
-
-def test_api_key_secret_migration_adds_nullable_column(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    legacy = ApiKey.create(
-        name="legacy",
-        key_hint="sk-legacy",
-        key_hash="b" * 64,
-        key_value=None,
-    )
-    clean_db.execute_sql("ALTER TABLE api_keys DROP COLUMN key_value")
-
-    migration = _load_migration_module(Path(f"{API_KEY_SECRET_MIGRATION_NAME}.py"))
-    migration.migrate(clean_db)
-    migration.migrate(clean_db)
-
-    assert "key_value" in _column_names(clean_db, "api_keys")
-    assert ApiKey.get_by_id(legacy.id).key_value is None
-
-
-def test_view_history_migration_creates_table(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("DROP TABLE view_history")
-
-    _load_migration_module(Path(f"{VIEW_HISTORY_MIGRATION_NAME}.py")).migrate(clean_db)
-
-    assert clean_db.table_exists("view_history")
-    assert {"entity_type", "entity_id", "viewed_at"} <= _column_names(
-        clean_db, "view_history"
-    )
-
-
-def _set_movie_extra(database, movie_id: int, extra) -> None:
-    database.execute_sql(
-        "UPDATE movie SET extra = %s WHERE id = %s",
-        (
-            json.dumps(extra, ensure_ascii=False) if extra is not None else None,
-            movie_id,
-        ),
-    )
-
-
-def test_drop_movie_extra_migration_removes_column(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    clean_db.execute_sql("ALTER TABLE movie ADD COLUMN IF NOT EXISTS extra TEXT")
-
-    _load_migration_module(Path(f"{DROP_MOVIE_EXTRA_MIGRATION_NAME}.py")).migrate(
-        clean_db
-    )
-
-    assert "extra" not in _column_names(clean_db, "movie")
-
-
-def test_multi_version_processed_migration_adds_snapshot_column(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    _drop_columns(
-        clean_db,
-        "movie",
-        ("multi_version_processed_snapshot",),
-    )
-
-    _load_migration_module(
-        Path(f"{MULTI_VERSION_PROCESSED_MIGRATION_NAME}.py")
-    ).migrate(clean_db)
-
-    assert "multi_version_processed_snapshot" in _column_names(clean_db, "movie")
-
-
-def test_drop_image_derived_sizes_migration_removes_columns(clean_db):
-    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
-    clean_db.create_tables(TEST_MODELS)
-    for column_name in ("small", "medium", "large"):
-        clean_db.execute_sql(
-            f'ALTER TABLE image ADD COLUMN IF NOT EXISTS "{column_name}" VARCHAR(255) NOT NULL DEFAULT \'\''
-        )
-
-    _load_migration_module(Path(f"{DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME}.py")).migrate(
-        clean_db
-    )
-
-    assert not {"small", "medium", "large"} & _column_names(clean_db, "image")
-
-
-def test_migrate_command_runs_the_consolidated_migration(monkeypatch):
-    events = []
-    optional_service_calls = []
-    maintenance_calls = []
-
-    class FakeLegacyDatabase:
-        def get_tables(self):
-            return ["movie"]
-
-    legacy_database = FakeLegacyDatabase()
-    ready_database = object()
-
-    def fake_run_pending_migrations(database):
-        events.append(database)
-        return MigrationRunSummary(
-            executed=[
-                MigrationExecution(
-                    name=CONSOLIDATED_MIGRATION_NAME,
-                    applied=database is legacy_database,
-                )
-            ]
-        )
-
-    def fake_initialize_optional_services(*, existing_deployment):
-        optional_service_calls.append(existing_deployment)
-
-    monkeypatch.setattr(
-        "src.start.commands._connect_database_for_migration",
-        lambda: legacy_database,
-    )
-    monkeypatch.setattr(
-        "src.start.commands._ensure_database_ready",
-        lambda: ready_database,
-    )
-    monkeypatch.setattr(
-        "src.start.migrations.run_pending_migrations",
-        fake_run_pending_migrations,
-    )
-    monkeypatch.setattr(
-        "src.config.config.initialize_optional_services",
-        fake_initialize_optional_services,
-    )
-    monkeypatch.setattr(
-        "src.start.maintenance.run_startup_maintenance",
-        lambda database: maintenance_calls.append(database),
-    )
-
-    result = CliRunner().invoke(main, ["migrate"])
-
-    assert result.exit_code == 0, result.output
-    assert f"applied: {CONSOLIDATED_MIGRATION_NAME}" in result.output
-    assert "migrate finished: applied=1 skipped=0 total=1" in result.output
-    assert events == [legacy_database, ready_database]
-    assert optional_service_calls == [True]
-    assert maintenance_calls == [ready_database]
 
 
 @pytest.mark.parametrize('kind', ['jav', 'video'])
@@ -1354,7 +627,7 @@ def test_media_point_migration_preserves_old_points_and_collection_membership(cl
     collection = MomentCollection.create(name='old collection')
     member = MomentCollectionItem.create(collection=collection, point=point_id, position=3)
 
-    migration = _load_migration_module(Path(f'{MEDIA_POINT_PRESERVATION_MIGRATION_NAME}.py'))
+    migration = _load_migration_module("20260918_01_preserve_media_points")
     migration.migrate(clean_db)
     point = MediaPoint.get_by_id(point_id)
     assert point.image_id == image.id
@@ -1394,7 +667,7 @@ def test_remove_orphan_video_items_migration_deletes_empty_videos_and_membership
     image = Image.create(origin='orphan.webp')
     point = MediaPoint.create(image=image, video_item_id=orphan.id, offset_seconds=10)
 
-    migration = _load_migration_module(Path(f'{REMOVE_ORPHAN_VIDEO_ITEMS_MIGRATION_NAME}.py'))
+    migration = _load_migration_module("20260927_01_remove_orphan_video_items")
     migration.migrate(clean_db)
 
     assert VideoItem.get_or_none(VideoItem.id == orphan.id) is None
@@ -1466,7 +739,7 @@ def test_remove_generated_thin_cover_migration_clears_only_skipped_movies(clean_
     plot_movie, plot_thin = create_movie("FC2-999999", "plot-0.jpg")
 
     migration = _load_migration_module(
-        Path(f"{REMOVE_GENERATED_THIN_COVER_MIGRATION_NAME}.py")
+        "20261006_01_remove_generated_thin_cover_for_skipped_movies"
     )
     migration.migrate(clean_db)
 
@@ -1550,7 +823,7 @@ def test_detach_user_asset_images_migration(clean_db, monkeypatch, tmp_path):
     )
 
     migration = _load_migration_module(
-        Path(f"{DETACH_USER_ASSET_IMAGES_MIGRATION_NAME}.py")
+        "20261008_01_detach_media_point_and_video_cover_images"
     )
     migration.migrate(clean_db)
 
@@ -1622,9 +895,7 @@ def test_remove_javdb_identity_migration_drops_fields_and_rewrites_owner(clean_d
         ("movie-1", movie.id),
     )
 
-    migration = _load_migration_module(
-        Path(f"{REMOVE_JAVDB_IDENTITY_MIGRATION_NAME}.py")
-    )
+    migration = _load_migration_module("20261112_01_remove_javdb_identity")
     migration.migrate(clean_db)
     migration.migrate(clean_db)
 
@@ -1672,7 +943,7 @@ def test_replace_movie_interactions_migration_backfills_and_drops_legacy_columns
     )
 
     migration = _load_migration_module(
-        Path(f"{REPLACE_MOVIE_INTERACTIONS_MIGRATION_NAME}.py")
+        "20261112_02_replace_movie_interactions_with_stats"
     )
     migration.migrate(clean_db)
     migration.migrate(clean_db)

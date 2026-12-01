@@ -3,20 +3,8 @@ from src.plugins import PluginMetadataSource
 from src.service.catalog.plugin_sources import MetadataSourceService
 
 
-def _login(client, username: str) -> str:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": "password123"},
-    )
-    return response.json()["access_token"]
-
-
-def _auth(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
 def test_metadata_sources_expose_actor_movie_capability(
-    client, account_user, monkeypatch
+    client, auth_headers, monkeypatch
 ):
     actor_movie_source = PluginMetadataSource(
         fetch_movie=lambda _number: None,
@@ -31,16 +19,9 @@ def test_metadata_sources_expose_actor_movie_capability(
             ("plain_source", "Plain Source", {}, plain_source),
         ),
     )
-    monkeypatch.setattr(
-        settings.plugins,
-        "enabled",
-        ["actor_source", "plain_source"],
-    )
+    monkeypatch.setattr(settings.plugins, "enabled", ["actor_source", "plain_source"])
 
-    response = client.get(
-        "/system/metadata-sources",
-        headers=_auth(_login(client, account_user.username)),
-    )
+    response = client.get("/system/metadata-sources", headers=auth_headers)
 
     assert response.status_code == 200, response.text
     assert response.json() == [

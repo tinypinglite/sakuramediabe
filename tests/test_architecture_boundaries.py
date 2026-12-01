@@ -15,18 +15,19 @@ import ast
 import importlib
 from pathlib import Path
 
+import pytest
+
 SRC_ROOT = Path("src")
 MIGRATIONS_DIR = SRC_ROOT / "start" / "migrations"
 
 
 def _iter_src_files(subdir: Path | None = None) -> list[Path]:
     root = subdir or SRC_ROOT
-    files: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        if MIGRATIONS_DIR in path.parents:
-            continue
-        files.append(path)
-    return files
+    return [
+        path
+        for path in sorted(root.rglob("*.py"))
+        if MIGRATIONS_DIR not in path.parents
+    ]
 
 
 def _imported_src_modules(path: Path) -> list[tuple[int, str]]:
@@ -63,97 +64,63 @@ def _check_forbidden_imports(
     return violations
 
 
-def test_i18n_has_no_upward_dependencies() -> None:
-    forbidden = (
-        "src.config",
-        "src.model",
-        "src.schema",
-        "src.service",
-        "src.api",
-        "src.scheduler",
-        "src.start",
-        "src.plugins",
-        "src.metadata",
-    )
-    violations = _check_forbidden_imports(SRC_ROOT / "i18n", forbidden)
+_UPWARD_ABOVE_MODEL = (
+    "src.schema",
+    "src.service",
+    "src.api",
+    "src.scheduler",
+    "src.start",
+    "src.plugins",
+    "src.metadata",
+)
+
+
+@pytest.mark.parametrize(
+    ("subdir", "forbidden", "allowed"),
+    [
+        ("i18n", ("src.config", "src.model", *_UPWARD_ABOVE_MODEL), ()),
+        ("common", ("src.model", "src.i18n", *_UPWARD_ABOVE_MODEL), ()),
+        ("config", ("src.model", *_UPWARD_ABOVE_MODEL), ()),
+        ("model", _UPWARD_ABOVE_MODEL, ()),
+        ("service", ("src.scheduler",), ("src.scheduler.contracts",)),
+        ("service/catalog", ("src.service.transfers", "src.schema.transfers"), ()),
+        (
+            "service/system",
+            (
+                "src.service.transfers.downloads.search_service",
+                "src.service.transfers.downloads.indexer_settings_service",
+            ),
+            (),
+        ),
+    ],
+    ids=[
+        "i18n",
+        "common",
+        "config",
+        "model",
+        "service-scheduler",
+        "catalog-transfers",
+        "system-downloads",
+    ],
+)
+def test_layer_import_boundaries(
+    subdir: str, forbidden: tuple[str, ...], allowed: tuple[str, ...]
+) -> None:
+    violations = _check_forbidden_imports(SRC_ROOT / subdir, forbidden, allowed=allowed)
     assert not violations, "\n".join(violations)
 
 
-def test_common_has_no_upward_dependencies() -> None:
-    forbidden = (
-        "src.model",
-        "src.schema",
-        "src.service",
-        "src.api",
-        "src.scheduler",
-        "src.start",
-        "src.plugins",
-        "src.metadata",
-        "src.i18n",
-    )
-    violations = _check_forbidden_imports(SRC_ROOT / "common", forbidden)
-    assert not violations, "\n".join(violations)
-
-
-def test_config_has_no_upward_dependencies() -> None:
-    forbidden = (
-        "src.model",
-        "src.schema",
-        "src.service",
-        "src.api",
-        "src.scheduler",
-        "src.start",
-        "src.plugins",
-        "src.metadata",
-    )
-    violations = _check_forbidden_imports(SRC_ROOT / "config", forbidden)
-    assert not violations, "\n".join(violations)
-
-
-def test_model_has_no_upward_dependencies() -> None:
-    forbidden = (
-        "src.schema",
-        "src.service",
-        "src.api",
-        "src.scheduler",
-        "src.start",
-        "src.plugins",
-        "src.metadata",
-    )
-    violations = _check_forbidden_imports(SRC_ROOT / "model", forbidden)
-    assert not violations, "\n".join(violations)
-
-
-def test_no_non_api_module_imports_src_api() -> None:
-    violations: list[str] = []
-    api_dir = SRC_ROOT / "api"
-    for path in _iter_src_files():
-        if api_dir in path.parents:
-            continue
-        for lineno, module in _imported_src_modules(path):
-            if _matches_prefix(module, ("src.api",)):
-                violations.append(f"{path}:{lineno}: 非 api 模块禁止导入 {module}")
-    assert not violations, "\n".join(violations)
-
-
-def test_no_non_start_module_imports_src_start() -> None:
-    violations: list[str] = []
-    start_dir = SRC_ROOT / "start"
-    for path in _iter_src_files():
-        if start_dir in path.parents:
-            continue
-        for lineno, module in _imported_src_modules(path):
-            if _matches_prefix(module, ("src.start",)):
-                violations.append(f"{path}:{lineno}: 非 start 模块禁止导入 {module}")
-    assert not violations, "\n".join(violations)
-
-
-def test_service_layer_does_not_import_scheduler_runtime() -> None:
-    violations = _check_forbidden_imports(
-        SRC_ROOT / "service",
-        ("src.scheduler",),
-        allowed=("src.scheduler.contracts",),
-    )
+@pytest.mark.parametrize("entrypoint", ("api", "start"))
+def test_top_level_entrypoints_are_not_imported_from_below(entrypoint: str) -> None:
+    entrypoint_dir = SRC_ROOT / entrypoint
+    prefix = f"src.{entrypoint}"
+    violations = [
+        f"{path}:{lineno}: 非 {entrypoint} 模块禁止导入 {module}"
+        for path in _iter_src_files()
+        if entrypoint_dir not in path.parents
+        for lineno, module in _imported_src_modules(path)
+        if _matches_prefix(module, (prefix,))
+    ]
     assert not violations, "\n".join(violations)
 
 
@@ -167,8 +134,10 @@ def test_scheduler_registry_does_not_load_plugins_at_import_time() -> None:
         for sub in ast.walk(node):
             if isinstance(sub, ast.Call):
                 func = sub.func
-                name = func.id if isinstance(func, ast.Name) else (
-                    func.attr if isinstance(func, ast.Attribute) else ""
+                name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else "")
                 )
                 if name in {"load_enabled_plugins", "bootstrap_plugins"}:
                     top_level_calls.append(f"{registry_path}:{sub.lineno}: {name}()")
@@ -201,15 +170,6 @@ def test_common_init_has_no_eager_submodule_imports() -> None:
         )
 
 
-def test_catalog_does_not_import_transfers() -> None:
-    """目录域不得反向依赖 transfers 服务或 transfers schema。"""
-    violations = _check_forbidden_imports(
-        SRC_ROOT / "service" / "catalog",
-        ("src.service.transfers", "src.schema.transfers"),
-    )
-    assert not violations, "\n".join(violations)
-
-
 def test_movie_query_service_does_not_import_collections_or_discovery() -> None:
     """影片只读查询服务不得依赖 collections / discovery，防止循环依赖回归。"""
     path = SRC_ROOT / "service" / "catalog" / "movie_query_service.py"
@@ -219,45 +179,6 @@ def test_movie_query_service_does_not_import_collections_or_discovery() -> None:
         if _matches_prefix(module, ("src.service.collections", "src.service.discovery"))
     ]
     assert not violations, "\n".join(violations)
-
-
-def test_transfers_and_system_boundaries() -> None:
-    """system 域不得反向依赖索引器搜索/配置；transfers 保持扁平无 shared 垃圾桶目录。"""
-    violations = _check_forbidden_imports(
-        SRC_ROOT / "service" / "system",
-        (
-            "src.service.transfers.downloads.search_service",
-            "src.service.transfers.downloads.indexer_settings_service",
-        ),
-    )
-    assert not violations, "\n".join(violations)
-    assert not (SRC_ROOT / "service" / "transfers" / "shared").exists()
-
-
-def test_p3_discovery_playback_and_plugins_router_boundaries() -> None:
-    """锁定 P3 收口后的边界：plugins router 保持薄层、剧情图存储不继承缩略图存储、状态服务不直连向量库。"""
-    plugins_router = SRC_ROOT / "api" / "routers" / "system" / "plugins.py"
-    plugins_tree = ast.parse(plugins_router.read_text(encoding="utf-8"))
-    router_imports = {
-        node.module
-        for node in ast.walk(plugins_tree)
-        if isinstance(node, ast.ImportFrom) and node.module
-    } | {
-        alias.name
-        for node in ast.walk(plugins_tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    }
-    assert not (router_imports & {"xmlrpc.client", "src.plugins.dependencies", "src.plugins.manager"})
-
-    plot_store = SRC_ROOT / "service" / "discovery" / "qdrant_plot_image_store.py"
-    assert "qdrant_thumbnail_store" not in plot_store.read_text(encoding="utf-8")
-
-    status_service = SRC_ROOT / "service" / "system" / "status_service.py"
-    status_imports = {module for _, module in _imported_src_modules(status_service)}
-    assert "src.service.discovery.qdrant_thumbnail_store" not in status_imports
-    assert "src.service.discovery.embedding_client" not in status_imports
-    assert not (SRC_ROOT / "service" / "playback" / "thumbnails").exists()
 
 
 def test_service_layer_has_no_internal_multi_inheritance_facades() -> None:

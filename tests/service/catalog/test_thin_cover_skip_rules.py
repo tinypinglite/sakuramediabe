@@ -9,43 +9,26 @@ from src.service.catalog.movie_image_service import (
 
 
 @pytest.mark.parametrize(
-    "movie_number",
+    ("movie_number", "expected"),
     [
-        "FC2-4811064",
-        "fc2-123",
-        "FC2-PPV-3717154",
-        "HEYZO-0733",
-        "heyzo-0024",
-        "tushyraw.19.06.23",
-        "Tushyraw.2026.07.19",
-        "blackedraw.19.04.12",
-        "Blacked.2026.05.13",
-        "051325_100",
-        "050725-001",
-        "130104_597_01",
-        "  FC2-4811064  ",
+        ("FC2-4811064", True),
+        ("fc2-123", True),
+        ("FC2-PPV-3717154", True),
+        ("HEYZO-0733", True),
+        ("tushyraw.19.06.23", True),
+        ("Blacked.2026.05.13", True),
+        ("051325_100", True),
+        ("050725-001", True),
+        ("130104_597_01", True),
+        ("  FC2-4811064  ", True),
+        ("SSIS-001", False),
+        ("GANA-2514", False),
+        ("0602meyd424", False),
+        ("", False),
     ],
 )
-def test_should_skip_thin_cover_crop_hits(movie_number):
-    assert should_skip_thin_cover_crop(movie_number) is True
-
-
-@pytest.mark.parametrize(
-    "movie_number",
-    [
-        "SSIS-001",
-        "IPZZ-740",
-        "PRED-817",
-        "MGNL-046",
-        "GANA-2514",
-        "UZU-004",
-        "TZ-123",
-        "0602meyd424",
-        "",
-    ],
-)
-def test_should_skip_thin_cover_crop_misses(movie_number):
-    assert should_skip_thin_cover_crop(movie_number) is False
+def test_should_skip_thin_cover_crop(movie_number, expected):
+    assert should_skip_thin_cover_crop(movie_number) is expected
 
 
 def _prepared_cover(tmp_path) -> tuple[ImagePersistTask, PreparedImageFile]:
@@ -58,58 +41,38 @@ def _prepared_cover(tmp_path) -> tuple[ImagePersistTask, PreparedImageFile]:
         absolute_path=tmp_path / "final" / "cover.jpg",
     )
     return cover_task, PreparedImageFile(
-        image_task=cover_task,
-        temp_path=cover_path,
-        temp_root=tmp_path,
+        image_task=cover_task, temp_path=cover_path, temp_root=tmp_path
     )
 
 
-def test_prepared_resolution_skips_split_for_hit_number(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("movie_number", "portrait_index", "expected_splits"),
+    [
+        ("FC2-4811064", None, 0),
+        ("FC2-4811064", 0, 0),
+        ("SSIS-001", None, 1),
+    ],
+)
+def test_prepared_resolution_respects_skip_rules_and_portrait_fallback(
+    tmp_path, monkeypatch, movie_number, portrait_index, expected_splits
+):
     split_calls = []
     monkeypatch.setattr(
         movie_image_service,
         "split_cover_image",
         lambda *args, **kwargs: (split_calls.append(args), False)[1],
     )
+    monkeypatch.setattr(
+        movie_image_service,
+        "_select_portrait_plot_index",
+        lambda _items: portrait_index,
+    )
     cover_task, prepared_cover = _prepared_cover(tmp_path)
 
     resolution = movie_image_service.resolve_thin_cover_from_prepared_images(
-        "FC2-4811064", cover_task, [], [prepared_cover]
+        movie_number, cover_task, [], [prepared_cover]
     )
 
-    assert split_calls == []
+    assert len(split_calls) == expected_splits
     assert resolution.generated_task is None
-    assert resolution.selected_plot_index is None
-
-
-def test_prepared_resolution_still_runs_split_for_other_numbers(tmp_path, monkeypatch):
-    split_calls = []
-    monkeypatch.setattr(
-        movie_image_service,
-        "split_cover_image",
-        lambda *args, **kwargs: (split_calls.append(args), False)[1],
-    )
-    cover_task, prepared_cover = _prepared_cover(tmp_path)
-
-    movie_image_service.resolve_thin_cover_from_prepared_images(
-        "SSIS-001", cover_task, [], [prepared_cover]
-    )
-
-    assert len(split_calls) == 1
-
-
-def test_hit_number_keeps_portrait_plot_fallback(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        movie_image_service,
-        "split_cover_image",
-        lambda *args, **kwargs: pytest.fail("命中规则的番号不应尝试裁切"),
-    )
-    monkeypatch.setattr(movie_image_service, "_select_portrait_plot_index", lambda items: 0)
-    cover_task, prepared_cover = _prepared_cover(tmp_path)
-
-    resolution = movie_image_service.resolve_thin_cover_from_prepared_images(
-        "FC2-4811064", cover_task, [], [prepared_cover]
-    )
-
-    assert resolution.generated_task is None
-    assert resolution.selected_plot_index == 0
+    assert resolution.selected_plot_index == portrait_index

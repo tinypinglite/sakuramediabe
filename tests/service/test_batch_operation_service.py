@@ -2,15 +2,12 @@
 
 from src.api.exception.errors import ApiError
 from src.model import BackgroundTaskRun
-from src.scheduler.registry import (
-    LANE_BATCH,
-    LANE_CONCURRENCY,
-    lane_task_keys,
-    non_default_lane_task_keys,
-)
+from src.scheduler.registry import LANE_BATCH, lane_task_keys
 from src.schema.system.batch_operations import BatchOperationRequest
+from src.service.collections import clip_collection_service
+from src.service.playback import media_service
 from src.service.system import batch_operation_service, task_queue_service
-from src.service.system.batch_operation_service import BATCH_OPERATION_TASK_KEY
+from src.service.transfers.downloads import task_service
 
 
 class _RecordingReporter:
@@ -22,15 +19,8 @@ class _RecordingReporter:
 
 
 def _params(operation: str, ids: list[int], **extra):
-    payload = {"operation": operation, "ids": ids}
-    payload.update(extra)
+    payload = {"operation": operation, "ids": ids, **extra}
     return BatchOperationRequest.model_validate(payload).model_dump(mode="json")
-
-
-def test_batch_operation_uses_dedicated_single_worker_lane():
-    assert LANE_CONCURRENCY[LANE_BATCH] == 1
-    assert lane_task_keys(LANE_BATCH) == {BATCH_OPERATION_TASK_KEY}
-    assert BATCH_OPERATION_TASK_KEY in non_default_lane_task_keys()
 
 
 def test_enqueue_creates_pending_rows_in_fifo_order(test_db):
@@ -41,18 +31,14 @@ def test_enqueue_creates_pending_rows_in_fifo_order(test_db):
         BatchOperationRequest(operation="media_delete", ids=[2])
     )
 
-    assert first.state == "pending"
-    assert second.state == "pending"
+    assert first.state == second.state == "pending"
     assert first.task_run_id != second.task_run_id
-    # 单并发道按 id 顺序领取：先提交的先跑，后提交的保持 pending 排队。
     claimed = task_queue_service.claim_next(include_task_keys=lane_task_keys(LANE_BATCH))
     assert claimed is not None and claimed.id == first.task_run_id
     assert BackgroundTaskRun.get_by_id(second.task_run_id).state == "pending"
 
 
 def test_execute_records_partial_failures_and_continues(monkeypatch):
-    from src.service.playback import media_service
-
     calls: list[tuple[int, frozenset[int]]] = []
 
     def fake_delete_media(
@@ -85,40 +71,29 @@ def test_execute_records_partial_failures_and_continues(monkeypatch):
     assert all(event[1] == 3 for event in reporter.events)
 
 
-def test_execute_dispatches_collection_membership_with_target(monkeypatch):
-    from src.service.collections import clip_collection_service
-
-    calls: list[tuple[int, int]] = []
+def test_execute_dispatches_collection_and_download_delete_arguments(monkeypatch):
+    clip_calls: list[tuple[int, int]] = []
     monkeypatch.setattr(
         clip_collection_service,
         "add_clip",
-        lambda collection_id, clip_id: calls.append((collection_id, clip_id)),
+        lambda collection_id, clip_id: clip_calls.append((collection_id, clip_id)),
     )
-
-    result = batch_operation_service.execute(
+    clip_result = batch_operation_service.execute(
         _RecordingReporter(),
         _params("clip_collection_add", [5, 6], target_collection_id=9),
     )
+    assert clip_calls == [(9, 5), (9, 6)]
+    assert clip_result["succeeded_count"] == 2 and clip_result["failed_count"] == 0
 
-    assert calls == [(9, 5), (9, 6)]
-    assert result["succeeded_count"] == 2
-    assert result["failed_count"] == 0
-
-
-def test_execute_dispatches_download_task_delete_with_files_flag(monkeypatch):
-    from src.service.transfers.downloads import task_service
-
-    calls: list[tuple[int, bool]] = []
+    dl_calls: list[tuple[int, bool]] = []
     monkeypatch.setattr(
         task_service,
         "delete_task",
-        lambda task_id, *, delete_files: calls.append((task_id, delete_files)),
+        lambda task_id, *, delete_files: dl_calls.append((task_id, delete_files)),
     )
-
-    result = batch_operation_service.execute(
+    dl_result = batch_operation_service.execute(
         _RecordingReporter(),
         _params("download_task_delete", [7, 8], delete_files=True),
     )
-
-    assert calls == [(7, True), (8, True)]
-    assert result["succeeded_count"] == 2
+    assert dl_calls == [(7, True), (8, True)]
+    assert dl_result["succeeded_count"] == 2

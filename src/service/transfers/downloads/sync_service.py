@@ -263,7 +263,3 @@ def enqueue_auto_imports() -> dict[str, int]:
                 exc.details,
             )
     return {"queued_count": queued_count, "recovered_count": recovered_count}
-
-
-def recover_orphaned_imports_only() -> dict[str, int]:
-    return {"recovered_count": import_task_service.recover_interrupted_downloads()}

@@ -10,25 +10,6 @@ from src.model import (
 )
 
 
-def _login(client, username: str) -> str:
-    response = client.post(
-        "/auth/tokens",
-        json={"username": username, "password": "password123"},
-    )
-    return response.json()["access_token"]
-
-
-def _auth_headers(client, account_user) -> dict[str, str]:
-    return {"Authorization": f"Bearer {_login(client, account_user.username)}"}
-
-
-def _create_movie(movie_number: str) -> Movie:
-    return Movie.create(
-        movie_number=movie_number,
-        title=f"title-{movie_number}",
-    )
-
-
 def _record(client, headers, entity_type: str, entity_id: int):
     return client.post(
         "/view-history",
@@ -37,52 +18,45 @@ def _record(client, headers, entity_type: str, entity_id: int):
     )
 
 
-def test_view_history_records_and_lists_movies_and_actors(client, account_user):
-    headers = _auth_headers(client, account_user)
-    movie = _create_movie("VH-001")
+def test_view_history_records_dedupes_lists_and_validates(client, auth_headers):
+    movie = Movie.create(movie_number="VH-001", title="title-VH-001")
     actor = Actor.create(name="view actress", gender=0)
     MovieActor.create(movie=movie, actor=actor)
 
-    assert _record(client, headers, "movie", movie.id).status_code == 204
-    assert _record(client, headers, "actor", actor.id).status_code == 204
+    assert _record(client, auth_headers, "movie", movie.id).status_code == 204
+    assert _record(client, auth_headers, "actor", actor.id).status_code == 204
 
-    response = client.get("/view-history", headers=headers)
-    assert response.status_code == 200
-    items = response.json()["items"]
+    items = client.get("/view-history", headers=auth_headers).json()["items"]
     assert [item["entity_type"] for item in items] == ["actor", "movie"]
-    actor_resource = items[0]["actor"]
-    assert actor_resource["id"] == actor.id
-    assert actor_resource["display_name"] == "view actress"
-    assert actor_resource["movie_count"] == 1
-    assert actor_resource["is_subscribed"] is False
+    assert items[0]["actor"] == {
+        **items[0]["actor"],
+        "id": actor.id,
+        "display_name": "view actress",
+        "movie_count": 1,
+        "is_subscribed": False,
+    }
     assert items[0]["movie"] is None
-    movie_resource = items[1]["movie"]
-    assert movie_resource["id"] == movie.id
-    assert movie_resource["movie_number"] == "VH-001"
-    assert movie_resource["title"] == "title-VH-001"
-    assert movie_resource["can_play"] is False
-    assert movie_resource["media_items"] == []
+    assert items[1]["movie"] == {
+        **items[1]["movie"],
+        "id": movie.id,
+        "movie_number": "VH-001",
+        "title": "title-VH-001",
+        "can_play": False,
+        "media_items": [],
+    }
     assert items[1]["actor"] is None
 
-    assert client.get("/view-history?limit=0", headers=headers).status_code == 422
-
-
-def test_view_history_dedupes_and_refreshes_last_viewed_at(client, account_user):
-    headers = _auth_headers(client, account_user)
-    movie = _create_movie("VH-002")
-    actor = Actor.create(name="second actress", gender=0)
-
-    assert _record(client, headers, "movie", movie.id).status_code == 204
-    assert _record(client, headers, "actor", actor.id).status_code == 204
-    assert _record(client, headers, "movie", movie.id).status_code == 204
-
+    # 重复记录刷新时间戳并去重。
+    assert _record(client, auth_headers, "movie", movie.id).status_code == 204
     assert ViewHistory.select().count() == 2
-    items = client.get("/view-history", headers=headers).json()["items"]
-    assert [item["entity_type"] for item in items] == ["movie", "actor"]
+    reordered = client.get("/view-history", headers=auth_headers).json()["items"]
+    assert [item["entity_type"] for item in reordered] == ["movie", "actor"]
+
+    assert client.get("/view-history?limit=0", headers=auth_headers).status_code == 422
+    assert _record(client, auth_headers, "video", 1).status_code == 422
 
 
-def test_view_history_prunes_to_max_entries(client, account_user):
-    headers = _auth_headers(client, account_user)
+def test_view_history_prunes_to_max_entries_and_filters_deleted(client, auth_headers):
     now = utc_now_for_db()
     ViewHistory.insert_many(
         [
@@ -95,71 +69,44 @@ def test_view_history_prunes_to_max_entries(client, account_user):
         ]
     ).execute()
 
-    movie = _create_movie("VH-PRUNE")
-    assert _record(client, headers, "movie", movie.id).status_code == 204
-
+    movie = Movie.create(movie_number="VH-PRUNE", title="VH-PRUNE")
+    assert _record(client, auth_headers, "movie", movie.id).status_code == 204
     assert ViewHistory.select().count() == VIEW_HISTORY_MAX_ENTRIES
-    assert (
-        ViewHistory.select()
-        .where(ViewHistory.entity_id == movie.id)
-        .exists()
-    )
-
-
-def test_view_history_filters_deleted_entities(client, account_user):
-    headers = _auth_headers(client, account_user)
-    movie = _create_movie("VH-GONE")
-    assert _record(client, headers, "movie", movie.id).status_code == 204
+    assert ViewHistory.select().where(ViewHistory.entity_id == movie.id).exists()
 
     movie.delete_instance()
-
-    response = client.get("/view-history", headers=headers)
-    assert response.status_code == 200
-    assert response.json()["items"] == []
+    assert client.get("/view-history", headers=auth_headers).json()["items"] == []
 
 
-def test_view_history_resolves_merged_actor_to_canonical(client, account_user):
-    headers = _auth_headers(client, account_user)
+def test_view_history_resolves_and_dedupes_merged_actors(client, auth_headers):
     target = Actor.create(name="canonical", gender=0)
-    source = Actor.create(name="merged", gender=0)
+    source_only = Actor.create(name="merged-only", gender=0)
+    source_dup = Actor.create(name="merged-dup", gender=0)
 
-    assert _record(client, headers, "actor", source.id).status_code == 204
-    merged = client.post(
-        f"/actors/{target.id}/merge",
-        headers=headers,
-        json={"source_actor_ids": [source.id]},
+    assert _record(client, auth_headers, "actor", source_only.id).status_code == 204
+    assert (
+        client.post(
+            f"/actors/{target.id}/merge",
+            headers=auth_headers,
+            json={"source_actor_ids": [source_only.id]},
+        ).status_code
+        == 200
     )
-    assert merged.status_code == 200
-
-    items = client.get("/view-history", headers=headers).json()["items"]
+    items = client.get("/view-history", headers=auth_headers).json()["items"]
     assert len(items) == 1
     assert items[0]["actor"]["id"] == target.id
     assert items[0]["actor"]["display_name"] == "canonical"
 
-
-def test_view_history_dedupes_merged_actor_entries(client, account_user):
-    headers = _auth_headers(client, account_user)
-    target = Actor.create(name="canonical", gender=0)
-    source = Actor.create(name="merged", gender=0)
-
-    assert _record(client, headers, "actor", source.id).status_code == 204
-    assert _record(client, headers, "actor", target.id).status_code == 204
-    merged = client.post(
-        f"/actors/{target.id}/merge",
-        headers=headers,
-        json={"source_actor_ids": [source.id]},
+    # 同时看过被合并演员与目标演员时合并去重。
+    assert _record(client, auth_headers, "actor", source_dup.id).status_code == 204
+    assert _record(client, auth_headers, "actor", target.id).status_code == 204
+    assert (
+        client.post(
+            f"/actors/{target.id}/merge",
+            headers=auth_headers,
+            json={"source_actor_ids": [source_dup.id]},
+        ).status_code
+        == 200
     )
-    assert merged.status_code == 200
-
-    items = client.get("/view-history", headers=headers).json()["items"]
-    assert [item["actor"]["id"] for item in items] == [target.id]
-
-
-def test_view_history_rejects_unknown_entity_type(client, account_user):
-    headers = _auth_headers(client, account_user)
-    response = client.post(
-        "/view-history",
-        headers=headers,
-        json={"entity_type": "video", "entity_id": 1},
-    )
-    assert response.status_code == 422
+    deduped = client.get("/view-history", headers=auth_headers).json()["items"]
+    assert [item["actor"]["id"] for item in deduped] == [target.id]

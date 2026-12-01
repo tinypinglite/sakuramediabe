@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -8,53 +9,124 @@ from src.common.media_import_status import (
     IMPORT_STATUS_PENDING,
     IMPORT_STATUS_SKIPPED,
 )
+from src.i18n.locale import LanguageState, reset_language_state, set_language_state
 from src.model import (
     BackgroundTaskRun,
     DownloadClient,
     DownloadTask,
     MediaLibrary,
+    SystemNotification,
 )
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
     ProviderUnavailableError,
 )
-from src.schema.transfers.media_import import ImportRequest, ImportResult
+from src.schema.transfers.media_import import (
+    ImportMetadataSearchResponse,
+    ImportRequest,
+    ImportResult,
+)
 from src.service.system import task_queue_service
 from src.service.transfers.imports import task_service as import_task_service
 
 
-def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkeypatch):
-    library = MediaLibrary.create(
-        name="library", provider_key="test", provider_config={}
-    )
-    client = DownloadClient.create(name="client", library=library, provider_config={})
+@contextmanager
+def _language(locale: str):
+    token = set_language_state(LanguageState(header_language=locale))
+    try:
+        yield
+    finally:
+        reset_language_state(token)
+
+
+def _make_download_task(
+    *,
+    library: MediaLibrary | None = None,
+    client: DownloadClient | None = None,
+    movie: str = "TEST-001",
+    remote_id: str = "remote-1",
+    import_status: str = "running",
+    source_ref: dict | None = None,
+) -> tuple[MediaLibrary, DownloadClient, DownloadTask]:
+    if library is None:
+        library = MediaLibrary.create(
+            name=f"lib-{remote_id}", provider_key="test", provider_config={}
+        )
+    if client is None:
+        client = DownloadClient.create(
+            name=f"client-{remote_id}", library=library, provider_config={}
+        )
     task = DownloadTask.create(
         client=client,
-        name="TEST-001",
-        movie="TEST-001",
-        remote_id="partial-failure",
+        name=movie,
+        movie=movie,
+        remote_id=remote_id,
         state="completed",
-        completed_source_ref={"source": "TEST-001"},
-        import_status="running",
+        completed_source_ref=source_ref or {"source": movie},
+        import_status=import_status,
     )
-    notices = []
+    return library, client, task
+
+
+def _failure_item(library_id: int, item_id: str = "failure-1", **overrides) -> dict:
+    item = {
+        "id": item_id,
+        "path": "release/no-number.mp4",
+        "name": "no-number.mp4",
+        "relative_path": "release/no-number.mp4",
+        "size_bytes": 100,
+        "is_video": True,
+        "reason": "movie_number_not_found",
+        "detail": "无法从文件名识别番号",
+        "kind": "file",
+        "source_ref": {"file": "opaque-file-ref"},
+        "library_id": library_id,
+        "media_kind": "jav",
+        "source_disposition": "keep",
+        "state": "pending",
+        "retry_task_run_id": None,
+        "resolved_movie_id": None,
+        "resolved_media_id": None,
+        "last_retry_error": None,
+    }
+    item.update(overrides)
+    return item
+
+
+@pytest.mark.parametrize(
+    ("import_result", "expected_status", "expect_notice"),
+    [
+        (
+            ImportResult(
+                imported_count=1,
+                failed_count=1,
+                new_playable_movies=[{"movie_id": 1, "movie_number": "TEST-001"}],
+            ),
+            "failed",
+            True,
+        ),
+        (ImportResult(imported_count=0, skipped_count=2, failed_count=0), IMPORT_STATUS_SKIPPED, False),
+        (ImportResult(imported_count=1, failed_count=0), IMPORT_STATUS_COMPLETED, False),
+    ],
+)
+def test_execute_single_updates_download_status_and_notifies(
+    test_db, monkeypatch, import_result, expected_status, expect_notice
+):
+    library, _, task = _make_download_task()
+    task_run = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="import",
+        trigger_type="internal",
+        state="running",
+    )
     monkeypatch.setattr(
         "src.service.transfers.imports.import_service.MediaImportService.import_from_source",
-        lambda *_a, **_k: ImportResult(
-            imported_count=1,
-            failed_count=1,
-            new_playable_movies=[{"movie_id": 1, "movie_number": "TEST-001"}],
-        ),
+        lambda *_a, **_k: import_result,
     )
-    monkeypatch.setattr(
-        "src.service.transfers.imports.task_service.create_new_media_reminder",
-        lambda **kwargs: notices.append(kwargs),
-    )
-    reporter = SimpleNamespace(progress_callback=None, task_run_id=42)
 
     summary = import_task_service.execute(
-        reporter,
+        SimpleNamespace(progress_callback=None, task_run_id=task_run.id),
         {
             "media_kind": "jav",
             "library_id": library.id,
@@ -63,107 +135,50 @@ def test_partial_failure_marks_download_failed_and_notifies_once(test_db, monkey
         },
     )
 
-    assert summary["failed_count"] == 1
-    assert DownloadTask.get_by_id(task.id).import_status == "failed"
-    assert notices[0]["related_task_run_id"] == 42
+    assert summary["failed_count"] == import_result.failed_count
+    assert summary["skipped_count"] == import_result.skipped_count
+    assert DownloadTask.get_by_id(task.id).import_status == expected_status
+    notices = list(SystemNotification.select())
+    assert len(notices) == (1 if expect_notice else 0)
+    if expect_notice:
+        assert notices[0].related_task_run_id == task_run.id
 
 
-def test_only_skipped_files_marks_download_skipped(monkeypatch):
-    statuses = []
-    monkeypatch.setattr(
-        import_task_service,
-        "_set_download_status",
-        lambda task_id, status: statuses.append((task_id, status)),
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.MediaImportService.import_from_source",
-        lambda *_a, **_k: ImportResult(
-            imported_count=0, skipped_count=2, failed_count=0
-        ),
-    )
-    reporter = SimpleNamespace(progress_callback=None, task_run_id=43)
-
-    summary = import_task_service.execute(
-        reporter,
-        {
-            "media_kind": "jav",
-            "library_id": 1,
-            "source_ref": {"source": "only-skipped"},
-            "download_task_id": 7,
-        },
-    )
-
-    assert summary["skipped_count"] == 2
-    assert statuses == [(7, IMPORT_STATUS_SKIPPED)]
-
-
-def test_successful_import_keeps_download_task(test_db, monkeypatch):
-    library = MediaLibrary.create(
-        name="library", provider_key="test", provider_config={}
-    )
+@pytest.mark.parametrize("has_new_movies", [False, True])
+def test_execute_batch_isolates_failures_tracks_progress_and_dedupes_notice(
+    test_db, monkeypatch, has_new_movies
+):
+    library = MediaLibrary.create(name="batch", provider_key="test", provider_config={})
     client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        name="TEST-002",
-        movie="TEST-002",
-        remote_id="remote-task-2",
-        state="completed",
-        completed_source_ref={"source": "TEST-002"},
-        import_status="running",
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.MediaImportService.import_from_source",
-        lambda *_a, **_k: ImportResult(imported_count=1, failed_count=0),
-    )
-
-    import_task_service.execute(
-        SimpleNamespace(progress_callback=None, task_run_id=44),
-        {
-            "media_kind": "jav",
-            "library_id": library.id,
-            "source_ref": {"source": "TEST-002"},
-            "download_task_id": task.id,
-        },
-    )
-
-    # 导入成功只写导入状态；远端任务记录与文件由用户自行管理，宿主不再自动删除。
-    assert DownloadTask.get_by_id(task.id).import_status == IMPORT_STATUS_COMPLETED
-
-
-def test_batch_progress_counts_download_tasks_and_continues_after_failure(test_db, monkeypatch):
-    library = MediaLibrary.create(
-        name="library", provider_key="test", provider_config={}
-    )
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    failed_task = DownloadTask.create(
-        client=client,
-        name="TEST-003",
-        movie="TEST-003",
-        remote_id="remote-task-3",
-        state="completed",
-        completed_source_ref={"source": "TEST-003"},
-        import_status="pending",
-    )
-    successful_task = DownloadTask.create(
-        client=client,
-        name="TEST-004",
-        movie="TEST-004",
-        remote_id="remote-task-4",
-        state="completed",
-        completed_source_ref={"source": "TEST-004"},
-        import_status="pending",
+    tasks = [
+        _make_download_task(
+            library=library,
+            client=client,
+            movie=f"TEST-00{idx}",
+            remote_id=f"batch-{idx}",
+            import_status="pending",
+            source_ref={"id": idx},
+        )[2]
+        for idx in (1, 2, 3)
+    ]
+    task_run = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="batch",
+        trigger_type="internal",
+        state="running",
     )
     progress = []
-    reporter = SimpleNamespace(
-        task_run_id=45,
-        progress_callback=None,
-        emit=lambda **payload: progress.append(payload),
-    )
 
     def import_source(_self, source_ref, *_args, **_kwargs):
-        if source_ref["source"] == "TEST-003":
+        idx = source_ref["id"]
+        if idx == 2:
             raise RuntimeError("one_task_failed")
-        return ImportResult(imported_count=1)
+        movies = (
+            [{"movie_number": "TEST-001"}, {"movie_number": f"TEST-{idx + 1:03d}"}]
+            if has_new_movies
+            else []
+        )
+        return ImportResult(imported_count=2 if has_new_movies else 1, new_playable_movies=movies)
 
     monkeypatch.setattr(
         "src.service.transfers.imports.import_service.MediaImportService.import_from_source",
@@ -171,115 +186,72 @@ def test_batch_progress_counts_download_tasks_and_continues_after_failure(test_d
     )
 
     summary = import_task_service.execute(
-        reporter,
+        SimpleNamespace(
+            task_run_id=task_run.id,
+            progress_callback=None,
+            emit=lambda **payload: progress.append(payload),
+        ),
         {
+            "library_id": library.id,
             "download_tasks": [
                 {
-                    "download_task_id": failed_task.id,
+                    "download_task_id": t.id,
                     "media_kind": "jav",
                     "library_id": library.id,
-                    "source_ref": {"source": "TEST-003"},
+                    "source_ref": t.completed_source_ref,
                     "source_disposition": "keep",
-                },
-                {
-                    "download_task_id": successful_task.id,
-                    "media_kind": "jav",
-                    "library_id": library.id,
-                    "source_ref": {"source": "TEST-004"},
-                    "source_disposition": "keep",
-                },
-            ]
+                }
+                for t in tasks
+            ],
         },
     )
 
-    assert [item["current"] for item in progress] == [0, 1, 2]
-    assert progress[-1]["text"] == "已处理下载任务 2/2"
-    assert summary["download_task_count"] == 2
-    assert summary["processed_download_task_count"] == 2
-    assert summary["failed_download_task_count"] == 1
-    assert DownloadTask.get_by_id(failed_task.id).import_status == "failed"
-    assert DownloadTask.get_by_id(successful_task.id).import_status == IMPORT_STATUS_COMPLETED
-
-
-@pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("has_new_movies", [False, True])
-def test_import_notification_reports_unique_movie_count(monkeypatch, batch, has_new_movies):
-    notices = []
-    statuses = []
-
-    def import_source(_self, source_ref, *_args, **_kwargs):
-        task_id = source_ref["id"]
-        if task_id == 2:
-            raise RuntimeError("one_task_failed")
-        return ImportResult(
-            imported_count=2 if has_new_movies else 0,
-            new_playable_movies=(
-                [
-                    {"movie_number": "TEST-001"},
-                    {"movie_number": f"TEST-{task_id + 1:03d}"},
-                ]
-                if has_new_movies else []
-            ),
-        )
-
-    monkeypatch.setattr(
-        "src.service.transfers.imports.import_service.MediaImportService.import_from_source",
-        import_source,
-    )
-    monkeypatch.setattr(
-        import_task_service, "_set_download_status",
-        lambda task_id, status: statuses.append((task_id, status)),
-    )
-    monkeypatch.setattr(
-        "src.service.transfers.imports.task_service.notifications.create_notification_once",
-        lambda draft: notices.append(draft),
-    )
-    items = [
-        {
-            "download_task_id": task_id,
-            "media_kind": "jav",
-            "library_id": 1,
-            "source_ref": {"id": task_id},
-        }
-        for task_id in (1, 2, 3)
+    assert [item["current"] for item in progress] == [0, 1, 2, 3]
+    assert (summary["download_task_count"], summary["processed_download_task_count"], summary["failed_download_task_count"]) == (3, 3, 1)
+    assert [DownloadTask.get_by_id(t.id).import_status for t in tasks] == [
+        IMPORT_STATUS_COMPLETED,
+        "failed",
+        IMPORT_STATUS_COMPLETED,
     ]
-    reporter = SimpleNamespace(
-        task_run_id=46, progress_callback=None, emit=lambda **_kwargs: None,
-    )
-
-    summary = import_task_service.execute(
-        reporter, {"download_tasks": items, "library_id": 1} if batch else items[0],
-    )
-
-    if batch:
-        assert summary["processed_download_task_count"] == 3
-        assert summary["failed_download_task_count"] == 1
-        assert (2, "failed") in statuses
+    notices = list(SystemNotification.select())
     if has_new_movies:
-        assert len(notices) == 1
-        assert notices[0].content == f"新增了 {3 if batch else 2} 个影片"
-        assert notices[0].related_task_run_id == 46
+        assert len(notices) == 1 and "3" in notices[0].content
+        assert notices[0].related_task_run_id == task_run.id
     else:
         assert notices == []
 
 
-def test_recover_interrupted_downloads_only_resets_running_imports_of_failed_runs(test_db):
+def test_new_media_reminder_reads_id_key_and_follows_language(test_db):
+    with _language("en"):
+        english = import_task_service.create_new_media_reminder(
+            movie_items=[{"id": 42, "movie_number": "ABC-002", "title": "demo"}]
+        )
+    assert english is not None
+    assert (english.related_resource_type, english.related_resource_id) == ("movie", 42)
+    assert english.title == "New movies are ready to play"
+    assert english.content == "1 new movie added"
+
+
+def test_recover_interrupted_downloads_resets_running_downloads_and_interrupted_retries(
+    test_db,
+):
     library = MediaLibrary.create(name="recovery", provider_key="test", provider_config={})
     client = DownloadClient.create(name="client", library=library, provider_config={})
     expected = {}
-    for index, (task_key, run_state, import_status) in enumerate([
-        ("library_import", "failed", "running"),
-        ("library_import", "failed", "completed"),
-        ("library_import", "failed", "failed"),
-        ("library_import", "failed", "skipped"),
-        ("library_import", "running", "running"),
-        ("library_import", "pending", "running"),
-        ("library_import", "completed", "running"),
-        ("other_task", "failed", "running"),
-    ]):
+    for index, (task_key, run_state, import_status) in enumerate(
+        [
+            ("library_import", "failed", "running"),
+            ("library_import", "failed", "completed"),
+            ("library_import", "failed", "failed"),
+            ("library_import", "failed", "skipped"),
+            ("library_import", "running", "running"),
+            ("library_import", "pending", "running"),
+            ("library_import", "completed", "running"),
+            ("other_task", "failed", "running"),
+        ]
+    ):
         run = BackgroundTaskRun.create(
-            task_key=task_key, task_name="import", trigger_type="internal", state=run_state,
-            params={"_staged_receipts": {"old-operation": {"receipt": {}, "committed": False}}},
+            task_key=task_key, task_name="import", trigger_type="internal", state=run_state
         )
         task = DownloadTask.create(
             client=client, name=str(index), remote_id=str(index), movie="TEST-001",
@@ -287,92 +259,73 @@ def test_recover_interrupted_downloads_only_resets_running_imports_of_failed_run
         )
         expected[task.id] = "pending" if index == 0 else import_status
 
+    # 同时验证仅恢复因重启中断的失败项重试，不动仍在排队的重试项。
+    failed_item_1 = _failure_item(library.id, "failure-1")
+    failed_item_2 = _failure_item(library.id, "failure-2")
+    parent_run = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="import",
+        trigger_type="manual",
+        state="failed",
+        result_summary={"failed_files": [failed_item_1, failed_item_2]},
+    )
+    interrupted_retry = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="retry",
+        trigger_type="manual",
+        state="failed",
+        error_message="任务执行进程重启，执行已中断",
+        params={"mode": "retry_failed_file", "original_task_run_id": parent_run.id, "failure_item_id": "failure-1"},
+    )
+    active_retry = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="retry",
+        trigger_type="manual",
+        state="pending",
+        params={"mode": "retry_failed_file", "original_task_run_id": parent_run.id, "failure_item_id": "failure-2"},
+    )
+    failed_item_1.update({"state": "queued", "retry_task_run_id": interrupted_retry.id})
+    failed_item_2.update({"state": "queued", "retry_task_run_id": active_retry.id})
+    parent_run.result_summary = {"failed_files": [failed_item_1, failed_item_2]}
+    parent_run.save(only=[BackgroundTaskRun.result_summary])
+
     assert import_task_service.recover_interrupted_downloads() == 1
     assert {task.id: task.import_status for task in DownloadTask.select()} == expected
+    restored = {
+        c["id"]: c for c in BackgroundTaskRun.get_by_id(parent_run.id).result_summary["failed_files"]
+    }
+    assert restored["failure-1"]["state"] == "pending"
+    assert restored["failure-1"]["last_retry_error"] == "任务执行进程重启，执行已中断"
+    assert restored["failure-2"]["state"] == "queued"
     assert import_task_service.recover_interrupted_downloads() == 0
 
 
-def test_enqueue_queues_multiple_imports_for_same_library(test_db):
-    library = MediaLibrary.create(
-        name="queue", provider_key="test", provider_config={}
+def test_enqueue_queues_same_library_and_rejects_busy_download_task(test_db):
+    library, _, task = _make_download_task(
+        remote_id="busy-import",
+        import_status=IMPORT_STATUS_PENDING,
+        source_ref={"version": 1, "kind": "cloud115_dir", "cid": "1"},
     )
+    dl_req = ImportRequest(media_kind="jav", library_id=library.id, source_ref=task.completed_source_ref)
     first = import_task_service.enqueue(
-        ImportRequest(
-            media_kind="video",
-            library_id=library.id,
-            source_ref={"kind": "manual_source", "relative_path": "a.mp4"},
-        )
+        dl_req, download_task_id=task.id, allowed_download_statuses={IMPORT_STATUS_PENDING}
     )
     second = import_task_service.enqueue(
-        ImportRequest(
-            media_kind="video",
-            library_id=library.id,
-            source_ref={"kind": "manual_source", "relative_path": "b.mp4"},
-        )
+        ImportRequest(media_kind="video", library_id=library.id, source_ref={"relative_path": "b.mp4"})
     )
 
-    assert first.state == "pending"
-    assert second.state == "pending"
-    runs = list(
-        BackgroundTaskRun.select()
-        .where(BackgroundTaskRun.scope_key == f"library_import:{library.id}")
-        .order_by(BackgroundTaskRun.id.asc())
-    )
-    assert [run.id for run in runs] == [first.task_run_id, second.task_run_id]
-
-    claimed = task_queue_service.claim_next(
-        include_task_keys={import_task_service.IMPORT_TASK_KEY}
-    )
+    assert first.state == second.state == "pending"
+    claimed = task_queue_service.claim_next(include_task_keys={import_task_service.IMPORT_TASK_KEY})
     assert claimed is not None and claimed.id == first.task_run_id
-    # 同库第二个任务保持排队，等第一个完成后才会被领取。
-    assert (
-        task_queue_service.claim_next(include_task_keys={import_task_service.IMPORT_TASK_KEY})
-        is None
-    )
+    assert task_queue_service.claim_next(include_task_keys={import_task_service.IMPORT_TASK_KEY}) is None
 
-
-def test_enqueue_rejects_download_task_already_importing(test_db):
-    library = MediaLibrary.create(
-        name="busy", provider_key="test", provider_config={}
-    )
-    client = DownloadClient.create(name="client", library=library, provider_config={})
-    task = DownloadTask.create(
-        client=client,
-        name="TEST-001",
-        movie="TEST-001",
-        remote_id="busy-import",
-        state="completed",
-        completed_source_ref={"version": 1, "kind": "cloud115_dir", "cid": "1"},
-        import_status=IMPORT_STATUS_PENDING,
-    )
-    request = ImportRequest(
-        media_kind="jav",
-        library_id=library.id,
-        source_ref=task.completed_source_ref,
-    )
-    import_task_service.enqueue(
-        request,
-        download_task_id=task.id,
-        allowed_download_statuses={IMPORT_STATUS_PENDING},
-    )
-
-    # 未经接口层预检直接重复入队：事务内锁行读到的状态已变成 running，必须拒绝。
     with pytest.raises(ApiError) as caught:
         import_task_service.enqueue(
-            request,
-            download_task_id=task.id,
-            allowed_download_statuses={IMPORT_STATUS_PENDING},
+            dl_req, download_task_id=task.id, allowed_download_statuses={IMPORT_STATUS_PENDING}
         )
-
     assert caught.value.status_code == 409
     assert caught.value.code == "download_task_import_conflict"
     assert DownloadTask.get_by_id(task.id).import_status == "running"
-    assert (
-        BackgroundTaskRun.select()
-        .where(BackgroundTaskRun.task_key == import_task_service.IMPORT_TASK_KEY)
-        .count()
-        == 1
-    )
 
 
 class _OverlapStorage:
@@ -386,133 +339,117 @@ class _OverlapStorage:
         )
 
 
-def _enqueue_library(name: str) -> MediaLibrary:
-    return MediaLibrary.create(name=name, provider_key="test", provider_config={})
-
-
-def test_enqueue_rejects_overlapping_import_source_before_creating_task(
-    test_db, monkeypatch
+@pytest.mark.parametrize(("mode", "with_download_task"), [("overlap", False), ("overlap", True), ("build_error", False)])
+def test_enqueue_validation_rejections_leave_no_task_run(
+    test_db, monkeypatch, mode, with_download_task
 ):
-    library = _enqueue_library("overlap")
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _OverlapStorage()
-    )
-
-    with pytest.raises(ApiError) as caught:
-        import_task_service.enqueue(
-            ImportRequest(
-                media_kind="video",
-                library_id=library.id,
-                source_ref={"kind": "manual_source", "relative_path": "media"},
-            )
-        )
-
-    assert caught.value.status_code == 422
-    assert caught.value.code == "provider_invalid_config"
-    assert BackgroundTaskRun.select().count() == 0
-
-
-def test_enqueue_validation_failure_does_not_touch_download_task(
-    test_db, monkeypatch
-):
-    library = _enqueue_library("overlap-download")
-    client = DownloadClient.create(
-        name="client", library=library, provider_config={}
-    )
-    task = DownloadTask.create(
-        client=client,
-        name="TEST-001",
-        movie="TEST-001",
-        remote_id="overlap-download",
-        state="completed",
-        completed_source_ref={"kind": "manual_source", "relative_path": "media"},
-        import_status=IMPORT_STATUS_PENDING,
-    )
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: _OverlapStorage()
-    )
-
-    with pytest.raises(ApiError) as caught:
-        import_task_service.enqueue(
-            ImportRequest(
-                media_kind="jav",
-                library_id=library.id,
-                source_ref=task.completed_source_ref,
-            ),
-            download_task_id=task.id,
-            allowed_download_statuses={IMPORT_STATUS_PENDING},
-        )
-
-    assert caught.value.code == "provider_invalid_config"
-    assert DownloadTask.get_by_id(task.id).import_status == IMPORT_STATUS_PENDING
-    assert BackgroundTaskRun.select().count() == 0
-
-
-def test_enqueue_skips_validation_for_provider_without_capability(
-    test_db, monkeypatch
-):
-    library = _enqueue_library("no-validation")
-    monkeypatch.setattr(
-        MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: SimpleNamespace()
-    )
-
-    response = import_task_service.enqueue(
-        ImportRequest(
-            media_kind="video",
-            library_id=library.id,
-            source_ref={"kind": "manual_source", "relative_path": "video.mp4"},
-        )
-    )
-
-    assert response.state == "pending"
-    assert BackgroundTaskRun.select().count() == 1
-
-
-def test_enqueue_keeps_legacy_behavior_when_provider_not_installed(
-    test_db, monkeypatch
-):
-    library = _enqueue_library("missing-provider")
-
-    def unavailable(_handle):
-        raise ProviderUnavailableError("test")
-
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
-
-    response = import_task_service.enqueue(
-        ImportRequest(
-            media_kind="video",
-            library_id=library.id,
-            source_ref={"kind": "manual_source", "relative_path": "video.mp4"},
-        )
-    )
-
-    assert response.state == "pending"
-    assert BackgroundTaskRun.select().count() == 1
-
-
-def test_enqueue_maps_provider_build_failure_to_api_error(test_db, monkeypatch):
-    library = _enqueue_library("bad-provider")
-
-    def invalid_config(_handle):
+    def factory(_handle):
+        if mode == "overlap":
+            return _OverlapStorage()
         raise ProviderOperationError(
-            provider_key="test",
-            operation="build_storage",
-            code="invalid_config",
-            safe_message="配置无效",
-            retryable=False,
+            provider_key="test", operation="build_storage", code="invalid_config",
+            safe_message="配置无效", retryable=False,
         )
 
-    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", invalid_config)
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", factory)
+    source_ref = {"kind": "manual_source", "relative_path": "media"}
+    if with_download_task:
+        library, _, task = _make_download_task(
+            remote_id="overlap-dl", import_status=IMPORT_STATUS_PENDING, source_ref=source_ref
+        )
+        kwargs = {"download_task_id": task.id, "allowed_download_statuses": {IMPORT_STATUS_PENDING}}
+        media_kind = "jav"
+    else:
+        library = MediaLibrary.create(name=f"reject-{mode}", provider_key="test", provider_config={})
+        task, kwargs, media_kind = None, {}, "video"
 
     with pytest.raises(ApiError) as caught:
         import_task_service.enqueue(
-            ImportRequest(
-                media_kind="video",
-                library_id=library.id,
-                source_ref={"kind": "manual_source", "relative_path": "video.mp4"},
-            )
+            ImportRequest(media_kind=media_kind, library_id=library.id, source_ref=source_ref),
+            **kwargs,
         )
-
-    assert caught.value.status_code == 422
-    assert caught.value.code == "provider_invalid_config"
+    assert caught.value.status_code == 422 and caught.value.code == "provider_invalid_config"
     assert BackgroundTaskRun.select().count() == 0
+    if task is not None:
+        assert DownloadTask.get_by_id(task.id).import_status == IMPORT_STATUS_PENDING
+
+
+@pytest.mark.parametrize("mode", ["no_capability", "provider_unavailable"])
+def test_enqueue_allows_provider_without_validation_or_uninstalled(test_db, monkeypatch, mode):
+    library = MediaLibrary.create(name=f"allow-{mode}", provider_key="test", provider_config={})
+    if mode == "no_capability":
+        monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", lambda _handle: SimpleNamespace())
+    else:
+        def unavailable(_handle):
+            raise ProviderUnavailableError("test")
+
+        monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "storage_for", unavailable)
+
+    response = import_task_service.enqueue(
+        ImportRequest(media_kind="video", library_id=library.id, source_ref={"relative_path": "video.mp4"})
+    )
+    assert response.state == "pending" and BackgroundTaskRun.select().count() == 1
+
+
+def test_failed_items_list_search_and_retry_execution(test_db, monkeypatch):
+    library = MediaLibrary.create(name="failed-items", provider_key="test", provider_config={})
+    searchable = _failure_item(library.id, "failure-1")
+    skipped = _failure_item(library.id, "failure-2", reason="file_too_small", kind="skipped")
+    task = BackgroundTaskRun.create(
+        task_key=import_task_service.IMPORT_TASK_KEY,
+        task_name="JAV媒体库导入",
+        trigger_type="manual",
+        state="failed",
+        result_summary={"failed_files": [searchable, skipped]},
+    )
+
+    resources = import_task_service.list_failed_items(task.id)
+    assert [r.id for r in resources] == ["failure-1", "failure-2"]
+    assert [r.can_manual_search for r in resources] == [True, False]
+    assert "source_ref" not in resources[0].model_dump()
+
+    with pytest.raises(ApiError) as exc_info:
+        import_task_service.search_failed_item(task.id, "failure-2", "ABC-001")
+    assert exc_info.value.code == "failed_item_search_unavailable"
+
+    expected_search = ImportMetadataSearchResponse(movie_number="ABC-001")
+    seen_numbers = []
+    monkeypatch.setattr(
+        "src.service.transfers.imports.metadata_search_service.search_by_number",
+        lambda num: (seen_numbers.append(num) or expected_search),
+    )
+    assert import_task_service.search_failed_item(task.id, "failure-1", "ABC-001") is expected_search
+    assert seen_numbers == ["ABC-001"]
+
+    retry_calls = []
+
+    def retry_failed_file(_service, failure_item, candidate_id, *, operation_key):
+        retry_calls.append((failure_item, candidate_id, operation_key))
+        return {
+            "imported_count": 1, "skipped_count": 0, "failed_count": 0,
+            "new_playable_movies": [], "created_video_ids": [33], "movie_id": 11, "media_id": 22,
+        }
+
+    monkeypatch.setattr(
+        "src.service.transfers.imports.import_service.MediaImportService.retry_failed_file",
+        retry_failed_file,
+    )
+    monkeypatch.setattr(
+        "src.service.catalog.plugin_sources.MetadataSourceService.is_plugin_enabled",
+        lambda _plugin_id: True,
+    )
+
+    accepted = import_task_service.enqueue_failed_item_retry(task.id, "failure-1", "plugin:demo:ABC-001")
+    retry_run = BackgroundTaskRun.get_by_id(accepted.task_run_id)
+    assert retry_run.params["mode"] == "retry_failed_file"
+    assert retry_run.params["failure_item"]["source_ref"] == {"file": "opaque-file-ref"}
+    assert BackgroundTaskRun.get_by_id(task.id).result_summary["failed_files"][0]["state"] == "queued"
+
+    result = import_task_service.execute(
+        SimpleNamespace(task_run_id=retry_run.id, emit=lambda **_kwargs: None),
+        retry_run.params,
+    )
+    assert result["movie_id"] == 11 and len(retry_calls) == 1
+    assert retry_calls[0][2].startswith(f"task:{retry_run.id}:")
+    resolved = BackgroundTaskRun.get_by_id(task.id).result_summary["failed_files"][0]
+    assert (resolved["state"], resolved["resolved_movie_id"], resolved["resolved_media_id"]) == ("resolved", 11, 22)

@@ -1,14 +1,10 @@
 import json
-import logging
-import sys
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import click
 from loguru import logger
 
-import src.common.logging as app_logging
 from src.common.logging import configure_logging
 from src.config.config import settings
 from src.model import init_database
@@ -21,43 +17,6 @@ from src.service.system import (
     plugin_admin_service,
 )
 from src.start.initdb import create_tables
-
-
-@contextmanager
-def _suppress_logs_for_json_output(enabled: bool):
-    if not enabled:
-        yield
-        return
-
-    previous_disable_level = logging.root.manager.disable
-    root_logger = logging.getLogger()
-    removed_sink_ids: list[int] = []
-    for sink_id in (app_logging._LOGURU_STDERR_SINK_ID, 0):
-        if sink_id is None or sink_id in removed_sink_ids:
-            continue
-        try:
-            logger.remove(sink_id)
-        except ValueError:
-            continue
-        removed_sink_ids.append(sink_id)
-
-    for handler in list(root_logger.handlers):
-        root_logger.removeHandler(handler)
-        try:
-            handler.close()
-        except Exception:
-            pass
-    root_logger.addHandler(logging.StreamHandler(sys.__stderr__))
-
-    # 结构化输出模式下临时关闭日志，保证 stdout 只包含 JSON 载荷。
-    logging.disable(logging.CRITICAL)
-    try:
-        yield
-    finally:
-        logging.disable(previous_disable_level)
-        if removed_sink_ids:
-            app_logging._LOGURU_STDERR_SINK_ID = None
-            app_logging._DEFAULT_LOGURU_SINK_REMOVED = True
 
 
 @click.group()
@@ -94,48 +53,6 @@ def _merge_migration_summaries(*summaries):
             if previous is None or (execution.applied and not previous.applied):
                 merged[execution.name] = execution
     return MigrationRunSummary(executed=list(merged.values()))
-
-
-def _echo_json(payload: dict) -> None:
-    click.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
-
-
-def _fail_command(*, output_json: bool, message: str, error: dict | None = None) -> None:
-    normalized_message = str(message).strip()
-    if output_json:
-        payload = {
-            "ok": False,
-            "message": normalized_message,
-        }
-        if error is not None:
-            payload["error"] = error
-        _echo_json(payload)
-        raise click.exceptions.Exit(1)
-    raise click.ClickException(normalized_message)
-
-
-def _emit_command_success(
-    *,
-    output_json: bool,
-    payload: dict,
-    summary_title: str,
-    inline_fields: list[tuple[str, object]] | None = None,
-    multiline_fields: list[tuple[str, object]] | None = None,
-) -> None:
-    if output_json:
-        _echo_json(payload)
-        return
-
-    header = summary_title
-    normalized_inline_fields = inline_fields or []
-    if normalized_inline_fields:
-        inline_text = " ".join(f"{key}={value}" for key, value in normalized_inline_fields)
-        header = f"{summary_title} {inline_text}"
-
-    text_lines = [header]
-    for key, value in multiline_fields or []:
-        text_lines.append(f"{key}={value}")
-    click.echo("\n".join(text_lines))
 
 
 @main.command()
@@ -522,11 +439,6 @@ def plugins_clear_field_owners(plugin_id: str, fields: tuple[str, ...], entity: 
         click.echo(f"已解除插件 {plugin_id} 对字段 {', '.join(fields)} 的接管，共 {affected} 行")
     else:
         click.echo(f"已解除插件 {plugin_id} 的全部字段接管，共 {affected} 行")
-
-
-# ---------------------------------------------------------------------------
-# 非 APS 命令（保持不变）
-# ---------------------------------------------------------------------------
 
 
 @main.command(name="reset-account")

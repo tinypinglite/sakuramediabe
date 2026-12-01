@@ -5,11 +5,7 @@ from contextlib import contextmanager
 
 from src.i18n.catalog import CATALOG_DIR
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
-from src.i18n.playlist_names import (
-    localize_system_playlist_description,
-    localize_system_playlist_name,
-    system_playlist_reserved_names,
-)
+from src.i18n.playlist_names import system_playlist_reserved_names
 from src.model import (
     FAVORITES_PLAYLIST_DESCRIPTION,
     FAVORITES_PLAYLIST_NAME,
@@ -37,66 +33,6 @@ def _load_catalog(filename: str) -> dict:
     return json.loads((CATALOG_DIR / filename).read_text(encoding="utf-8"))
 
 
-def test_system_playlist_name_follows_request_language():
-    with _language("en"):
-        assert (
-            localize_system_playlist_name(PLAYLIST_KIND_FAVORITES, FAVORITES_PLAYLIST_NAME)
-            == "Favorites"
-        )
-        assert (
-            localize_system_playlist_name(
-                PLAYLIST_KIND_RECENTLY_PLAYED,
-                RECENTLY_PLAYED_PLAYLIST_NAME,
-            )
-            == "Recently Played"
-        )
-
-    with _language("zh-CN"):
-        assert (
-            localize_system_playlist_name(PLAYLIST_KIND_FAVORITES, FAVORITES_PLAYLIST_NAME)
-            == FAVORITES_PLAYLIST_NAME
-        )
-        assert (
-            localize_system_playlist_name(
-                PLAYLIST_KIND_RECENTLY_PLAYED,
-                RECENTLY_PLAYED_PLAYLIST_NAME,
-            )
-            == RECENTLY_PLAYED_PLAYLIST_NAME
-        )
-
-
-def test_system_playlist_description_follows_request_language():
-    with _language("en"):
-        assert (
-            localize_system_playlist_description(
-                PLAYLIST_KIND_FAVORITES,
-                FAVORITES_PLAYLIST_DESCRIPTION,
-            )
-            == "Movies you have favorited manually"
-        )
-
-    with _language("zh-CN"):
-        assert (
-            localize_system_playlist_description(
-                PLAYLIST_KIND_RECENTLY_PLAYED,
-                RECENTLY_PLAYED_PLAYLIST_DESCRIPTION,
-            )
-            == RECENTLY_PLAYED_PLAYLIST_DESCRIPTION
-        )
-
-
-def test_custom_playlist_name_is_never_translated():
-    with _language("en"):
-        assert (
-            localize_system_playlist_name(PLAYLIST_KIND_CUSTOM, "我的片单")
-            == "我的片单"
-        )
-        assert (
-            localize_system_playlist_description(PLAYLIST_KIND_CUSTOM, "自建列表")
-            == "自建列表"
-        )
-
-
 def test_chinese_catalog_matches_database_names():
     zh = _load_catalog("zh-CN.json")
 
@@ -119,31 +55,44 @@ def test_reserved_names_cover_every_language():
 
 
 def test_playlist_resource_localizes_system_playlist_only(test_db):
-    system_playlist = Playlist.create(
+    favorites = Playlist.create(
         kind=PLAYLIST_KIND_FAVORITES,
         name=FAVORITES_PLAYLIST_NAME,
         description=FAVORITES_PLAYLIST_DESCRIPTION,
     )
-    custom_playlist = Playlist.create(
+    recently_played = Playlist.create(
+        kind=PLAYLIST_KIND_RECENTLY_PLAYED,
+        name=RECENTLY_PLAYED_PLAYLIST_NAME,
+        description=RECENTLY_PLAYED_PLAYLIST_DESCRIPTION,
+    )
+    custom = Playlist.create(
         kind=PLAYLIST_KIND_CUSTOM,
         name="我的片单",
         description="自建列表",
     )
 
     with _language("en"):
-        resource = PlaylistResource.from_playlist(system_playlist, movie_count=3)
+        resource = PlaylistResource.from_playlist(favorites, movie_count=3)
         assert resource.name == "Favorites"
         assert resource.description == "Movies you have favorited manually"
         assert resource.movie_count == 3
 
-        custom_resource = PlaylistResource.from_playlist(custom_playlist)
+        recent_resource = PlaylistResource.from_playlist(recently_played)
+        assert recent_resource.name == "Recently Played"
+
+        custom_resource = PlaylistResource.from_playlist(custom)
         assert custom_resource.name == "我的片单"
         assert custom_resource.description == "自建列表"
 
-        summary = PlaylistSummaryResource.from_playlist(system_playlist)
+        summary = PlaylistSummaryResource.from_playlist(favorites)
         assert summary.name == "Favorites"
         assert summary.is_system is True
 
-        custom_summary = PlaylistSummaryResource.from_playlist(custom_playlist)
+        custom_summary = PlaylistSummaryResource.from_playlist(custom)
         assert custom_summary.name == "我的片单"
         assert custom_summary.is_system is False
+
+    with _language("zh-CN"):
+        zh_resource = PlaylistResource.from_playlist(favorites)
+        assert zh_resource.name == FAVORITES_PLAYLIST_NAME
+        assert zh_resource.description == FAVORITES_PLAYLIST_DESCRIPTION

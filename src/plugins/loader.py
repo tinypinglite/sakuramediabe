@@ -366,9 +366,7 @@ def _load_plugin_dir(
             register_version=registration.version,
             manifest_version=manifest.version,
         )
-    # Legacy packages exist in both forms: some retain their v4 registration,
-    # while the official plugins import the host's current constant at
-    # runtime.  The manifest remains the pre-import compatibility boundary.
+    # manifest 是导入前的兼容边界；register() 可声明与 manifest 或宿主一致的版本。
     supported_registration_versions = {
         manifest.host_api_version,
         HOST_API_VERSION,

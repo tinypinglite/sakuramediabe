@@ -449,9 +449,7 @@ def _execute_single(
 
     request = ImportRequest.model_validate(params)
     download_task_id = params.get("download_task_id")
-    task_run_id = getattr(reporter, "task_run_id", None)
-    if not isinstance(task_run_id, int):
-        raise TypeError("import_task_run_id_missing")
+    task_run_id = reporter.task_run_id
     target_movie_number = params.get("target_movie_number")
     logger.info(
         "Library import item started download_task_id={} library_id={} media_kind={}",

@@ -189,6 +189,10 @@ class PluginTestService:
                 ),
             )
 
+    @staticmethod
+    def _find_extension(registration: PluginRegistration, key: str):
+        return next(ext for ext in registration.extensions if ext.key == key)
+
     @classmethod
     def _test_stats(
         cls,
@@ -196,19 +200,9 @@ class PluginTestService:
         *,
         movie_number: str,
     ) -> PluginTestResultResource:
-        extension = next(
-            (
-                extension
-                for extension in registration.extensions
-                if extension.key == STATS_SOURCE_EXTENSION_KEY
-            ),
-            None,
-        )
-        if extension is None:
-            raise PluginTestCapabilityUnsupported("插件未声明互动数能力")
         source = validate_stats_extension(
             plugin_id=registration.plugin_id,
-            extension=extension,
+            extension=cls._find_extension(registration, STATS_SOURCE_EXTENSION_KEY),
         )
         result = source.fetch_stats(movie_number)
         if result is None:
@@ -239,19 +233,9 @@ class PluginTestService:
         *,
         movie_number: str,
     ) -> PluginTestResultResource:
-        extension = next(
-            (
-                extension
-                for extension in registration.extensions
-                if extension.key == REVIEWS_EXTENSION_KEY
-            ),
-            None,
-        )
-        if extension is None:
-            raise PluginTestCapabilityUnsupported("插件未声明评论能力")
         source = validate_reviews_extension(
             plugin_id=registration.plugin_id,
-            extension=extension,
+            extension=cls._find_extension(registration, REVIEWS_EXTENSION_KEY),
         )
         result = source.fetch_reviews(movie_number, 1, 5, "recently")
         if result is None:
