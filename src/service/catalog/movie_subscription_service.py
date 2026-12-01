@@ -51,19 +51,6 @@ class SubscriptionSearchError(RuntimeError):
         self.consumes_budget = consumes_budget
 
 
-# 只保存订阅搜索真正需要的状态，不复用通用任务台账。
-SUBSCRIPTION_SEARCH_STATE_FIELDS = (
-    Movie.subscription_search_state,
-    Movie.subscription_search_attempt_count,
-    Movie.subscription_search_retry_round,
-    Movie.subscription_search_last_attempted_at,
-    Movie.subscription_search_last_succeeded_at,
-    Movie.subscription_search_next_retry_at,
-    Movie.subscription_search_error_code,
-    Movie.subscription_search_last_error,
-    Movie.subscription_search_last_error_at,
-)
-
 SUBSCRIPTION_SKIP_MOVIE_NOT_FOUND = "movie_not_found"
 SUBSCRIPTION_SKIP_HAS_MEDIA = "has_media"
 
@@ -78,6 +65,7 @@ def _clear_blacklist_before_subscription(movie_ids: list[int]) -> None:
         movie_ids,
         {"is_blacklisted": False},
     )
+
 
 SUBSCRIPTION_SORT_EXPRESSIONS = {
     MovieSubscriptionSort.SUBSCRIBED_AT_DESC: (Movie.subscribed_at, "desc"),
@@ -111,24 +99,6 @@ def reset_search_state_updates() -> dict:
         "subscription_search_last_error": None,
         "subscription_search_last_error_at": None,
     }
-
-
-def reset_movie_search_state(movie: Movie) -> None:
-    movie.subscription_search_state = STATE_PENDING
-    movie.subscription_search_attempt_count = 0
-    movie.subscription_search_retry_round = (
-        movie.subscription_search_retry_round or 0
-    ) + 1
-    movie.subscription_search_last_attempted_at = None
-    movie.subscription_search_last_succeeded_at = None
-    movie.subscription_search_next_retry_at = None
-    movie.subscription_search_error_code = None
-    movie.subscription_search_last_error = None
-    movie.subscription_search_last_error_at = None
-
-
-def stale_attempt_limit() -> int:
-    return settings.downloads.subscription_search_stale_attempt_limit
 
 
 def is_fresh_movie(movie: Movie, *, now: datetime) -> bool:
@@ -180,7 +150,7 @@ def mark_search_failed(movie: Movie, error: SubscriptionSearchError) -> str:
     state = STATE_FAILED_RETRYABLE
     if error.consumes_budget and not is_fresh_movie(movie, now=now):
         attempt_count += 1
-        if attempt_count >= stale_attempt_limit():
+        if attempt_count >= settings.downloads.subscription_search_stale_attempt_limit:
             state = STATE_EXHAUSTED
     Movie.update(
         subscription_search_state=state,
@@ -233,24 +203,17 @@ def _require_movie(movie_number: str) -> Movie:
 
 def set_subscription(movie_number: str, subscribed: bool) -> None:
     movie = _require_movie(movie_number)
-    was_subscribed = bool(movie.is_subscribed)
-    movie.is_subscribed = subscribed
+    updates: dict = {"is_subscribed": subscribed}
     if subscribed:
-        if not was_subscribed or movie.subscribed_at is None:
-            movie.subscribed_at = utc_now_for_db()
-            reset_movie_search_state(movie)
+        if not movie.is_subscribed or movie.subscribed_at is None:
+            updates["subscribed_at"] = utc_now_for_db()
+            updates.update(reset_search_state_updates())
     else:
-        movie.subscribed_at = None
+        updates["subscribed_at"] = None
     with get_database().atomic():
         if subscribed and movie.is_blacklisted:
             _clear_blacklist_before_subscription([movie.id])
-        movie.save(
-            only=[
-                Movie.is_subscribed,
-                Movie.subscribed_at,
-                *SUBSCRIPTION_SEARCH_STATE_FIELDS,
-            ]
-        )
+        Movie.update(**updates).where(Movie.id == movie.id).execute()
 
 
 def unsubscribe_movie(movie_number: str) -> None:
@@ -413,17 +376,6 @@ def _status_expression():
     )
 
 
-def _base_query(*selections):
-    return Movie.select(*selections).where(Movie.is_subscribed == True)
-
-
-def _resolve_sort(sort: MovieSubscriptionSort) -> list:
-    sort_field, direction = SUBSCRIPTION_SORT_EXPRESSIONS[sort]
-    return build_ordered_expressions(
-        sort_field, direction, nullable=True, tie_breaker=Movie.id
-    )
-
-
 def list_subscriptions(
     *,
     page: int = 1,
@@ -435,7 +387,7 @@ def list_subscriptions(
     validate_page(page, page_size, error_code="invalid_movie_subscription_filter")
     now = utc_now_for_db()
     status_expression = _status_expression()
-    query = _base_query(Movie.id, status_expression.alias("status"))
+    query = Movie.select().where(Movie.is_subscribed == True)
     if status != MovieSubscriptionStatus.ALL:
         query = query.where(status_expression == status.value)
 
@@ -445,17 +397,18 @@ def list_subscriptions(
         query = query.where((Movie.movie_number**keyword) | (Movie.title**keyword))
 
     total = query.count()
-    rows = list(
-        query.order_by(*_resolve_sort(sort))
+    sort_field, direction = SUBSCRIPTION_SORT_EXPRESSIONS[sort]
+    order_by = build_ordered_expressions(
+        sort_field, direction, nullable=True, tie_breaker=Movie.id
+    )
+    movies = list(
+        query.select(Movie, status_expression.alias("subscription_status"))
+        .order_by(*order_by)
         .offset((page - 1) * page_size)
         .limit(page_size)
-        .tuples()
     )
-    status_by_movie_id = {row[0]: row[1] for row in rows}
     return PageResponse[MovieSubscriptionListItemResource](
-        items=_build_items(
-            [row[0] for row in rows], status_by_movie_id=status_by_movie_id, now=now
-        ),
+        items=_build_items(movies, now=now),
         page=page,
         page_size=page_size,
         total=total,
@@ -465,7 +418,8 @@ def list_subscriptions(
 def count_by_status() -> MovieSubscriptionStatusCountsResource:
     status_expression = _status_expression()
     rows = (
-        _base_query(status_expression.alias("status"), fn.COUNT(Movie.id))
+        Movie.select(status_expression.alias("status"), fn.COUNT(Movie.id))
+        .where(Movie.is_subscribed == True)
         .group_by(status_expression)
         .tuples()
     )
@@ -481,35 +435,23 @@ def count_by_status() -> MovieSubscriptionStatusCountsResource:
 
 
 def get_subscription(movie_id: int) -> MovieSubscriptionListItemResource | None:
-    status_expression = _status_expression()
-    rows = list(
-        _base_query(Movie.id, status_expression.alias("status"))
-        .where(Movie.id == movie_id)
-        .limit(1)
-        .tuples()
+    movie = (
+        Movie.select(Movie, _status_expression().alias("subscription_status"))
+        .where(Movie.is_subscribed == True, Movie.id == movie_id)
+        .first()
     )
-    if not rows:
+    if movie is None:
         return None
-    movie_id, status = rows[0]
-    return _build_items(
-        [movie_id], status_by_movie_id={movie_id: status}, now=utc_now_for_db()
-    )[0]
+    return _build_items([movie], now=utc_now_for_db())[0]
 
 
 def _build_items(
-    movie_ids: list[int],
+    ordered_movies: list[Movie],
     *,
-    status_by_movie_id: dict[int, str],
-    now,
+    now: datetime,
 ) -> list[MovieSubscriptionListItemResource]:
-    if not movie_ids:
+    if not ordered_movies:
         return []
-    movies = {
-        movie.id: movie for movie in Movie.select().where(Movie.id.in_(movie_ids))
-    }
-    ordered_movies = [
-        movies[movie_id] for movie_id in movie_ids if movie_id in movies
-    ]
     image_ids = {
         image_id
         for movie in ordered_movies
@@ -533,7 +475,7 @@ def _build_items(
         DownloadTask.state == "failed",
     )
     import_status_by_movie = _latest_import_status(movie_numbers)
-    attempt_limit = stale_attempt_limit()
+    attempt_limit = settings.downloads.subscription_search_stale_attempt_limit
     return [
         MovieSubscriptionListItemResource(
             movie_id=movie.id,
@@ -543,7 +485,7 @@ def _build_items(
             thin_cover_image=cover_images.get(movie.thin_cover_image_id),
             release_date=movie.release_date,
             subscribed_at=movie.subscribed_at,
-            status=status_by_movie_id[movie.id],
+            status=movie.subscription_status,
             is_fresh=is_fresh_movie(movie, now=now),
             attempt_count=movie.subscription_search_attempt_count,
             attempt_limit=attempt_limit,

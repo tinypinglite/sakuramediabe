@@ -197,8 +197,6 @@ class QdrantDenseVectorStore:
         client = self._conn.get_client()
         if self._has_collection():
             self._validate_collection(vector_size)
-            # 历史部署可能没设线程/阈值参数，走升级路径把配置对齐到当前期望值。
-            self._apply_runtime_config()
             return
         client.create_collection(
             collection_name=self.collection_name,
@@ -244,60 +242,6 @@ class QdrantDenseVectorStore:
             raise ValueError(
                 f"Qdrant collection `{self.collection_name}` vector dtype mismatch: "
                 f"expected=float16, actual={actual_dtype}"
-            )
-
-    def _apply_runtime_config(self) -> None:
-        """把现有集合的 optimizer / hnsw 关键参数对齐到当前期望值（仅影响未来 rebuild）。"""
-        client = self._conn.get_client()
-        try:
-            info = client.get_collection(self.collection_name)
-        except Exception as exc:
-            logger.warning(
-                "Skip qdrant runtime config diff collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
-            return
-
-        config = getattr(info, "config", None)
-        optimizer_cfg = getattr(config, "optimizer_config", None)
-        hnsw_cfg = getattr(config, "hnsw_config", None)
-
-        optimizers_patch: dict[str, Any] = {}
-        if optimizer_cfg is not None:
-            if getattr(optimizer_cfg, "max_optimization_threads", None) != self.MAX_OPTIMIZATION_THREADS:
-                optimizers_patch["max_optimization_threads"] = self.MAX_OPTIMIZATION_THREADS
-            if getattr(optimizer_cfg, "indexing_threshold", None) != self.INDEXING_THRESHOLD:
-                optimizers_patch["indexing_threshold"] = self.INDEXING_THRESHOLD
-
-        hnsw_patch: dict[str, Any] = {}
-        if (
-            hnsw_cfg is not None
-            and getattr(hnsw_cfg, "max_indexing_threads", None) != self.HNSW_MAX_INDEXING_THREADS
-        ):
-            hnsw_patch["max_indexing_threads"] = self.HNSW_MAX_INDEXING_THREADS
-
-        if not optimizers_patch and not hnsw_patch:
-            return
-
-        logger.info(
-            "Upgrading qdrant collection config collection={} optimizers_patch={} hnsw_patch={}",
-            self.collection_name,
-            optimizers_patch,
-            hnsw_patch,
-        )
-        kwargs: dict[str, Any] = {"collection_name": self.collection_name}
-        if optimizers_patch:
-            kwargs["optimizers_config"] = models.OptimizersConfigDiff(**optimizers_patch)
-        if hnsw_patch:
-            kwargs["hnsw_config"] = models.HnswConfigDiff(**hnsw_patch)
-        try:
-            client.update_collection(**kwargs)
-        except Exception as exc:
-            logger.warning(
-                "Qdrant collection config upgrade failed collection={} detail={}",
-                self.collection_name,
-                exc,
             )
 
     @staticmethod
@@ -437,8 +381,6 @@ class QdrantDenseVectorStore:
         if offset < 0:
             raise ValueError("offset must be non-negative")
         try:
-            if not self._has_collection():
-                return []
             result = self._conn.get_client().query_points(
                 collection_name=self.collection_name,
                 query=prepare_vector(query_vector),

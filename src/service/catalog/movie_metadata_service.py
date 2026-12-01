@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +12,6 @@ from peewee import IntegrityError
 
 from src.common import normalize_movie_number
 from src.common.errors import ApiError, ImageDownloadError
-from src.common.media_paths import movie_asset_relative_dir, normalize_asset_dir_name
 from src.common.runtime_time import utc_now_for_db
 from src.metadata.errors import MetadataNotFoundError
 from src.model import (
@@ -39,8 +38,8 @@ from src.service.catalog.actor_resolution_service import ActorLookupIndex
 from src.service.catalog.movie_image_service import (
     ImagePersistTask,
     MovieImageService,
-    PreparedImageFile,
     ThinCoverResolution,
+    _movie_asset_dir,
     apply_thin_cover_resolution,
     delete_plot_image_vectors,
     refresh_movie_thin_cover,
@@ -60,15 +59,10 @@ __all__ = [
     "CatalogImportService",
     "ImageDownloadError",
     "ImagePersistTask",
-    "PreparedImageFile",
     "ThinCoverResolution",
     "refresh_movie_metadata",
     "stream_search_and_upsert_movie",
 ]
-
-
-def _movie_asset_dir(movie_number: str):
-    return movie_asset_relative_dir(normalize_asset_dir_name(movie_number))
 
 
 def _link_movie_actors(movie: Movie, actors: Sequence[Actor]) -> None:
@@ -188,6 +182,21 @@ class CatalogImportService:
         return movie, True
 
 
+def _serialize_movie_list_item(movie: Movie) -> dict:
+    loaded = (
+        movie_query_service.movie_list_query(
+            movie_query_service.MovieListFilter(blacklisted=movie.is_blacklisted)
+        )
+        .where(Movie.id == movie.id)
+        .get_or_none()
+        or movie
+    )
+    movie_query_service.attach_movie_list_media([loaded])
+    return MovieListItemResource.from_attributes_model(loaded).model_dump(
+        exclude={"can_play"}
+    )
+
+
 def stream_search_and_upsert_movie(movie_number: str) -> Iterator[tuple[str, dict]]:
     """按番号搜索元数据插件并导入影片，使用 SSE 输出进度。"""
     normalized_movie_number = normalize_movie_number(movie_number)
@@ -201,25 +210,11 @@ def stream_search_and_upsert_movie(movie_number: str) -> Iterator[tuple[str, dic
         }
         return
 
-    existing = find_movie_by_number(movie_number)
+    existing = find_movie_by_number(normalized_movie_number)
     if existing is not None:
-        movie = (
-            movie_query_service.movie_list_query(
-                movie_query_service.MovieListFilter(
-                    blacklisted=existing.is_blacklisted
-                )
-            )
-            .where(Movie.id == existing.id)
-            .get()
-        )
-        movie_query_service.attach_movie_list_media([movie])
         yield "completed", {
             "success": True,
-            "movies": [
-                MovieListItemResource.from_attributes_model(movie).model_dump(
-                    exclude={"can_play"}
-                )
-            ],
+            "movies": [_serialize_movie_list_item(existing)],
             "failed_items": [],
             "stats": {
                 "total": 1,
@@ -255,68 +250,46 @@ def stream_search_and_upsert_movie(movie_number: str) -> Iterator[tuple[str, dic
                 "failed_count": 0,
             }
             failed_items: list[dict[str, str]] = []
-            imported_movies: list[MovieListItemResource] = []
+            imported_movie: dict | None = None
             with CatalogImportService() as service:
                 try:
                     movie, created = service.import_movie(detail, source)
-                    movie_with_cover = (
-                        movie_query_service.movie_list_query()
-                        .where(Movie.id == movie.id)
-                        .get_or_none()
-                        or movie
-                    )
-                    movie_query_service.attach_movie_list_media([movie_with_cover])
-                    imported_movies.append(
-                        MovieListItemResource.from_attributes_model(movie_with_cover)
-                    )
+                    imported_movie = _serialize_movie_list_item(movie)
                     stats[
                         "created_count" if created else "already_exists_count"
                     ] += 1
-                except ImageDownloadError as exc:
-                    stats["failed_count"] += 1
-                    failed_items.append(
-                        {
-                            "movie_number": normalized_movie_number,
-                            "reason": "image_download_failed",
-                            "detail": str(exc),
-                        }
-                    )
                 except Exception as exc:
                     stats["failed_count"] += 1
-                    logger.exception(
-                        "Movie metadata import failed movie_number={} detail={}",
-                        normalized_movie_number,
-                        exc,
-                    )
+                    is_image_error = isinstance(exc, ImageDownloadError)
+                    if not is_image_error:
+                        logger.exception(
+                            "Movie metadata import failed movie_number={} detail={}",
+                            normalized_movie_number,
+                            exc,
+                        )
                     failed_items.append(
                         {
                             "movie_number": normalized_movie_number,
-                            "reason": "upsert_failed",
+                            "reason": (
+                                "image_download_failed"
+                                if is_image_error
+                                else "upsert_failed"
+                            ),
                             "detail": str(exc),
                         }
                     )
 
             yield "upsert_finished", stats
-            if imported_movies:
-                yield "completed", {
-                    "success": True,
-                    "movies": [
-                        item.model_dump(exclude={"can_play"})
-                        for item in imported_movies
-                    ],
-                    "failed_items": failed_items,
-                    "source_errors": source_errors,
-                    "stats": stats,
-                }
-                return
-            yield "completed", {
-                "success": False,
-                "reason": "internal_error",
-                "movies": [],
+            completed = {
+                "success": imported_movie is not None,
+                "movies": [imported_movie] if imported_movie is not None else [],
                 "failed_items": failed_items,
                 "source_errors": source_errors,
                 "stats": stats,
             }
+            if imported_movie is None:
+                completed["reason"] = "internal_error"
+            yield "completed", completed
     except MetadataNotFoundError:
         yield "completed", {
             "success": False,
@@ -385,30 +358,21 @@ def refresh_movie_metadata(movie_number: str):
                 "source_errors": [item.as_dict() for item in exc.failures],
             },
         ) from exc
-    except ImageDownloadError as exc:
-        logger.warning(
-            "Movie metadata refresh image failed movie_number={} detail={}",
-            normalized_movie_number,
-            exc,
-        )
-        raise ApiError(
-            502,
-            "movie_metadata_refresh_failed",
-            "影片元数据刷新失败",
-            {
-                "movie_number": movie.movie_number,
-                "normalized_movie_number": normalized_movie_number,
-                "detail": str(exc),
-            },
-        ) from exc
     except ApiError:
         raise
     except Exception as exc:
-        logger.exception(
-            "Movie metadata refresh failed movie_number={} detail={}",
-            normalized_movie_number,
-            exc,
-        )
+        if isinstance(exc, ImageDownloadError):
+            logger.warning(
+                "Movie metadata refresh image failed movie_number={} detail={}",
+                normalized_movie_number,
+                exc,
+            )
+        else:
+            logger.exception(
+                "Movie metadata refresh failed movie_number={} detail={}",
+                normalized_movie_number,
+                exc,
+            )
         raise ApiError(
             502,
             "movie_metadata_refresh_failed",
@@ -444,15 +408,12 @@ def _refresh_movie_records(
     )
 
     with MovieImageService() as image_service:
-        with ExitStack() as stack:
-            cover_task, plot_tasks, _thin = stack.enter_context(
-                image_service.prepare_metadata_images(
-                    movie_number,
-                    cover_path,
-                    plot_paths,
-                    generate_thin_cover=False,
-                )
-            )
+        with image_service.prepare_metadata_images(
+            movie_number,
+            cover_path,
+            plot_paths,
+            generate_thin_cover=False,
+        ) as (cover_task, plot_tasks, _thin):
             actors = (
                 actor_resolution_service.resolve_movie_actors(
                     detail.actors, image_service=image_service
@@ -460,75 +421,74 @@ def _refresh_movie_records(
                 if actors_managed and detail.actors
                 else []
             )
-            stack.enter_context(get_database().atomic())
+            with get_database().atomic():
+                locked = Movie.select().where(Movie.id == movie.id).for_update().get()
+                locked_owners = locked.field_owners or {}
+                old_cover = locked.cover_image
+                old_plot_links = list(
+                    MoviePlotImage.select(MoviePlotImage, Image)
+                    .join(Image)
+                    .where(MoviePlotImage.movie == locked.id)
+                    .order_by(MoviePlotImage.id)
+                )
+                obsolete_images: list[Image] = []
+                old_plot_image_ids: list[int] = []
 
-            locked = Movie.select().where(Movie.id == movie.id).for_update().get()
-            locked_owners = locked.field_owners or {}
-            old_cover = locked.cover_image
-            old_plot_links = list(
-                MoviePlotImage.select(MoviePlotImage, Image)
-                .join(Image)
-                .where(MoviePlotImage.movie == locked.id)
-                .order_by(MoviePlotImage.id)
-            )
-            obsolete_images = [link.image for link in old_plot_links]
-            old_plot_image_ids = [link.id for link in old_plot_links]
+                locked.release_date = detail.release_date
+                locked.duration_minutes = detail.duration_minutes
+                locked.metadata_source = source
+                if detail.series_name:
+                    locked.series = Movie.resolve_series(detail.series_name)
+                locked.save(
+                    only=[
+                        Movie.release_date,
+                        Movie.duration_minutes,
+                        Movie.metadata_source,
+                        *([Movie.series] if detail.series_name else []),
+                    ]
+                )
 
-            locked.release_date = detail.release_date
-            locked.duration_minutes = detail.duration_minutes
-            locked.metadata_source = source
-            if detail.series_name:
-                locked.series = Movie.resolve_series(detail.series_name)
-            locked.save(
-                only=[
-                    Movie.release_date,
-                    Movie.duration_minutes,
-                    Movie.metadata_source,
-                    *([Movie.series] if detail.series_name else []),
-                ]
-            )
+                protected_fields = {"title": detail.title}
+                if detail.summary.strip():
+                    protected_fields["summary"] = detail.summary
+                if detail.maker_name:
+                    protected_fields["maker_name"] = detail.maker_name
+                if detail.director_name:
+                    protected_fields["director_name"] = detail.director_name
+                update_movie_host_unowned(locked.id, protected_fields)
 
-            protected_fields = {"title": detail.title}
-            if detail.summary.strip():
-                protected_fields["summary"] = detail.summary
-            if detail.maker_name:
-                protected_fields["maker_name"] = detail.maker_name
-            if detail.director_name:
-                protected_fields["director_name"] = detail.director_name
-            update_movie_host_unowned(locked.id, protected_fields)
+                if (
+                    actors
+                    and locked_owners.get(MOVIE_ACTOR_LIST_FIELD)
+                    != MANUAL_MOVIE_FIELD_OWNER
+                ):
+                    MovieActor.delete().where(MovieActor.movie == locked.id).execute()
+                    _link_movie_actors(locked, actors)
 
-            if (
-                actors
-                and locked_owners.get(MOVIE_ACTOR_LIST_FIELD)
-                != MANUAL_MOVIE_FIELD_OWNER
-            ):
-                MovieActor.delete().where(MovieActor.movie == locked.id).execute()
-                _link_movie_actors(locked, actors)
+                if detail.tags:
+                    MovieTag.delete().where(MovieTag.movie == locked.id).execute()
+                    _link_movie_tags(locked, detail.tags)
 
-            if detail.tags:
-                MovieTag.delete().where(MovieTag.movie == locked.id).execute()
-                _link_movie_tags(locked, detail.tags)
+                images_changed = False
+                if cover_task is not None and locked_owners.get("cover_image") is None:
+                    new_cover = image_service.persist_prepared_image(cover_task)
+                    if new_cover is not None:
+                        locked.cover_image = new_cover
+                        locked.save(only=[Movie.cover_image])
+                        images_changed = True
+                        if old_cover is not None:
+                            obsolete_images.append(old_cover)
 
-            images_changed = False
-            if cover_task is not None and locked_owners.get("cover_image") is None:
-                new_cover = image_service.persist_prepared_image(cover_task)
-                if new_cover is not None:
-                    locked.cover_image = new_cover
-                    locked.save(only=[Movie.cover_image])
+                if plot_tasks and locked_owners.get("plot_images") is None:
+                    MoviePlotImage.delete().where(
+                        MoviePlotImage.movie == locked.id
+                    ).execute()
+                    _attach_plot_images(locked, image_service, plot_tasks)
                     images_changed = True
-                    if old_cover is not None:
-                        obsolete_images.append(old_cover)
+                    obsolete_images.extend(link.image for link in old_plot_links)
+                    old_plot_image_ids = [link.id for link in old_plot_links]
 
-            if plot_tasks and locked_owners.get("plot_images") is None:
-                MoviePlotImage.delete().where(
-                    MoviePlotImage.movie == locked.id
-                ).execute()
-                _attach_plot_images(locked, image_service, plot_tasks)
-                images_changed = True
-            else:
-                old_plot_image_ids = []
-
-            movie_id = locked.id
+                movie_id = locked.id
 
         obsolete_paths: set[str] = set()
         for image in obsolete_images:

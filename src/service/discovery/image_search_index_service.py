@@ -186,14 +186,6 @@ def _pending_image_count() -> int:
     return int(_pending_thumbnail_query().count() + _pending_plot_image_query().count())
 
 
-def _pending_thumbnails(limit: int) -> list[MediaThumbnail]:
-    return list(_pending_thumbnail_query().order_by(MediaThumbnail.id.asc()).limit(limit))
-
-
-def _pending_plot_images(limit: int) -> list[MoviePlotImage]:
-    return list(_pending_plot_image_query().order_by(MoviePlotImage.id.asc()).limit(limit))
-
-
 def _normalize_image_payload(payload: bytes) -> bytes:
     if payload.startswith(b"\xff\xd8\xff") or (
         payload.startswith(b"RIFF") and payload[8:12] == b"WEBP"
@@ -210,7 +202,7 @@ def _embed_image_payloads(
     if not payloads:
         return []
     try:
-        vectors = embedder.embed_images(payloads)
+        return embedder.embed_images(payloads)
     except EmbeddingClientError as exc:
         if exc.status_code not in (413, 422):
             raise
@@ -222,33 +214,16 @@ def _embed_image_payloads(
             len(payloads),
             exc.status_code,
         )
-        vectors = []
+        vectors: list[Sequence[float] | None] = []
         for payload in payloads:
             try:
-                item_vectors = embedder.embed_images([payload])
+                vectors.append(embedder.embed_images([payload])[0])
             except EmbeddingClientError as item_exc:
                 if item_exc.status_code in (413, 422):
                     vectors.append(None)
                     continue
                 raise
-            if len(item_vectors) != 1:
-                raise RuntimeError("embedding service returned invalid batch size")
-            vectors.append(item_vectors[0])
         return vectors
-    if len(vectors) != len(payloads):
-        raise RuntimeError("embedding service returned invalid batch size")
-    return vectors
-
-
-def _set_status(model, record_ids: Sequence[int], status: int) -> int:
-    normalized_ids = [int(item) for item in dict.fromkeys(record_ids)]
-    if not normalized_ids:
-        return 0
-    return int(
-        model.update(image_search_index_status=status)
-        .where(model.id.in_(normalized_ids))
-        .execute()
-    )
 
 
 def _commit_statuses(
@@ -259,10 +234,21 @@ def _commit_statuses(
     success_status: int,
     failed_status: int,
 ) -> tuple[int, int]:
+    counts: list[int] = []
     with get_database().atomic():
-        successful = _set_status(model, successful_ids, success_status)
-        failed = _set_status(model, failed_ids, failed_status)
-    return successful, failed
+        for record_ids, status in (
+            (successful_ids, success_status),
+            (failed_ids, failed_status),
+        ):
+            unique_ids = list(dict.fromkeys(record_ids))
+            counts.append(
+                model.update(image_search_index_status=status)
+                .where(model.id.in_(unique_ids))
+                .execute()
+                if unique_ids
+                else 0
+            )
+    return counts[0], counts[1]
 
 
 def _index_image_batch(
@@ -452,19 +438,24 @@ def index_pending_images(
         next_log_at = time.monotonic() + 30
 
     while True:
-        thumbnails = _pending_thumbnails(work_batch_size)
-        plot_images = _pending_plot_images(work_batch_size)
+        thumbnails = list(
+            _pending_thumbnail_query()
+            .order_by(MediaThumbnail.id.asc())
+            .limit(work_batch_size)
+        )
+        plot_images = list(
+            _pending_plot_image_query()
+            .order_by(MoviePlotImage.id.asc())
+            .limit(work_batch_size)
+        )
         if not thumbnails and not plot_images:
             break
 
-        space = resolved_embedder.describe()
-        prepare_for_indexing(space.space_id)
         if not stores_ready:
-            vector_size = int(space.dimension)
-            if vector_size <= 0:
-                raise RuntimeError("embedding service dimension is invalid")
+            space = resolved_embedder.describe()
+            prepare_for_indexing(space.space_id)
             for target_store in (thumbnail_store, resolved_plot_store):
-                target_store.ensure_table(vector_size)
+                target_store.ensure_table(space.dimension)
                 target_store.ensure_scalar_indices()
             stores_ready = True
 
@@ -563,34 +554,8 @@ def _probe_embedding_service() -> StatusEmbeddingServiceSummary:
 
 def _probe_vector_store() -> StatusImageSearchVectorStoreSummary:
     try:
-        store = get_qdrant_thumbnail_store()
-        status = store.inspect_status()
-        return StatusImageSearchVectorStoreSummary(
-            healthy=bool(status.get("healthy", False)),
-            url=str(status.get("url", store.url)),
-            collection_name=str(status.get("collection_name", store.collection_name)),
-            exists=bool(status.get("exists", False)),
-            points_count=(
-                int(status["points_count"])
-                if status.get("points_count") is not None
-                else None
-            ),
-            vector_size=(
-                int(status["vector_size"])
-                if status.get("vector_size") is not None
-                else None
-            ),
-            vector_dtype=(
-                str(status["vector_dtype"])
-                if status.get("vector_dtype") is not None
-                else None
-            ),
-            collection_status=(
-                str(status["collection_status"])
-                if status.get("collection_status") is not None
-                else None
-            ),
-            error=str(status["error"]) if status.get("error") else None,
+        return StatusImageSearchVectorStoreSummary.model_validate(
+            get_qdrant_thumbnail_store().inspect_status()
         )
     except Exception as exc:
         return StatusImageSearchVectorStoreSummary(
@@ -603,25 +568,31 @@ def _probe_vector_store() -> StatusImageSearchVectorStoreSummary:
 
 
 def _indexing_status() -> StatusImageSearchIndexingSummary:
-    pending = (
-        MediaThumbnail.select()
-        .where(
-            MediaThumbnail.image_search_index_status
-            == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
+    from peewee import fn
+
+    counts = dict(
+        MediaThumbnail.select(
+            MediaThumbnail.image_search_index_status,
+            fn.COUNT(MediaThumbnail.id),
         )
-        .count()
-    )
-    failed = (
-        MediaThumbnail.select()
         .where(
-            MediaThumbnail.image_search_index_status
-            == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED
+            MediaThumbnail.image_search_index_status.in_(
+                (
+                    MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+                    MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+                )
+            )
         )
-        .count()
+        .group_by(MediaThumbnail.image_search_index_status)
+        .tuples()
     )
     return StatusImageSearchIndexingSummary(
-        pending_thumbnails=int(pending),
-        failed_thumbnails=int(failed),
+        pending_thumbnails=int(
+            counts.get(MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING, 0)
+        ),
+        failed_thumbnails=int(
+            counts.get(MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED, 0)
+        ),
     )
 
 

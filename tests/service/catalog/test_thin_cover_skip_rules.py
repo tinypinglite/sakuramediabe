@@ -1,11 +1,7 @@
 import pytest
 
 from src.service.catalog import movie_image_service
-from src.service.catalog.movie_image_service import (
-    ImagePersistTask,
-    PreparedImageFile,
-    should_skip_thin_cover_crop,
-)
+from src.service.catalog.movie_image_service import should_skip_thin_cover_crop
 
 
 @pytest.mark.parametrize(
@@ -31,20 +27,6 @@ def test_should_skip_thin_cover_crop(movie_number, expected):
     assert should_skip_thin_cover_crop(movie_number) is expected
 
 
-def _prepared_cover(tmp_path) -> tuple[ImagePersistTask, PreparedImageFile]:
-    cover_path = tmp_path / "cover.jpg"
-    cover_path.write_bytes(b"cover")
-    cover_task = ImagePersistTask(
-        image_type="cover",
-        image_url="",
-        relative_path="movies/65/FC2-4811064/cover.jpg",
-        absolute_path=tmp_path / "final" / "cover.jpg",
-    )
-    return cover_task, PreparedImageFile(
-        image_task=cover_task, temp_path=cover_path, temp_root=tmp_path
-    )
-
-
 @pytest.mark.parametrize(
     ("movie_number", "portrait_index", "expected_splits"),
     [
@@ -53,8 +35,8 @@ def _prepared_cover(tmp_path) -> tuple[ImagePersistTask, PreparedImageFile]:
         ("SSIS-001", None, 1),
     ],
 )
-def test_prepared_resolution_respects_skip_rules_and_portrait_fallback(
-    tmp_path, monkeypatch, movie_number, portrait_index, expected_splits
+def test_thin_cover_resolution_respects_skip_rules_and_portrait_fallback(
+    monkeypatch, movie_number, portrait_index, expected_splits
 ):
     split_calls = []
     monkeypatch.setattr(
@@ -67,10 +49,9 @@ def test_prepared_resolution_respects_skip_rules_and_portrait_fallback(
         "_select_portrait_plot_index",
         lambda _items: portrait_index,
     )
-    cover_task, prepared_cover = _prepared_cover(tmp_path)
 
-    resolution = movie_image_service.resolve_thin_cover_from_prepared_images(
-        movie_number, cover_task, [], [prepared_cover]
+    resolution = movie_image_service.resolve_thin_cover(
+        movie_number, b"cover", ".jpg", []
     )
 
     assert len(split_calls) == expected_splits

@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
@@ -87,16 +86,8 @@ class ImagePersistTask:
 
 
 @dataclass
-class PreparedImageFile:
-    image_task: ImagePersistTask
-    temp_path: Path
-    temp_root: Path
-
-
-@dataclass
 class ThinCoverResolution:
     generated_task: ImagePersistTask | None = None
-    generated_prepared_file: PreparedImageFile | None = None
     selected_plot_index: int | None = None
 
 
@@ -244,88 +235,44 @@ def _build_generated_thin_cover_task(
     )
 
 
-def _select_portrait_plot_index(plot_items: list[tuple[int, bytes]]) -> int | None:
+def _select_portrait_plot_index(
+    plot_items: Iterable[tuple[int, bytes]],
+) -> int | None:
     # 业务约定只允许前两张剧情图参与竖封面回退。
-    for plot_index, plot_bytes in plot_items[:2]:
+    for plot_index, plot_bytes in islice(plot_items, 2):
         if _is_portrait_image(plot_bytes):
             return plot_index
     return None
 
 
-def resolve_thin_cover_from_prepared_images(
+def resolve_thin_cover(
     movie_number: str,
-    cover_task: ImagePersistTask | None,
-    plot_tasks: list[ImagePersistTask],
-    prepared_files: list[PreparedImageFile],
-) -> ThinCoverResolution:
-    prepared_by_relative_path = {
-        item.image_task.relative_path: item for item in prepared_files
-    }
-    if cover_task is not None and not should_skip_thin_cover_crop(movie_number):
-        prepared_cover = prepared_by_relative_path.get(cover_task.relative_path)
-        if prepared_cover is not None:
-            thin_task = _build_generated_thin_cover_task(
-                movie_number, Path(cover_task.relative_path).suffix
-            )
-            temp_path = prepared_cover.temp_root / thin_task.relative_path
-            if split_cover_image(prepared_cover.temp_path.read_bytes(), temp_path):
-                return ThinCoverResolution(
-                    generated_task=thin_task,
-                    generated_prepared_file=PreparedImageFile(
-                        image_task=thin_task,
-                        temp_path=temp_path,
-                        temp_root=prepared_cover.temp_root,
-                    ),
-                )
-            temp_path.unlink(missing_ok=True)
-    selected_plot_index = _select_portrait_plot_index(
-        [
-            (
-                int(plot_task.plot_index),
-                prepared_by_relative_path[plot_task.relative_path].temp_path.read_bytes(),
-            )
-            for plot_task in plot_tasks
-            if plot_task.plot_index is not None
-            and plot_task.relative_path in prepared_by_relative_path
-        ]
-    )
-    return ThinCoverResolution(selected_plot_index=selected_plot_index)
-
-
-def resolve_thin_cover_from_existing_movie(
-    movie: Movie,
-    plot_links: list[MoviePlotImage],
+    cover_bytes: bytes | None,
+    cover_extension: str | None,
+    plot_items: Iterable[tuple[int, bytes]],
     *,
     token: str | None = None,
 ) -> ThinCoverResolution:
-    cover_image = movie.cover_image
-    if cover_image is not None and not should_skip_thin_cover_crop(movie.movie_number):
-        try:
-            cover_bytes = read_image_bytes(cover_image.origin)
-        except FileNotFoundError:
-            cover_bytes = None
-        if cover_bytes is not None:
-            thin_task = _build_generated_thin_cover_task(
-                movie.movie_number, Path(cover_image.origin).suffix, token=token
-            )
-            if split_cover_image(cover_bytes, thin_task.absolute_path):
-                return ThinCoverResolution(generated_task=thin_task)
-            thin_task.absolute_path.unlink(missing_ok=True)
-    return resolve_thin_cover_from_plot_images(plot_links)
-
-
-def resolve_thin_cover_from_plot_images(
-    plot_links: list[MoviePlotImage],
-) -> ThinCoverResolution:
-    plot_items: list[tuple[int, bytes]] = []
-    for plot_index, plot_link in enumerate(plot_links):
-        try:
-            plot_items.append((plot_index, read_image_bytes(plot_link.image.origin)))
-        except FileNotFoundError:
-            continue
+    if cover_bytes is not None and not should_skip_thin_cover_crop(movie_number):
+        thin_task = _build_generated_thin_cover_task(
+            movie_number, cover_extension or ".jpg", token=token
+        )
+        if split_cover_image(cover_bytes, thin_task.absolute_path):
+            return ThinCoverResolution(generated_task=thin_task)
+        thin_task.absolute_path.unlink(missing_ok=True)
     return ThinCoverResolution(
         selected_plot_index=_select_portrait_plot_index(plot_items)
     )
+
+
+def _iter_existing_plot_bytes(
+    plot_links: Sequence[MoviePlotImage],
+) -> Iterable[tuple[int, bytes]]:
+    for plot_index, plot_link in enumerate(plot_links):
+        try:
+            yield plot_index, read_image_bytes(plot_link.image.origin)
+        except FileNotFoundError:
+            continue
 
 
 def _source_image_extension(image_url: str) -> str:
@@ -339,26 +286,30 @@ def _build_image_task(
     owner_key: str,
     image_url: str | None,
     plot_index: int | None = None,
+    *,
+    token: str | None = None,
 ) -> ImagePersistTask | None:
     if not image_url:
         return None
 
     safe_owner_key = normalize_asset_dir_name(owner_key)
     extension = _normalize_image_extension(_source_image_extension(image_url))
+    suffix = f"-{token}" if token else ""
 
     if owner_type == "actor":
-        relative_path = (Path("actors") / f"{safe_owner_key}{extension}").as_posix()
+        relative_path = (Path("actors") / f"{safe_owner_key}{suffix}{extension}").as_posix()
         image_type = "actor"
     elif owner_type == "movie_cover":
         relative_path = (
-            movie_asset_relative_dir(safe_owner_key) / f"cover{extension}"
+            movie_asset_relative_dir(safe_owner_key) / f"cover{suffix}{extension}"
         ).as_posix()
         image_type = "cover"
     elif owner_type == "movie_plot":
         if plot_index is None:
             raise ValueError("plot_index is required for movie plot images")
         relative_path = (
-            movie_asset_relative_dir(safe_owner_key) / f"plot-{plot_index}{extension}"
+            movie_asset_relative_dir(safe_owner_key)
+            / f"plot-{plot_index}{suffix}{extension}"
         ).as_posix()
         image_type = "plot"
     else:
@@ -374,33 +325,33 @@ def _build_image_task(
 
 
 def _build_movie_image_tasks(
-    movie_number: str, cover_image_url: str | None, plot_urls: list[str]
+    movie_number: str,
+    cover_image_url: str | None,
+    plot_urls: list[str],
+    *,
+    token: str | None = None,
 ) -> tuple[ImagePersistTask | None, list[ImagePersistTask]]:
     cover_task = _build_image_task(
         owner_type="movie_cover",
         owner_key=movie_number,
         image_url=cover_image_url,
+        token=token,
     )
-    plot_tasks: list[ImagePersistTask] = []
-    for image_index, plot_url in enumerate(plot_urls):
-        image_task = _build_image_task(
-            owner_type="movie_plot",
-            owner_key=movie_number,
-            image_url=plot_url,
-            plot_index=image_index,
+    plot_tasks = [
+        task
+        for image_index, plot_url in enumerate(plot_urls)
+        if (
+            task := _build_image_task(
+                owner_type="movie_plot",
+                owner_key=movie_number,
+                image_url=plot_url,
+                plot_index=image_index,
+                token=token,
+            )
         )
-        if image_task is not None:
-            plot_tasks.append(image_task)
+        is not None
+    ]
     return cover_task, plot_tasks
-
-
-def _finalize_prepared_image_files(prepared_files: list[PreparedImageFile]) -> None:
-    for prepared_file in prepared_files:
-        final_path = prepared_file.image_task.absolute_path
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(prepared_file.temp_path, final_path)
-    for temp_root in {prepared_file.temp_root for prepared_file in prepared_files}:
-        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def _upsert_image_records(relative_paths: Sequence[str]) -> dict[str, Image]:
@@ -525,58 +476,63 @@ class MovieImageService:
         generate_thin_cover: bool = True,
     ):
         """将插件交付的本地封面/剧照带随机 token 独立落盘；未落库时自动回收。"""
+        token = uuid4().hex
         cover_task, plot_tasks = _build_movie_image_tasks(
-            movie_number, cover, list(dict.fromkeys(plots))
+            movie_number, cover, list(dict.fromkeys(plots)), token=token
         )
-        tasks: list[ImagePersistTask] = []
-        seen_paths: set[str] = set()
-        for task in [cover_task, *plot_tasks]:
-            if task is not None and task.relative_path not in seen_paths:
-                seen_paths.add(task.relative_path)
-                tasks.append(task)
-
-        root = media_image_root_path()
-        root.mkdir(parents=True, exist_ok=True)
-        temp_root = Path(tempfile.mkdtemp(prefix="metadata-", dir=root))
-        prepared: list[PreparedImageFile] = []
-        final_paths: list[str] = []
+        tasks = [task for task in (cover_task, *plot_tasks) if task is not None]
+        written_paths: list[str] = []
+        yielded = False
         try:
             for task in tasks:
-                path = temp_root / task.relative_path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(task.image_url, path)
-                with PillowImage.open(path) as image:
+                task.absolute_path.parent.mkdir(parents=True, exist_ok=True)
+                written_paths.append(task.relative_path)
+                shutil.copyfile(task.image_url, task.absolute_path)
+                with PillowImage.open(task.absolute_path) as image:
                     image.load()
-                prepared.append(PreparedImageFile(task, path, temp_root))
             if generate_thin_cover:
-                thin = resolve_thin_cover_from_prepared_images(
-                    movie_number, cover_task, plot_tasks, prepared
+                cover_bytes = (
+                    cover_task.absolute_path.read_bytes()
+                    if cover_task is not None
+                    else None
                 )
-                if thin.generated_prepared_file is not None:
-                    prepared.append(thin.generated_prepared_file)
+                cover_ext = (
+                    Path(cover_task.relative_path).suffix
+                    if cover_task is not None
+                    else None
+                )
+                thin = resolve_thin_cover(
+                    movie_number,
+                    cover_bytes,
+                    cover_ext,
+                    (
+                        (int(task.plot_index), task.absolute_path.read_bytes())
+                        for task in plot_tasks
+                        if task.plot_index is not None
+                    ),
+                    token=token,
+                )
+                if thin.generated_task is not None:
+                    written_paths.append(thin.generated_task.relative_path)
             else:
                 thin = ThinCoverResolution()
-            token = uuid4().hex
-            for item in prepared:
-                path = Path(item.image_task.relative_path)
-                relative = path.with_name(f"{path.stem}-{token}{path.suffix}")
-                item.image_task.relative_path = relative.as_posix()
-                item.image_task.absolute_path = root / relative
-                final_paths.append(relative.as_posix())
-            _finalize_prepared_image_files(prepared)
+            yielded = True
             yield cover_task, plot_tasks, thin
         finally:
-            shutil.rmtree(temp_root, ignore_errors=True)
-            if final_paths:
+            if written_paths:
                 try:
-                    used = {
-                        item.origin
-                        for item in Image.select(Image.origin).where(
-                            Image.origin.in_(final_paths)
-                        )
-                    }
+                    used = (
+                        {
+                            item.origin
+                            for item in Image.select(Image.origin).where(
+                                Image.origin.in_(written_paths)
+                            )
+                        }
+                        if yielded
+                        else set()
+                    )
                     image_cleanup_service.delete_obsolete_image_files(
-                        set(final_paths) - used
+                        set(written_paths) - used
                     )
                 except Exception as exc:
                     logger.warning("元数据未引用图片清理失败 detail={}", exc)
@@ -605,17 +561,7 @@ class MovieImageService:
     def persist_prepared_image(self, image_task: ImagePersistTask | None) -> Image | None:
         if image_task is None:
             return None
-        if not image_task.absolute_path.exists():
-            logger.warning(
-                "Persist image skipped because local file is missing image_type={} url={} target={}",
-                image_task.image_type,
-                image_task.image_url,
-                str(image_task.absolute_path),
-            )
-            return None
-        return _upsert_image_records([image_task.relative_path])[
-            image_task.relative_path
-        ]
+        return self.persist_prepared_images([image_task]).get(image_task.relative_path)
 
     def persist_prepared_images(
         self, image_tasks: Iterable[ImagePersistTask | None]
@@ -751,6 +697,14 @@ def apply_thin_cover_resolution(
     return image_cleanup_service.delete_image_record_if_unused(old_thin_cover_image)
 
 
+def _image_service_context(image_service: MovieImageService | None):
+    return (
+        nullcontext(image_service)
+        if image_service is not None
+        else MovieImageService()
+    )
+
+
 def refresh_movie_thin_cover(
     movie_id: int,
     image_service: MovieImageService,
@@ -769,8 +723,22 @@ def refresh_movie_thin_cover(
             .where(MoviePlotImage.movie == movie)
             .order_by(MoviePlotImage.id)
         )
-        resolution = resolve_thin_cover_from_existing_movie(
-            movie, plot_links, token=token
+        cover_bytes: bytes | None = None
+        cover_ext: str | None = None
+        if movie.cover_image is not None and not should_skip_thin_cover_crop(
+            movie.movie_number
+        ):
+            try:
+                cover_bytes = read_image_bytes(movie.cover_image.origin)
+                cover_ext = Path(movie.cover_image.origin).suffix
+            except FileNotFoundError:
+                pass
+        resolution = resolve_thin_cover(
+            movie.movie_number,
+            cover_bytes,
+            cover_ext,
+            _iter_existing_plot_bytes(plot_links),
+            token=token,
         )
         if (
             resolution.generated_task is None
@@ -788,10 +756,11 @@ def refresh_movie_thin_cover(
             )
         )
         movie_number = movie.movie_number
+        has_thin_cover = movie.thin_cover_image_id is not None
     image_cleanup_service.delete_obsolete_image_files(obsolete_paths)
     if rebuild_asset_pack:
         image_pack_service.rebuild_movie_asset_pack(_movie_asset_dir(movie_number))
-    return Movie.get_by_id(movie_id).thin_cover_image_id is not None
+    return has_thin_cover
 
 
 def _validated_plugin_image_source(plugin_id: str, image_path: str) -> str:
@@ -826,12 +795,7 @@ def set_movie_cover_image(
         return False
     source_path = _validated_plugin_image_source(plugin_id, image_path)
     obsolete_paths: set[str] = set()
-    service_ctx = (
-        nullcontext(image_service)
-        if image_service is not None
-        else MovieImageService()
-    )
-    with service_ctx as service:
+    with _image_service_context(image_service) as service:
         with service.prepare_metadata_images(
             movie.movie_number,
             source_path,
@@ -933,12 +897,7 @@ def set_movie_plot_images(
     source_paths = [
         _validated_plugin_image_source(plugin_id, path) for path in image_paths
     ]
-    service_ctx = (
-        nullcontext(image_service)
-        if image_service is not None
-        else MovieImageService()
-    )
-    with service_ctx as service:
+    with _image_service_context(image_service) as service:
         if not source_paths:
             return _replace_movie_plot_images(
                 service, movie, plugin_id, [], expected_revision
@@ -967,12 +926,7 @@ def backfill_missing_thin_cover_images(
     query = Movie.select().where(Movie.thin_cover_image.is_null(True)).order_by(
         Movie.id
     )
-    service_ctx = (
-        nullcontext(image_service)
-        if image_service is not None
-        else MovieImageService()
-    )
-    with service_ctx as service:
+    with _image_service_context(image_service) as service:
         for movie in query:
             stats["scanned_movies"] += 1
             try:

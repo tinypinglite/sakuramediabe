@@ -48,36 +48,6 @@ def _build_connection_test_response(
     )
 
 
-def _validate_download_client_ids(
-    values: list[int], known_client_ids: set[int]
-) -> list[int]:
-    seen: set[int] = set()
-    for value in values:
-        if value <= 0:
-            raise ApiError(
-                422,
-                "invalid_indexer_settings_download_client_ids",
-                "download_client_ids must be positive integers",
-                {"download_client_id": value},
-            )
-        if value in seen:
-            raise ApiError(
-                422,
-                "duplicate_indexer_settings_download_client_id",
-                "download_client_ids must be unique",
-                {"download_client_id": value},
-            )
-        seen.add(value)
-        if value not in known_client_ids:
-            raise ApiError(
-                404,
-                "indexer_settings_download_client_not_found",
-                "Download client not found",
-                {"download_client_id": value},
-            )
-    return list(values)
-
-
 def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dict]:
     if items is None:
         raise ApiError(
@@ -97,9 +67,7 @@ def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dic
         name = item.name.strip()
         if not name:
             raise ApiError(
-                422,
-                "invalid_indexer_settings_name",
-                "Indexer name cannot be empty",
+                422, "invalid_indexer_settings_name", "Indexer name cannot be empty"
             )
         normalized_name = name.casefold()
         if normalized_name in normalized_names:
@@ -112,12 +80,6 @@ def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dic
         normalized_names.add(normalized_name)
 
         url = item.url.strip()
-        if not url:
-            raise ApiError(
-                422,
-                "invalid_indexer_settings_url",
-                "Indexer URL cannot be empty",
-            )
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ApiError(
@@ -127,15 +89,8 @@ def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dic
                 {"url": item.url},
             )
 
-        kind_value = item.kind.strip().lower()
-        if not kind_value:
-            raise ApiError(
-                422,
-                "invalid_indexer_settings_kind",
-                "Indexer kind cannot be empty",
-            )
         try:
-            kind = IndexerKind(kind_value)
+            kind = IndexerKind(item.kind.strip().lower())
         except ValueError as exc:
             raise ApiError(
                 422,
@@ -144,13 +99,35 @@ def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dic
                 {"kind": item.kind},
             ) from exc
 
-        if "api_key" in item.model_fields_set:
-            api_key = (item.api_key or "").strip() or None
-        else:
-            api_key = existing_api_keys.get(name)
+        seen_clients: set[int] = set()
+        for value in item.download_client_ids:
+            if value <= 0:
+                raise ApiError(
+                    422,
+                    "invalid_indexer_settings_download_client_ids",
+                    "download_client_ids must be positive integers",
+                    {"download_client_id": value},
+                )
+            if value in seen_clients:
+                raise ApiError(
+                    422,
+                    "duplicate_indexer_settings_download_client_id",
+                    "download_client_ids must be unique",
+                    {"download_client_id": value},
+                )
+            seen_clients.add(value)
+            if value not in known_client_ids:
+                raise ApiError(
+                    404,
+                    "indexer_settings_download_client_not_found",
+                    "Download client not found",
+                    {"download_client_id": value},
+                )
 
-        client_ids = _validate_download_client_ids(
-            item.download_client_ids, known_client_ids
+        api_key = (
+            (item.api_key or "").strip() or None
+            if "api_key" in item.model_fields_set
+            else existing_api_keys.get(name)
         )
         indexers.append(
             {
@@ -158,27 +135,10 @@ def _validate_indexers(items: list[IndexerItemUpdatePayload] | None) -> list[dic
                 "url": url,
                 "kind": kind.value,
                 "api_key": api_key,
-                "download_client_ids": client_ids,
+                "download_client_ids": list(item.download_client_ids),
             }
         )
     return indexers
-
-
-def _replace_indexers(items: list[IndexerItemUpdatePayload] | None) -> None:
-    validated_items = _validate_indexers(items)
-    with Indexer._meta.database.atomic():
-        IndexerDownloadClient.delete().execute()
-        Indexer.delete().execute()
-        for item in validated_items:
-            client_ids = item.pop("download_client_ids")
-            indexer = Indexer.create(**item)
-            if client_ids:
-                IndexerDownloadClient.insert_many(
-                    [
-                        {"indexer": indexer.id, "download_client": client_id}
-                        for client_id in client_ids
-                    ]
-                ).execute()
 
 
 def get_settings() -> IndexerSettingsResource:
@@ -223,7 +183,20 @@ def update_settings(payload: IndexerSettingsUpdateRequest) -> IndexerSettingsRes
             "Ignored legacy indexer settings fields: {}", sorted(legacy_keys)
         )
     if "indexers" in update_data:
-        _replace_indexers(payload.indexers)
+        validated_items = _validate_indexers(payload.indexers)
+        with Indexer._meta.database.atomic():
+            IndexerDownloadClient.delete().execute()
+            Indexer.delete().execute()
+            for item in validated_items:
+                client_ids = item.pop("download_client_ids")
+                indexer = Indexer.create(**item)
+                if client_ids:
+                    IndexerDownloadClient.insert_many(
+                        [
+                            {"indexer": indexer.id, "download_client": client_id}
+                            for client_id in client_ids
+                        ]
+                    ).execute()
     return get_settings()
 
 

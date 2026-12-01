@@ -348,6 +348,14 @@ def _combine_conditions(conditions: list, match_mode: TagMatchMode):
     return reduce(combiner, conditions)
 
 
+def _effective_list(plural: list | None, singular, *, ignore=None) -> list:
+    if plural is not None:
+        return plural
+    if singular is not None and singular != ignore:
+        return [singular]
+    return []
+
+
 def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
     """构建影片列表基础筛选查询，供列表、计数与智能片单复用。"""
     f = MovieListFilter.resolve(filters, kwargs)
@@ -387,26 +395,22 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
         filtered_query = filtered_query.where(
             Movie.id.in_(rating_service.rated_movie_ids())
         )
-    if f.actor_id is not None:
-        canonical_actor_ids = Actor.select(
-            fn.COALESCE(Actor.merged_into, Actor.id)
-        ).where(Actor.id == f.actor_id)
-        filtered_query = filtered_query.where(
-            Movie.id.in_(
-                MovieActor.select(MovieActor.movie).where(
-                    MovieActor.actor.in_(canonical_actor_ids)
-                )
-            )
-        )
-    if f.actor_ids is not None:
+    actor_ids = (
+        f.actor_ids
+        if f.actor_ids is not None
+        else ([f.actor_id] if f.actor_id is not None else None)
+    )
+    if actor_ids is not None:
         canonical_actor_ids = {
             actor.merged_into_id or actor.id
-            for actor in Actor.select().where(Actor.id.in_(f.actor_ids))
+            for actor in Actor.select(Actor.id, Actor.merged_into).where(
+                Actor.id.in_(actor_ids)
+            )
         }
         actor_movie_ids = MovieActor.select(MovieActor.movie).where(
             MovieActor.actor.in_(canonical_actor_ids)
         )
-        if f.actor_match == TagMatchMode.AND:
+        if f.actor_match == TagMatchMode.AND and canonical_actor_ids:
             actor_movie_ids = actor_movie_ids.group_by(MovieActor.movie).having(
                 fn.COUNT(fn.DISTINCT(MovieActor.actor)) == len(canonical_actor_ids)
             )
@@ -479,37 +483,25 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             )
         )
 
-    status_values = (
-        f.statuses
-        if f.statuses is not None
-        else ([f.status] if f.status != MovieListStatus.ALL else [])
-    )
-    status_conditions = [
-        condition
-        for condition in (_movie_status_condition(value) for value in status_values)
-        if condition is not None
-    ]
-    if status_conditions:
-        filtered_query = filtered_query.where(
-            _combine_conditions(status_conditions, f.status_match)
-        )
-
-    watch_status_values = (
-        f.watch_statuses
-        if f.watch_statuses is not None
-        else ([f.watch_status] if f.watch_status != MovieWatchStatus.ALL else [])
-    )
-    watch_conditions = [
-        condition
-        for condition in (
-            watch_status_expression(value) for value in watch_status_values
-        )
-        if condition is not None
-    ]
-    if watch_conditions:
-        filtered_query = filtered_query.where(
-            _combine_conditions(watch_conditions, f.watch_match)
-        )
+    for values, to_condition, match_mode in (
+        (
+            _effective_list(f.statuses, f.status, ignore=MovieListStatus.ALL),
+            _movie_status_condition,
+            f.status_match,
+        ),
+        (
+            _effective_list(
+                f.watch_statuses, f.watch_status, ignore=MovieWatchStatus.ALL
+            ),
+            watch_status_expression,
+            f.watch_match,
+        ),
+    ):
+        conditions = [cond for v in values if (cond := to_condition(v)) is not None]
+        if conditions:
+            filtered_query = filtered_query.where(
+                _combine_conditions(conditions, match_mode)
+            )
 
     if f.collection_type == MovieCollectionType.SINGLE:
         filtered_query = filtered_query.where(Movie.is_collection == False)
@@ -529,7 +521,8 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
         (("heat", Movie.heat, f.heat_min, f.heat_max),),
         error_code="invalid_movie_filter",
     )
-    if f.resolutions:
+    resolutions = _effective_list(f.resolutions, f.resolution)
+    if resolutions:
         filtered_query = filtered_query.where(
             reduce(
                 operator.or_,
@@ -537,14 +530,8 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
                     resolution_exists_expression(
                         value, error_code="invalid_movie_filter"
                     )
-                    for value in f.resolutions
+                    for value in resolutions
                 ),
-            )
-        )
-    elif f.resolution is not None:
-        filtered_query = filtered_query.where(
-            resolution_exists_expression(
-                f.resolution, error_code="invalid_movie_filter"
             )
         )
     if f.search_terms:
@@ -678,10 +665,9 @@ def needs_rating_join(sort: str | None) -> bool:
 
 def build_movie_list_sort(
     sort: str | None,
-    status: MovieListStatus = MovieListStatus.ALL,
     *,
     error_code: str = "invalid_movie_filter",
-    allow_added_at: bool | None = None,
+    allow_added_at: bool = False,
     extra_sort_builders: dict | None = None,
     default: Sequence | None = (Movie.movie_number.asc(),),
 ) -> Sequence | None:
@@ -699,7 +685,7 @@ def build_movie_list_sort(
         )
 
     builders: dict = {}
-    if status == MovieListStatus.PLAYABLE if allow_added_at is None else allow_added_at:
+    if allow_added_at:
         builders["added_at"] = _added_at_order
     if extra_sort_builders:
         builders.update(extra_sort_builders)
@@ -738,18 +724,10 @@ def movie_list_query(
     if f.search_terms and (sort is None or not sort.strip()):
         order_by = _build_movie_search_sort(f.search_terms)
     else:
-        sort_status = f.status
-        if f.statuses:
-            sort_status = (
-                MovieListStatus.PLAYABLE
-                if MovieListStatus.PLAYABLE in f.statuses
-                else (
-                    f.statuses[0]
-                    if len(f.statuses) == 1
-                    else MovieListStatus.ALL
-                )
-            )
-        order_by = build_movie_list_sort(sort, sort_status)
+        statuses = _effective_list(f.statuses, f.status, ignore=MovieListStatus.ALL)
+        order_by = build_movie_list_sort(
+            sort, allow_added_at=MovieListStatus.PLAYABLE in statuses
+        )
     return query.order_by(*order_by)
 
 
@@ -771,6 +749,17 @@ def _list_movies_page(
     )
     attach_movie_list_media(movies)
     return movies, total
+
+
+def _movie_card_page(
+    movies: Sequence[Movie], *, page: int, page_size: int, total: int
+) -> PageResponse[MovieListItemResource]:
+    return PageResponse[MovieListItemResource](
+        items=hydrate_movie_cards(movies),
+        page=page,
+        page_size=page_size,
+        total=total,
+    )
 
 
 def list_movie_items(
@@ -827,10 +816,7 @@ def list_movies_by_series(
     page_size: int = 20,
 ) -> PageResponse[MovieListItemResource]:
     return list_movie_items(
-        MovieListFilter(series_id=series_id),
-        sort=sort,
-        page=page,
-        page_size=page_size,
+        MovieListFilter(series_id=series_id), sort=sort, page=page, page_size=page_size
     )
 
 
@@ -838,91 +824,52 @@ def list_latest_movies(
     page: int = 1, page_size: int = 20
 ) -> PageResponse[MovieListItemResource]:
     start = max(page - 1, 0) * page_size
-    total = (
+    base = (
         Movie.select(Movie.id)
         .join(Media)
         .where(Movie.is_blacklisted == False)
         .group_by(Movie.id)
-        .count()
     )
-    can_play_expression = playable_exists_expression().alias("can_play")
-    latest_media_created_at = fn.MAX(Media.created_at)
+    total = base.count()
+    latest_at = fn.MAX(Media.created_at)
     latest_movies = (
-        Movie.select(
-            Movie.id.alias("movie_id"),
-            latest_media_created_at.alias("latest_at"),
-        )
-        .join(Media)
-        .where(Movie.is_blacklisted == False)
-        .group_by(Movie.id)
-        .order_by(latest_media_created_at.desc(), Movie.id.desc())
+        base.select(Movie.id.alias("movie_id"), latest_at.alias("latest_at"))
+        .order_by(latest_at.desc(), Movie.id.desc())
         .offset(start)
         .limit(page_size)
         .alias("latest_movies")
     )
     query, _thin_cover_alias = with_movie_card_relations(
-        Movie.select(Movie, can_play_expression, latest_movies.c.latest_at).join(
-            latest_movies, on=(Movie.id == latest_movies.c.movie_id)
-        )
+        Movie.select(
+            Movie, playable_exists_expression().alias("can_play"), latest_movies.c.latest_at
+        ).join(latest_movies, on=(Movie.id == latest_movies.c.movie_id))
     )
     movies = list(query.order_by(latest_movies.c.latest_at.desc(), Movie.id.desc()))
-    return PageResponse[MovieListItemResource](
-        items=hydrate_movie_cards(movies),
-        page=page,
-        page_size=page_size,
-        total=total,
-    )
+    return _movie_card_page(movies, page=page, page_size=page_size, total=total)
 
 
 def list_subscribed_actor_latest_movies(
     page: int = 1, page_size: int = 20
 ) -> PageResponse[MovieListItemResource]:
     start = max(page - 1, 0) * page_size
-    total = (
-        Movie.select(Movie.id)
-        .join(MovieActor, JOIN.INNER, on=(MovieActor.movie == Movie.id))
-        .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
-        .where(Actor.is_subscribed == True, Movie.is_collection == False)
-        .distinct()
-        .count()
-    )
-    can_play_expression = playable_exists_expression().alias("can_play")
     subscribed_actor_exists = fn.EXISTS(
         MovieActor.select(MovieActor.id)
         .join(Actor, on=(MovieActor.actor == Actor.id))
         .where(MovieActor.movie == Movie.id, Actor.is_subscribed == True)
     )
-    latest_movies = (
-        Movie.select(
-            Movie.id.alias("movie_id"),
-            Movie.release_date.alias("release_date"),
-        )
-        .where(Movie.is_collection == False, subscribed_actor_exists)
-        .order_by(
+    base = Movie.select().where(Movie.is_collection == False, subscribed_actor_exists)
+    total = base.count()
+    query, _thin_cover_alias = with_movie_card_relations(
+        base.select(Movie, playable_exists_expression().alias("can_play"))
+    )
+    movies = list(
+        query.order_by(
             Movie.release_date.is_null(), Movie.release_date.desc(), Movie.id.desc()
         )
         .offset(start)
         .limit(page_size)
-        .alias("latest_subscribed_actor_movies")
     )
-    query, _thin_cover_alias = with_movie_card_relations(
-        Movie.select(
-            Movie, can_play_expression, latest_movies.c.release_date
-        ).join(latest_movies, on=(Movie.id == latest_movies.c.movie_id))
-    )
-    movies = list(
-        query.order_by(
-            latest_movies.c.release_date.is_null(),
-            latest_movies.c.release_date.desc(),
-            Movie.id.desc(),
-        )
-    )
-    return PageResponse[MovieListItemResource](
-        items=hydrate_movie_cards(movies),
-        page=page,
-        page_size=page_size,
-        total=total,
-    )
+    return _movie_card_page(movies, page=page, page_size=page_size, total=total)
 
 
 def get_interaction_filter_options() -> MovieInteractionFilterOptionsResource:
@@ -936,8 +883,7 @@ def get_interaction_filter_options() -> MovieInteractionFilterOptionsResource:
         WHERE is_blacklisted = FALSE
         """
     )
-    row = cursor.fetchone() or (0, None, None)
-    movie_count, heat_p999, heat_max = row
+    movie_count, heat_p999, heat_max = cursor.fetchone() or (0, None, None)
     return MovieInteractionFilterOptionsResource(
         movie_count=int(movie_count or 0),
         heat=MovieInteractionDistributionResource(p999=heat_p999, max=heat_max),
@@ -948,17 +894,10 @@ def get_interaction_filter_options() -> MovieInteractionFilterOptionsResource:
 
 
 def parse_movie_number_query(query: str) -> MovieNumberParseResponse:
-    parsed_movie_number = parse_movie_number_from_text(query.strip())
-    if not parsed_movie_number:
-        return MovieNumberParseResponse(
-            query=query,
-            parsed=False,
-            movie_number=None,
-            reason="movie_number_not_found",
-        )
+    parsed = parse_movie_number_from_text(query.strip())
     return MovieNumberParseResponse(
         query=query,
-        parsed=True,
-        movie_number=parsed_movie_number,
-        reason=None,
+        parsed=bool(parsed),
+        movie_number=parsed or None,
+        reason=None if parsed else "movie_number_not_found",
     )

@@ -4,9 +4,7 @@
 阅读入口建议从 ``list_playlists``、``list_playlist_movies``、``touch_recently_played`` 开始。
 """
 
-from datetime import datetime
-
-from peewee import JOIN, Case, fn
+from peewee import EXCLUDED, JOIN, Case, fn
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
@@ -114,23 +112,8 @@ def _normalize_name(name: str) -> str:
     return normalized
 
 
-def _normalize_description(description: str | None) -> str:
-    return "" if description is None else description.strip()
-
-
 def _ensure_name_available(name: str, exclude_playlist_id: int | None = None) -> None:
     """校验播放列表名唯一；更新时允许排除当前列表自己。"""
-    ensure_unique_name(
-        Playlist,
-        name,
-        exclude_id=exclude_playlist_id,
-        error_code="playlist_name_conflict",
-        error_message="Playlist name already exists",
-    )
-
-
-def _ensure_name_not_reserved(name: str) -> None:
-    """系统保留名不允许被普通列表占用。"""
     if name in RESERVED_NAMES:
         raise ApiError(
             409,
@@ -138,6 +121,13 @@ def _ensure_name_not_reserved(name: str) -> None:
             "Playlist name is reserved",
             {"name": name},
         )
+    ensure_unique_name(
+        Playlist,
+        name,
+        exclude_id=exclude_playlist_id,
+        error_code="playlist_name_conflict",
+        error_message="Playlist name already exists",
+    )
 
 
 def _require_playlist(playlist_id: int) -> Playlist:
@@ -177,36 +167,16 @@ def _require_member_mutable_playlist(playlist_id: int) -> Playlist:
     return playlist
 
 
-def _require_movie(movie_number: str) -> Movie:
-    return require_record(
-        Movie,
-        Movie.movie_number == movie_number,
-        error_code="movie_not_found",
-        error_message="Movie not found",
-        error_details={"movie_number": movie_number},
-    )
-
-
-def _touch_playlist(playlist: Playlist, touched_at: datetime) -> None:
-    playlist.updated_at = touched_at
-    playlist.save(only=[Playlist.updated_at])
-
-
-def _playlist_counts(playlist_ids: list[int]) -> dict[int, int]:
-    return count_by_owner(PlaylistMovie, PlaylistMovie.playlist, playlist_ids)
-
-
 def _smart_filter(playlist: Playlist) -> SmartPlaylistFilterResource:
     return SmartPlaylistFilterResource.model_validate(playlist.filter_json or {})
 
 
-def _smart_movie_filters(playlist: Playlist) -> dict:
+def _smart_movie_filters(saved: SmartPlaylistFilterResource) -> dict:
     """把保存的筛选快照翻译成影片列表查询参数。
 
     空标签列表在影片列表语义里表示「不筛标签」，必须传 None；
     传空列表会被当成「命中 0 个标签」而清空整个列表。
     """
-    saved = _smart_filter(playlist)
     return {
         "statuses": saved.statuses or None,
         "status_match": saved.status_match,
@@ -229,25 +199,11 @@ def _smart_movie_filters(playlist: Playlist) -> dict:
     }
 
 
-def _smart_playlist_count(playlist: Playlist) -> int:
-    return movie_query_service.count_movies(**_smart_movie_filters(playlist))
-
-
 def _playlist_movie_count(playlist: Playlist) -> int:
     if playlist.kind == PLAYLIST_KIND_SMART:
-        return _smart_playlist_count(playlist)
-    return _playlist_counts([playlist.id]).get(playlist.id, 0)
-
-
-def _get_or_create_recently_played_playlist() -> Playlist:
-    """最近播放列表是系统单例，不允许外部创建多个实例。"""
-    playlist = Playlist.get_or_none(Playlist.kind == PLAYLIST_KIND_RECENTLY_PLAYED)
-    if playlist is not None:
-        return playlist
-    return Playlist.create(
-        kind=PLAYLIST_KIND_RECENTLY_PLAYED,
-        name=RECENTLY_PLAYED_PLAYLIST_NAME,
-        description=RECENTLY_PLAYED_PLAYLIST_DESCRIPTION,
+        return movie_query_service.count_movies(**_smart_movie_filters(_smart_filter(playlist)))
+    return count_by_owner(PlaylistMovie, PlaylistMovie.playlist, [playlist.id]).get(
+        playlist.id, 0
     )
 
 
@@ -266,16 +222,22 @@ def list_playlists(include_system: bool = True) -> list[PlaylistResource]:
     if not include_system:
         query = query.where(Playlist.kind.not_in(SYSTEM_KINDS))
     playlists = list(query)
-    counts = _playlist_counts([playlist.id for playlist in playlists])
-    resources: list[PlaylistResource] = []
-    for playlist in playlists:
-        movie_count = (
-            _smart_playlist_count(playlist)
-            if playlist.kind == PLAYLIST_KIND_SMART
-            else counts.get(playlist.id, 0)
+    counts = count_by_owner(
+        PlaylistMovie, PlaylistMovie.playlist, [playlist.id for playlist in playlists]
+    )
+    return [
+        PlaylistResource.from_playlist(
+            playlist,
+            movie_count=(
+                movie_query_service.count_movies(
+                    **_smart_movie_filters(_smart_filter(playlist))
+                )
+                if playlist.kind == PLAYLIST_KIND_SMART
+                else counts.get(playlist.id, 0)
+            ),
         )
-        resources.append(PlaylistResource.from_playlist(playlist, movie_count=movie_count))
-    return resources
+        for playlist in playlists
+    ]
 
 
 def create_playlist(payload: PlaylistCreateRequest) -> PlaylistResource:
@@ -297,16 +259,18 @@ def create_playlist(payload: PlaylistCreateRequest) -> PlaylistResource:
         for resolution in payload.filter.resolutions:
             resolution_interval(resolution)
     name = _normalize_name(payload.name)
-    description = _normalize_description(payload.description)
-    _ensure_name_not_reserved(name)
     _ensure_name_available(name)
     playlist = Playlist.create(
         name=name,
-        description=description,
+        description=(payload.description or "").strip(),
         kind=payload.kind,
         filter_json=payload.filter.model_dump() if payload.filter else None,
     )
-    movie_count = _smart_playlist_count(playlist) if is_smart else 0
+    movie_count = (
+        movie_query_service.count_movies(**_smart_movie_filters(payload.filter))
+        if is_smart and payload.filter is not None
+        else 0
+    )
     return PlaylistResource.from_playlist(playlist, movie_count=movie_count)
 
 
@@ -327,13 +291,11 @@ def update_playlist(playlist_id: int, payload: PlaylistUpdateRequest) -> Playlis
     # 名称和描述都是局部可更新字段，未传的字段保持原值。
     if "name" in update_data:
         name = _normalize_name(update_data["name"])
-        _ensure_name_not_reserved(name)
-        if name != playlist.name:
-            _ensure_name_available(name, exclude_playlist_id=playlist.id)
+        _ensure_name_available(name, exclude_playlist_id=playlist.id)
         playlist.name = name
 
     if "description" in update_data:
-        playlist.description = _normalize_description(update_data["description"])
+        playlist.description = (update_data["description"] or "").strip()
 
     if "filter" in update_data:
         if playlist.kind != PLAYLIST_KIND_SMART:
@@ -365,121 +327,6 @@ def delete_playlist(playlist_id: int) -> None:
     playlist.delete_instance(recursive=True)
 
 
-def _temporary_movie_filters(
-    *,
-    statuses: list[MovieListStatus] | None,
-    status_match: TagMatchMode | None,
-    watch_statuses: list[MovieWatchStatus] | None,
-    watch_match: TagMatchMode | None,
-    years: list[int] | None,
-    resolutions: list[str] | None,
-    tag_ids: list[int] | None,
-    tag_match: TagMatchMode | None,
-    media_tag_ids: list[int] | None,
-    media_tag_match: TagMatchMode | None,
-) -> dict:
-    """把详情页临时筛选转成影片查询参数。
-
-    None 表示沿用智能列表保存值；空列表/空标签表示临时清空该维度。
-    标签与媒体标签的空列表要转成 None，避免被影片查询解释成「命中 0 个标签」。
-    """
-    candidates = {
-        "statuses": statuses,
-        "status_match": status_match,
-        "watch_statuses": watch_statuses,
-        "watch_match": watch_match,
-        "years": years,
-        "resolutions": resolutions,
-        "tag_ids": None if tag_ids is None else (tag_ids or None),
-        "tag_match": tag_match,
-        "media_tag_ids": None if media_tag_ids is None else (media_tag_ids or None),
-        "media_tag_match": media_tag_match,
-    }
-    provided = {
-        "statuses": statuses is not None,
-        "status_match": status_match is not None,
-        "watch_statuses": watch_statuses is not None,
-        "watch_match": watch_match is not None,
-        "years": years is not None,
-        "resolutions": resolutions is not None,
-        "tag_ids": tag_ids is not None,
-        "tag_match": tag_match is not None,
-        "media_tag_ids": media_tag_ids is not None,
-        "media_tag_match": media_tag_match is not None,
-    }
-    return {key: val for key, val in candidates.items() if provided[key]}
-
-
-def _has_active_movie_filters(filters: dict) -> bool:
-    return any(
-        bool(filters.get(key))
-        for key in (
-            "statuses",
-            "watch_statuses",
-            "years",
-            "resolutions",
-            "tag_ids",
-            "media_tag_ids",
-        )
-    )
-
-
-def _list_smart_playlist_movies(
-    playlist: Playlist,
-    page: int,
-    page_size: int,
-    *,
-    sort: str | None,
-    temporary_filters: dict,
-) -> PageResponse[PlaylistMovieListItemResource]:
-    """智能列表没有成员表，列表内容由保存的筛选条件实时查询。
-
-    请求里显式传入的临时筛选按维度覆盖保存值；未传时回落到保存值。
-    排序同样是临时覆盖：未传时使用保存排序。
-    """
-    saved = _smart_filter(playlist)
-    filters = {**_smart_movie_filters(playlist), **temporary_filters}
-    total = movie_query_service.count_movies(**filters)
-    start = max(page - 1, 0) * page_size
-    effective_sort = sort
-    if sort and sort.strip():
-        order_by = _build_playlist_sort(sort)
-    else:
-        effective_sort = saved.sort
-        try:
-            order_by = _build_playlist_sort(saved.sort)
-        except ApiError:
-            # 保存的排序可能因评分维度被删等原因失效，退回默认排序保持列表可用。
-            order_by = None
-            effective_sort = None
-    if order_by is None:
-        order_by = [Movie.movie_number.asc()]
-        effective_sort = None
-    can_play_expression = playable_exists_expression().alias("can_play")
-    movie_query, _thin_cover_alias = with_movie_card_relations(
-        movie_query_service.filtered_movies_query(**filters).select_extend(
-            can_play_expression
-        )
-    )
-    if movie_query_service.needs_rating_join(effective_sort):
-        movie_query = movie_query.switch(Movie).join(
-            MovieRating, JOIN.LEFT_OUTER, on=(MovieRating.movie == Movie.id)
-        )
-    movies = list(movie_query.order_by(*order_by).offset(start).limit(page_size))
-    attach_movie_list_media(movies)
-    items: list[PlaylistMovieListItemResource] = []
-    for movie in movies:
-        # 智能列表没有关系行，用影片自身更新时间保持接口字段稳定。
-        movie.playlist_item_updated_at = movie.updated_at
-        items.append(PlaylistMovieListItemResource.from_attributes_model(movie))
-    return PageResponse[PlaylistMovieListItemResource](
-        items=items,
-        page=page,
-        page_size=page_size,
-        total=total,
-    )
-
-
 def list_playlist_movies(
     playlist_id: int,
     page: int = 1,
@@ -505,7 +352,6 @@ def list_playlist_movies(
     临时参数。不传 ``sort`` 时智能列表使用保存排序，普通列表按最近触达倒序。
     """
     playlist = _require_playlist(playlist_id)
-
     effective_resolutions = (
         resolutions
         if resolutions is not None
@@ -523,80 +369,98 @@ def list_playlist_movies(
     for value in effective_resolutions or []:
         resolution_interval(value)
 
-    temporary_filters = _temporary_movie_filters(
-        statuses=statuses,
-        status_match=status_match,
-        watch_statuses=effective_watch_statuses,
-        watch_match=watch_match,
-        years=years,
-        resolutions=effective_resolutions,
-        tag_ids=tag_ids,
-        tag_match=tag_match,
-        media_tag_ids=media_tag_ids,
-        media_tag_match=media_tag_match,
-    )
+    # None 表示沿用智能列表保存值；标签空列表转 None，避免被解释成「命中 0 个标签」。
+    raw_temp = {
+        "statuses": statuses,
+        "status_match": status_match,
+        "watch_statuses": effective_watch_statuses,
+        "watch_match": watch_match,
+        "years": years,
+        "resolutions": effective_resolutions,
+        "tag_ids": tag_ids,
+        "tag_match": tag_match,
+        "media_tag_ids": media_tag_ids,
+        "media_tag_match": media_tag_match,
+    }
+    temporary_filters = {
+        key: (val or None) if key in ("tag_ids", "media_tag_ids") else val
+        for key, val in raw_temp.items()
+        if val is not None
+    }
 
-    if playlist.kind == PLAYLIST_KIND_SMART:
-        return _list_smart_playlist_movies(
-            playlist,
-            page,
-            page_size,
-            sort=sort,
-            temporary_filters=temporary_filters,
+    is_smart = playlist.kind == PLAYLIST_KIND_SMART
+    can_play = playable_exists_expression().alias("can_play")
+    if is_smart:
+        saved = _smart_filter(playlist)
+        filters = {**_smart_movie_filters(saved), **temporary_filters}
+        base_query = movie_query_service.filtered_movies_query(**filters)
+        total = base_query.count()
+        effective_sort = sort
+        if sort and sort.strip():
+            order_by = _build_playlist_sort(sort)
+        else:
+            effective_sort = saved.sort
+            try:
+                order_by = _build_playlist_sort(saved.sort)
+            except ApiError:
+                # 保存的排序可能因评分维度被删等原因失效，退回默认排序保持列表可用。
+                order_by = None
+                effective_sort = None
+        if order_by is None:
+            order_by = [Movie.movie_number.asc()]
+            effective_sort = None
+        movie_query = base_query.select(Movie, can_play)
+    else:
+        base_query = (
+            Movie.select()
+            .join(PlaylistMovie, on=(PlaylistMovie.movie == Movie.id), attr="playlist_link")
+            .where(PlaylistMovie.playlist == playlist)
         )
-    start = max(page - 1, 0) * page_size
-    temp_movie_ids = None
-    if _has_active_movie_filters(temporary_filters):
-        temp_movie_ids = movie_query_service.filtered_movies_query(
-            **temporary_filters
-        ).select(Movie.id)
-    total_query = (
-        PlaylistMovie.select()
-        .join(Movie, on=(PlaylistMovie.movie == Movie.id))
-        .where(PlaylistMovie.playlist == playlist)
-    )
-    if temp_movie_ids is not None:
-        total_query = total_query.where(Movie.id.in_(temp_movie_ids))
-    total = total_query.count()
-    can_play_expression = playable_exists_expression().alias("can_play")
-    query, _thin_cover_alias = with_movie_card_relations(
-        PlaylistMovie.select(PlaylistMovie, Movie, can_play_expression)
-        .join(Movie, on=(PlaylistMovie.movie == Movie.id))
-        .switch(Movie)
-    )
-    query = query.switch(PlaylistMovie).where(PlaylistMovie.playlist == playlist)
-    if temp_movie_ids is not None:
-        query = query.where(Movie.id.in_(temp_movie_ids))
-    order_by = _build_playlist_sort(sort)
-    if movie_query_service.needs_rating_join(sort):
+        if any(
+            bool(temporary_filters.get(k))
+            for k in (
+                "statuses",
+                "watch_statuses",
+                "years",
+                "resolutions",
+                "tag_ids",
+                "media_tag_ids",
+            )
+        ):
+            base_query = base_query.where(
+                Movie.id.in_(
+                    movie_query_service.filtered_movies_query(**temporary_filters).select(
+                        Movie.id
+                    )
+                )
+            )
+        total = base_query.count()
+        effective_sort = sort
+        order_by = _build_playlist_sort(sort) or [
+            PlaylistMovie.updated_at.desc(),
+            PlaylistMovie.id.desc(),
+        ]
+        movie_query = base_query.select(Movie, PlaylistMovie, can_play).switch(Movie)
+
+    query, _thin_cover_alias = with_movie_card_relations(movie_query)
+    if movie_query_service.needs_rating_join(effective_sort):
         query = query.switch(Movie).join(
             MovieRating, JOIN.LEFT_OUTER, on=(MovieRating.movie == Movie.id)
         )
-    if order_by is None:
-        order_by = [PlaylistMovie.updated_at.desc(), PlaylistMovie.id.desc()]
-    links = list(query.order_by(*order_by).offset(start).limit(page_size))
-    attach_movie_list_media([link.movie for link in links])
-    items: list[PlaylistMovieListItemResource] = []
-    for link in links:
-        # schema 读取的是 Movie 对象，所以把列表关系上的附加信息临时挂回 movie 实例。
-        link.movie.playlist_item_updated_at = link.updated_at
-        items.append(PlaylistMovieListItemResource.from_attributes_model(link.movie))
+    start = max(page - 1, 0) * page_size
+    movies = list(query.order_by(*order_by).offset(start).limit(page_size))
+    attach_movie_list_media(movies)
+    for movie in movies:
+        # 智能列表没有关系行，用影片自身更新时间保持接口字段稳定。
+        movie.playlist_item_updated_at = (
+            movie.updated_at if is_smart else movie.playlist_link.updated_at
+        )
     return PageResponse[PlaylistMovieListItemResource](
-        items=items,
+        items=PlaylistMovieListItemResource.from_items(movies),
         page=page,
         page_size=page_size,
         total=total,
     )
-
-
-def _bucket_for_level(level: int | None) -> str | None:
-    """按序号把影片归入最高命中档位；无法解析的取 None 不计入。"""
-    if level is None:
-        return None
-    for label, threshold in RESOLUTION_LEVELS:
-        if level >= threshold:
-            return label
-    return None
 
 
 def list_playlist_resolutions(playlist_id: int) -> list[PlaylistResolutionOption]:
@@ -606,7 +470,9 @@ def list_playlist_resolutions(playlist_id: int) -> list[PlaylistResolutionOption
     """
     playlist = _require_playlist(playlist_id)
     if playlist.kind == PLAYLIST_KIND_SMART:
-        base = movie_query_service.filtered_movies_query(**_smart_movie_filters(playlist))
+        base = movie_query_service.filtered_movies_query(
+            **_smart_movie_filters(_smart_filter(playlist))
+        )
     else:
         base = (
             Movie.select()
@@ -623,7 +489,12 @@ def list_playlist_resolutions(playlist_id: int) -> list[PlaylistResolutionOption
     )
     counts: dict[str, int] = {}
     for row in query:
-        label = _bucket_for_level(row.max_level)
+        if row.max_level is None:
+            continue
+        label = next(
+            (name for name, threshold in RESOLUTION_LEVELS if row.max_level >= threshold),
+            None,
+        )
         if label is not None:
             counts[label] = counts.get(label, 0) + 1
     return [
@@ -633,30 +504,40 @@ def list_playlist_resolutions(playlist_id: int) -> list[PlaylistResolutionOption
     ]
 
 
-def _upsert_playlist_movie(playlist: Playlist, movie: Movie) -> None:
+def _upsert_playlist_movies(playlist: Playlist, movie_ids: list[int]) -> None:
+    unique_ids = list(dict.fromkeys(movie_ids))
+    if not unique_ids:
+        return
     touched_at = utc_now_for_db()
-    playlist_movie = PlaylistMovie.get_or_none(
-        PlaylistMovie.playlist == playlist,
-        PlaylistMovie.movie == movie,
-    )
-    if playlist_movie is None:
-        PlaylistMovie.create(
-            playlist=playlist,
-            movie=movie,
-            created_at=touched_at,
-            updated_at=touched_at,
-        )
-    else:
-        playlist_movie.updated_at = touched_at
-        playlist_movie.save(only=[PlaylistMovie.updated_at])
-    # 无论是新加还是重新加入，都把列表本身更新时间往前推，便于 UI 按最近活跃排序。
-    _touch_playlist(playlist, touched_at)
+    rows = [
+        {
+            "playlist": playlist.id,
+            "movie": movie_id,
+            "created_at": touched_at,
+            "updated_at": touched_at,
+        }
+        for movie_id in unique_ids
+    ]
+    with get_database().atomic():
+        PlaylistMovie.insert_many(rows).on_conflict(
+            conflict_target=[PlaylistMovie.playlist, PlaylistMovie.movie],
+            update={PlaylistMovie.updated_at: EXCLUDED.updated_at},
+        ).execute()
+        # 无论是新加还是重新加入，都把列表本身更新时间往前推，便于 UI 按最近活跃排序。
+        playlist.updated_at = touched_at
+        playlist.save(only=[Playlist.updated_at])
 
 
 def add_movie_to_playlist(playlist_id: int, movie_number: str) -> None:
     playlist = _require_member_mutable_playlist(playlist_id)
-    movie = _require_movie(movie_number)
-    _upsert_playlist_movie(playlist, movie)
+    movie = require_record(
+        Movie,
+        Movie.movie_number == movie_number,
+        error_code="movie_not_found",
+        error_message="Movie not found",
+        error_details={"movie_number": movie_number},
+    )
+    _upsert_playlist_movies(playlist, [movie.id])
 
 
 def add_movies_to_playlist(
@@ -665,54 +546,19 @@ def add_movies_to_playlist(
 ) -> PlaylistMovieBatchAddResponse:
     """批量加入影片；不存在的番号跳过，其余成员幂等写入。"""
     playlist = _require_member_mutable_playlist(playlist_id)
-    movies = list(Movie.select().where(Movie.movie_number.in_(movie_numbers)))
-    movies_by_number = {movie.movie_number: movie for movie in movies}
-    found_numbers = [
-        movie_number
-        for movie_number in movie_numbers
-        if movie_number in movies_by_number
-    ]
+    movies_by_number = {
+        movie.movie_number: movie
+        for movie in Movie.select().where(Movie.movie_number.in_(movie_numbers))
+    }
+    found_numbers = [n for n in movie_numbers if n in movies_by_number]
     skipped = [
-        PlaylistMovieBatchAddSkippedItem(
-            movie_number=movie_number,
-            reason="movie_not_found",
-        )
-        for movie_number in movie_numbers
-        if movie_number not in movies_by_number
+        PlaylistMovieBatchAddSkippedItem(movie_number=n, reason="movie_not_found")
+        for n in movie_numbers
+        if n not in movies_by_number
     ]
-    if found_numbers:
-        touched_at = utc_now_for_db()
-        movie_ids = [movies_by_number[number].id for number in found_numbers]
-        with get_database().atomic():
-            existing_movie_ids = {
-                link.movie_id
-                for link in PlaylistMovie.select().where(
-                    PlaylistMovie.playlist == playlist,
-                    PlaylistMovie.movie.in_(movie_ids),
-                )
-            }
-            missing_movie_ids = [
-                movie_id
-                for movie_id in movie_ids
-                if movie_id not in existing_movie_ids
-            ]
-            if missing_movie_ids:
-                PlaylistMovie.insert_many(
-                    [
-                        {
-                            "playlist": playlist.id,
-                            "movie": movie_id,
-                            "created_at": touched_at,
-                            "updated_at": touched_at,
-                        }
-                        for movie_id in missing_movie_ids
-                    ]
-                ).on_conflict_ignore().execute()
-            PlaylistMovie.update(updated_at=touched_at).where(
-                PlaylistMovie.playlist == playlist,
-                PlaylistMovie.movie.in_(movie_ids),
-            ).execute()
-            _touch_playlist(playlist, touched_at)
+    _upsert_playlist_movies(
+        playlist, [movies_by_number[number].id for number in found_numbers]
+    )
     return PlaylistMovieBatchAddResponse(
         requested_count=len(movie_numbers),
         updated_count=len(found_numbers),
@@ -735,12 +581,20 @@ def remove_movie_from_playlist(playlist_id: int, movie_number: str) -> None:
         .execute()
     )
     if deleted_count:
-        _touch_playlist(playlist, utc_now_for_db())
+        playlist.updated_at = utc_now_for_db()
+        playlist.save(only=[Playlist.updated_at])
 
 
 def touch_recently_played(movie: Movie) -> None:
     """把影片写入系统最近播放列表，并刷新排序时间。"""
-    _upsert_playlist_movie(_get_or_create_recently_played_playlist(), movie)
+    playlist = Playlist.get_or_none(Playlist.kind == PLAYLIST_KIND_RECENTLY_PLAYED)
+    if playlist is None:
+        playlist = Playlist.create(
+            kind=PLAYLIST_KIND_RECENTLY_PLAYED,
+            name=RECENTLY_PLAYED_PLAYLIST_NAME,
+            description=RECENTLY_PLAYED_PLAYLIST_DESCRIPTION,
+        )
+    _upsert_playlist_movies(playlist, [movie.id])
 
 
 def list_movie_playlists(movie: Movie) -> list[PlaylistSummaryResource]:

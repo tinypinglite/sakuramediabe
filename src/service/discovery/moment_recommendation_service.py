@@ -175,15 +175,16 @@ def _infer_seed_vector(embedder, seed: _MomentSeed) -> list[float] | None:
 def _add_candidate(
     candidates_by_thumbnail_id: dict[int, _MomentCandidate],
     candidate: _MomentCandidate,
-) -> None:
+) -> int:
     existing = candidates_by_thumbnail_id.get(candidate.thumbnail.id)
     if existing is None:
         candidates_by_thumbnail_id[candidate.thumbnail.id] = candidate
-        return
+        return 1
     existing_key = (existing.score, -STRATEGY_PRIORITY.get(existing.strategy, 99))
     candidate_key = (candidate.score, -STRATEGY_PRIORITY.get(candidate.strategy, 99))
     if candidate_key > existing_key:
         candidates_by_thumbnail_id[candidate.thumbnail.id] = candidate
+    return 0
 
 
 def _collect_visual_candidates(
@@ -218,23 +219,19 @@ def _collect_visual_candidates(
             if hit.thumbnail_id == seed.thumbnail.id:
                 continue
             thumbnail = thumbnails_by_id.get(hit.thumbnail_id)
-            if thumbnail is None or not thumbnail.media.valid:
+            if thumbnail is None:
                 continue
             media = thumbnail.media
             movie = media.movie
             # 推荐时刻只面向单部影片，视觉召回也要排除合集条目。
-            if movie.is_collection:
-                continue
-            # 双层排除种子所属影片，避免旧索引或测试替身漏传过滤条件时引入同片时刻。
-            if movie.id == seed.movie.id:
+            if movie.is_collection or movie.id == seed.movie.id:
                 continue
             score = (
                 0.75 * float(hit.score)
                 + 0.15 * _heat_score(movie)
                 + 0.10 * seed.recency_score
             )
-            before_count = len(candidates_by_thumbnail_id)
-            _add_candidate(
+            added_count += _add_candidate(
                 candidates_by_thumbnail_id,
                 _MomentCandidate(
                     thumbnail=thumbnail,
@@ -249,25 +246,7 @@ def _collect_visual_candidates(
                     visual_score=float(hit.score),
                 ),
             )
-            if len(candidates_by_thumbnail_id) > before_count:
-                added_count += 1
     return added_count
-
-
-def _choose_thumbnail_from_media_thumbnails(
-    media: Media,
-    thumbnails: Sequence[MediaThumbnail],
-    target_ratio: float | None,
-) -> MediaThumbnail | None:
-    if not thumbnails:
-        return None
-    ratio = POPULAR_TARGET_RATIO if target_ratio is None else target_ratio
-    desired_offset = int((media.duration_seconds or 0) * ratio)
-    if desired_offset <= 0:
-        desired_offset = int(thumbnails[len(thumbnails) // 2].offset)
-    return min(
-        thumbnails, key=lambda item: (abs(int(item.offset) - desired_offset), item.id)
-    )
 
 
 def _load_thumbnails_by_movie_ids(
@@ -294,34 +273,30 @@ def _choose_thumbnail_from_movie_thumbnails(
     thumbnails_by_media_id: dict[int, list[MediaThumbnail]],
     target_ratio: float | None,
 ) -> tuple[Media, MediaThumbnail] | None:
-    candidates: list[tuple[int, int, int, Media, MediaThumbnail]] = []
+    ratio = POPULAR_TARGET_RATIO if target_ratio is None else target_ratio
+    best: tuple[int, int, int, Media, MediaThumbnail] | None = None
     for media_thumbnails in thumbnails_by_media_id.values():
-        media = media_thumbnails[0].media
-        thumbnail = _choose_thumbnail_from_media_thumbnails(
-            media, media_thumbnails, target_ratio
-        )
-        if thumbnail is None:
+        if not media_thumbnails:
             continue
+        media = media_thumbnails[0].media
         # 按每条媒体自身时长计算目标时间点，避免第一条媒体缺缩略图时误跳过整部影片。
-        ratio = POPULAR_TARGET_RATIO if target_ratio is None else target_ratio
         desired_offset = int((media.duration_seconds or 0) * ratio)
         if desired_offset <= 0:
-            desired_offset = int(thumbnail.offset)
-        candidates.append(
-            (
-                abs(int(thumbnail.offset) - desired_offset),
-                media.id,
-                thumbnail.id,
-                media,
-                thumbnail,
-            )
+            desired_offset = int(media_thumbnails[len(media_thumbnails) // 2].offset)
+        thumbnail = min(
+            media_thumbnails,
+            key=lambda item: (abs(int(item.offset) - desired_offset), item.id),
         )
-    if not candidates:
-        return None
-    _distance, _media_id, _thumbnail_id, media, thumbnail = min(
-        candidates, key=lambda item: item[:3]
-    )
-    return media, thumbnail
+        candidate = (
+            abs(int(thumbnail.offset) - desired_offset),
+            media.id,
+            thumbnail.id,
+            media,
+            thumbnail,
+        )
+        if best is None or candidate[:3] < best[:3]:
+            best = candidate
+    return (best[3], best[4]) if best is not None else None
 
 
 def _collect_similar_movie_candidates(
@@ -367,8 +342,7 @@ def _collect_similar_movie_candidates(
                 + 0.20 * _heat_score(movie)
                 + 0.15 * seed.recency_score
             )
-            before_count = len(candidates_by_thumbnail_id)
-            _add_candidate(
+            added_count += _add_candidate(
                 candidates_by_thumbnail_id,
                 _MomentCandidate(
                     thumbnail=thumbnail,
@@ -383,8 +357,6 @@ def _collect_similar_movie_candidates(
                     movie_similarity_score=hit.score,
                 ),
             )
-            if len(candidates_by_thumbnail_id) > before_count:
-                added_count += 1
     return added_count
 
 
@@ -415,8 +387,7 @@ def _collect_popular_candidates(
                 continue
             media, thumbnail = selected
             score = 0.60 * _heat_score(movie)
-            before_count = len(candidates_by_thumbnail_id)
-            _add_candidate(
+            added_count += _add_candidate(
                 candidates_by_thumbnail_id,
                 _MomentCandidate(
                     thumbnail=thumbnail,
@@ -427,8 +398,6 @@ def _collect_popular_candidates(
                     reason=REASON_TEXTS[STRATEGY_POPULAR],
                 ),
             )
-            if len(candidates_by_thumbnail_id) > before_count:
-                added_count += 1
             if len(candidates_by_thumbnail_id) >= limit:
                 return added_count
     return added_count
@@ -571,13 +540,7 @@ def generate_recommendations(
         if rows:
             MomentRecommendation.insert_many(rows).execute()
 
-    return {
-        "seed_points": len(seeds),
-        "visual_candidates": visual_candidates,
-        "similar_candidates": similar_candidates,
-        "popular_candidates": popular_candidates,
-        "stored_items": len(ranked),
-    }
+    return build_summary(len(ranked))
 
 
 def list_items(
@@ -594,10 +557,7 @@ def list_items(
     total = valid_recommendation_query.count()
     # 分页与 total 都基于仍然有效的媒体，避免失效推荐占用页面槽位。
     generated_row = (
-        MomentRecommendation.select(MomentRecommendation.generated_at)
-        .join(Media)
-        .join(Movie, on=(Media.movie == Movie.movie_number))
-        .where(Media.valid == True, Movie.is_blacklisted == False)
+        valid_recommendation_query.select(MomentRecommendation.generated_at)
         .order_by(MomentRecommendation.generated_at.desc())
         .first()
     )

@@ -60,18 +60,14 @@ def create_new_media_reminder(
         return None
 
     first_item = unique_items[0]
-    related_resource_id = first_item.get("movie_id")
-    if related_resource_id is None:
-        related_resource_id = first_item.get("id")
+    related_resource_id = first_item.get("movie_id") or first_item.get("id")
     draft = NotificationDraft(
         category="reminder",
         title=translate("notifications.new_media.title"),
         content=translate("notifications.new_media.content", count=len(unique_items)),
         related_task_run_id=related_task_run_id,
         related_resource_type="movie",
-        related_resource_id=(
-            related_resource_id if isinstance(related_resource_id, int) else None
-        ),
+        related_resource_id=related_resource_id,
     )
     if related_task_run_id is None:
         # 保留通用入口的旧行为；下载导入链路始终会提供 task run。
@@ -96,30 +92,11 @@ def _require_import_library(library_id: int) -> MediaLibrary:
     return library
 
 
-def _validate_import_source(request: ImportRequest, library: MediaLibrary) -> None:
-    from src.service.transfers.imports import import_service
-
-    import_service.validate_import_source(
-        library,
-        source_ref=request.source_ref,
-        source_disposition=request.source_disposition,
-    )
-
-
-def _task_name(request: ImportRequest) -> str:
-    key = (
-        "tasks.library_import.title.jav_import"
-        if request.media_kind == "jav"
-        else "tasks.library_import.title.video_import"
-    )
-    return translate(key)
-
-
 def _set_download_status(download_task_id: int | None, status: str) -> None:
     if download_task_id is None:
         return
     DownloadTask.update(import_status=status).where(
-        DownloadTask.id == int(download_task_id)
+        DownloadTask.id == download_task_id
     ).execute()
 
 
@@ -135,11 +112,6 @@ def _require_import_task_run(
     return task_run
 
 
-def _ensure_retryable_task(task_run: BackgroundTaskRun) -> None:
-    if task_run.state not in {"completed", "failed"}:
-        raise ApiError(409, "import_task_not_finished", "导入任务尚未完成")
-
-
 def _find_failure_item(task_run: BackgroundTaskRun, item_id: str) -> dict[str, Any]:
     for item in (task_run.result_summary or {}).get("failed_files", []):
         if item.get("id") == item_id:
@@ -147,19 +119,27 @@ def _find_failure_item(task_run: BackgroundTaskRun, item_id: str) -> dict[str, A
     raise ApiError(404, "failed_item_not_found", "导入失败项不存在")
 
 
-def _ensure_searchable_failure_item(item: dict[str, Any]) -> None:
+def _can_manual_search(item: dict[str, Any]) -> bool:
+    return (
+        item.get("state", "pending") == "pending"
+        and item.get("is_video") is True
+        and item.get("media_kind") == "jav"
+        and item.get("reason") in MANUAL_SEARCH_FAILURE_REASONS
+    )
+
+
+def _ensure_searchable_failure_item(
+    task_run: BackgroundTaskRun, item: dict[str, Any]
+) -> None:
+    if task_run.state not in {"completed", "failed"}:
+        raise ApiError(409, "import_task_not_finished", "导入任务尚未完成")
     if item.get("state", "pending") != "pending":
         raise ApiError(409, "failed_item_not_pending", "失败项当前不在待处理状态")
-    if (
-        item.get("media_kind") != "jav"
-        or item.get("is_video") is not True
-        or item.get("reason") not in MANUAL_SEARCH_FAILURE_REASONS
-    ):
+    if not _can_manual_search(item):
         raise ApiError(409, "failed_item_search_unavailable", "该失败项不支持手动元数据搜索")
 
 
 def _failure_item_resource(item: dict[str, Any]) -> ImportFailedItemResource:
-    state = item["state"]
     return ImportFailedItemResource(
         id=item["id"],
         relative_path=item["relative_path"],
@@ -168,17 +148,12 @@ def _failure_item_resource(item: dict[str, Any]) -> ImportFailedItemResource:
         reason=item["reason"],
         detail=item["detail"],
         kind=item["kind"],
-        state=state,
+        state=item["state"],
         retry_task_run_id=item["retry_task_run_id"],
         resolved_movie_id=item["resolved_movie_id"],
         resolved_media_id=item["resolved_media_id"],
         last_retry_error=item["last_retry_error"],
-        can_manual_search=(
-            state == "pending"
-            and item["is_video"]
-            and item["media_kind"] == "jav"
-            and item["reason"] in MANUAL_SEARCH_FAILURE_REASONS
-        ),
+        can_manual_search=_can_manual_search(item),
     )
 
 
@@ -220,66 +195,67 @@ def enqueue(
     plugin_id: str | None = None,
     allowed_download_statuses: set[str] | None = None,
 ) -> ImportAcceptedResponse:
+    from src.service.transfers.imports import import_service
+
     library = _require_import_library(request.library_id)
-    _validate_import_source(request, library)
+    import_service.validate_import_source(
+        library,
+        source_ref=request.source_ref,
+        source_disposition=request.source_disposition,
+    )
     scope_key = library_import_scope_key(library=library)
-    try:
-        with get_database().atomic():
-            download_task = None
-            if download_task_id is not None:
-                # 锁定下载任务再裁决，避免并发提交为同一任务建出两个导入任务。
-                download_task = (
-                    DownloadTask.select()
-                    .where(DownloadTask.id == download_task_id)
-                    .for_update()
-                    .get_or_none()
-                )
-                if download_task is None:
-                    raise ApiError(404, "download_task_not_found", "下载任务不存在")
-                if (
-                    allowed_download_statuses is not None
-                    and download_task.import_status not in allowed_download_statuses
-                ):
-                    raise ApiError(
-                        409,
-                        "download_task_import_conflict",
-                        "该任务的导入已完成或正在进行",
-                        {
-                            "task_id": download_task.id,
-                            "import_status": download_task.import_status,
-                        },
-                    )
-            params = request.model_dump()
-            params["download_task_id"] = download_task_id
-            if plugin_id is not None:
-                # 归属标记只给插件门面回读自己的任务用，不参与导入语义。
-                params["plugin_id"] = plugin_id
-            if download_task is not None:
-                # 下载任务导入只认准该任务的目标番号，资源包里的其它番号一律忽略。
-                params["target_movie_number"] = (
-                    download_task.movie if request.media_kind == "jav" else None
-                )
-            task_run = task_runs.create_task_run(
-                task_key=IMPORT_TASK_KEY,
-                task_name=task_name or _task_name(request),
-                trigger_type=trigger_type,
-                scope_key=scope_key,
-                params=params,
+    default_task_name = translate(
+        "tasks.library_import.title.jav_import"
+        if request.media_kind == "jav"
+        else "tasks.library_import.title.video_import"
+    )
+    with get_database().atomic():
+        download_task = None
+        if download_task_id is not None:
+            # 锁定下载任务再裁决，避免并发提交为同一任务建出两个导入任务。
+            download_task = (
+                DownloadTask.select()
+                .where(DownloadTask.id == download_task_id)
+                .for_update()
+                .get_or_none()
             )
-            if download_task is not None:
-                DownloadTask.update(
-                    import_status=IMPORT_STATUS_RUNNING,
-                    import_task_run=task_run,
-                ).where(DownloadTask.id == download_task.id).execute()
-    except ApiError:
-        raise
-    except Exception as exc:
-        raise ApiError(
-            502,
-            "import_task_create_failed",
-            "媒体导入任务入队失败",
-            {"detail": str(exc)},
-        ) from exc
+            if download_task is None:
+                raise ApiError(404, "download_task_not_found", "下载任务不存在")
+            if (
+                allowed_download_statuses is not None
+                and download_task.import_status not in allowed_download_statuses
+            ):
+                raise ApiError(
+                    409,
+                    "download_task_import_conflict",
+                    "该任务的导入已完成或正在进行",
+                    {
+                        "task_id": download_task.id,
+                        "import_status": download_task.import_status,
+                    },
+                )
+        params = request.model_dump()
+        params["download_task_id"] = download_task_id
+        if plugin_id is not None:
+            # 归属标记只给插件门面回读自己的任务用，不参与导入语义。
+            params["plugin_id"] = plugin_id
+        if download_task is not None:
+            # 下载任务导入只认准该任务的目标番号，资源包里的其它番号一律忽略。
+            params["target_movie_number"] = (
+                download_task.movie if request.media_kind == "jav" else None
+            )
+        task_run = task_runs.create_task_run(
+            task_key=IMPORT_TASK_KEY,
+            task_name=task_name or default_task_name,
+            trigger_type=trigger_type,
+            scope_key=scope_key,
+            params=params,
+        )
+        if download_task is not None:
+            DownloadTask.update(
+                import_status=IMPORT_STATUS_RUNNING,
+                import_task_run=task_run,
+            ).where(DownloadTask.id == download_task.id).execute()
     return ImportAcceptedResponse(
         task_run_id=task_run.id,
         task_key=task_run.task_key,
@@ -380,9 +356,8 @@ def search_failed_item(
     from src.service.transfers.imports import metadata_search_service
 
     task_run = _require_import_task_run(task_run_id)
-    _ensure_retryable_task(task_run)
     item = _find_failure_item(task_run, item_id)
-    _ensure_searchable_failure_item(item)
+    _ensure_searchable_failure_item(task_run, item)
     return metadata_search_service.search_by_number(movie_number)
 
 
@@ -397,15 +372,12 @@ def enqueue_failed_item_retry(
     metadata_search_service.resolve_candidate_reference(candidate_id)
     with get_database().atomic():
         task_run = _require_import_task_run(task_run_id, for_update=True)
-        _ensure_retryable_task(task_run)
         item = _find_failure_item(task_run, item_id)
-        _ensure_searchable_failure_item(item)
+        _ensure_searchable_failure_item(task_run, item)
         source_ref = item.get("source_ref")
-        if not isinstance(source_ref, dict) or not source_ref:
-            raise ApiError(409, "failed_item_source_unavailable", "失败项的源文件信息已不可用")
         library_id = item.get("library_id")
-        if not isinstance(library_id, int) or isinstance(library_id, bool):
-            raise ApiError(409, "failed_item_source_unavailable", "失败项缺少媒体库信息")
+        if not isinstance(source_ref, dict) or not source_ref or not library_id:
+            raise ApiError(409, "failed_item_source_unavailable", "失败项的源文件信息已不可用")
         library = _require_import_library(library_id)
         scope_key = library_import_scope_key(library=library)
         params = {
@@ -652,17 +624,12 @@ def execute(reporter, params: dict) -> dict:
 
 
 def _restore_failure_item(
-    original_task_run_id,
-    item_id,
+    original_task_run_id: int | None,
+    item_id: str | None,
     retry_task_run_id: int,
     error_message: str | None,
 ) -> int:
-    if (
-        not isinstance(original_task_run_id, int)
-        or isinstance(original_task_run_id, bool)
-        or not isinstance(item_id, str)
-        or not item_id
-    ):
+    if not original_task_run_id or not item_id:
         return 0
     with get_database().atomic():
         task_run = (
@@ -673,30 +640,33 @@ def _restore_failure_item(
         )
         if task_run is None or task_run.task_key != IMPORT_TASK_KEY:
             return 0
-        item = next(
-            (
-                current
-                for current in (task_run.result_summary or {}).get("failed_files", [])
-                if current.get("id") == item_id
-            ),
-            None,
-        )
-        if (
-            item is None
-            or item.get("state") != "queued"
-            or item.get("retry_task_run_id") != retry_task_run_id
-        ):
+        summary = dict(task_run.result_summary or {})
+        raw_items = summary.get("failed_files", [])
+        updated_items = []
+        restored = 0
+        for item in raw_items:
+            if (
+                item.get("id") == item_id
+                and item.get("state") == "queued"
+                and item.get("retry_task_run_id") == retry_task_run_id
+            ):
+                updated_items.append(
+                    {
+                        **item,
+                        "state": "pending",
+                        "last_retry_error": item.get("last_retry_error")
+                        or error_message
+                        or translate("tasks.library_import.progress.retry_interrupted"),
+                    }
+                )
+                restored = 1
+            else:
+                updated_items.append(item)
+        if not restored:
             return 0
-        _replace_failure_item(
-            task_run,
-            item_id,
-            {
-                "state": "pending",
-                "last_retry_error": item.get("last_retry_error")
-                or error_message
-                or translate("tasks.library_import.progress.retry_interrupted"),
-            },
-        )
+        summary["failed_files"] = updated_items
+        task_run.result_summary = summary
+        task_run.save(only=[BackgroundTaskRun.result_summary])
         return 1
 
 
@@ -710,7 +680,7 @@ def _restore_interrupted_failure_item_retries() -> int:
     ).where(
         (BackgroundTaskRun.task_key == IMPORT_TASK_KEY)
         & (BackgroundTaskRun.state == "failed")
-        & BackgroundTaskRun.params.contains('"retry_failed_file"')
+        & BackgroundTaskRun.params.cast("TEXT").contains('"retry_failed_file"')
     )
     for task_run in retry_runs:
         params = task_run.params or {}

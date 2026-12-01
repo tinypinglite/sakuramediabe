@@ -119,8 +119,6 @@ def _build_thumbnail_item(
         return None
     media = thumbnail.media
     movie = media.movie
-    if not media.valid:
-        return None
     return ImageSearchResultItemResource(
         thumbnail_id=thumbnail.id,
         media_id=media.id,
@@ -250,21 +248,30 @@ class ImageSearchService:
                 exc.details,
             ) from exc
 
-    def _create_session(
+    def _create_session_from_embed(
         self,
+        embed_fn: Callable[[], Sequence[float]],
         *,
-        vector: Sequence[float],
         page_size: int | None,
         movie_ids: Sequence[int] | None,
         exclude_movie_ids: Sequence[int] | None,
         score_threshold: float | None,
     ):
+        normalized_page_size = _normalize_page_size(page_size)
+        if score_threshold is not None and not 0 <= float(score_threshold) <= 1:
+            raise ValueError("score_threshold must be between 0 and 1")
+        self._ensure_searchable_index()
+        try:
+            # 远端推理不可用时直接中止建会话，避免写入无法使用的查询会话。
+            vector = embed_fn()
+        except EmbeddingClientError as exc:
+            raise ApiError(exc.status_code, exc.error_code, exc.message) from exc
         _purge_expired_sessions()
         now = utc_now_for_db()
         session = ImageSearchSession.create(
             session_id=uuid.uuid4().hex,
             status="ready",
-            page_size=_normalize_page_size(page_size),
+            page_size=normalized_page_size,
             query_vector=[float(item) for item in vector],
             movie_ids=_normalize_ids(movie_ids),
             exclude_movie_ids=_normalize_ids(exclude_movie_ids),
@@ -287,19 +294,9 @@ class ImageSearchService:
     ):
         if not image_bytes:
             raise ValueError("image file is empty")
-        normalized_page_size = _normalize_page_size(page_size)
-        if score_threshold is not None and not 0 <= float(score_threshold) <= 1:
-            raise ValueError("score_threshold must be between 0 and 1")
-
-        self._ensure_searchable_index()
-        try:
-            vector = self.embedder.embed_images([image_bytes])[0]
-        except EmbeddingClientError as exc:
-            # 远端推理不可用时直接中止建会话，避免写入无法使用的查询会话。
-            raise ApiError(exc.status_code, exc.error_code, exc.message) from exc
-        return self._create_session(
-            vector=vector,
-            page_size=normalized_page_size,
+        return self._create_session_from_embed(
+            lambda: self.embedder.embed_images([image_bytes])[0],
+            page_size=page_size,
             movie_ids=movie_ids,
             exclude_movie_ids=exclude_movie_ids,
             score_threshold=score_threshold,
@@ -313,17 +310,9 @@ class ImageSearchService:
         exclude_movie_ids: Sequence[int] | None = None,
         score_threshold: float | None = None,
     ):
-        if score_threshold is not None and not 0 <= float(score_threshold) <= 1:
-            raise ValueError("score_threshold must be between 0 and 1")
-        normalized_page_size = _normalize_page_size(page_size)
-        self._ensure_searchable_index()
-        try:
-            vector = self.embedder.embed_texts([text])[0]
-        except EmbeddingClientError as exc:
-            raise ApiError(exc.status_code, exc.error_code, exc.message) from exc
-        return self._create_session(
-            vector=vector,
-            page_size=normalized_page_size,
+        return self._create_session_from_embed(
+            lambda: self.embedder.embed_texts([text])[0],
+            page_size=page_size,
             movie_ids=movie_ids,
             exclude_movie_ids=exclude_movie_ids,
             score_threshold=score_threshold,
