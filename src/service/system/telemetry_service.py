@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -18,6 +19,10 @@ from src.service.system.status_service import resolve_backend_version
 
 CPU_MODEL_MAX_LENGTH = 128
 CPUINFO_PATH = Path("/proc/cpuinfo")
+DEVICE_TREE_MODEL_PATH = Path("/proc/device-tree/model")
+_GENERIC_CPU_ARCHITECTURES = frozenset(
+    {"i386", "i686", "x86_64", "amd64", "arm", "arm64", "aarch64"}
+)
 TELEMETRY_ENDPOINT = (
     "https://pswhnebzlzdcdljzvrqa.supabase.co/functions/v1/telemetry/v1/heartbeats"
 )
@@ -32,20 +37,56 @@ def _linux_cpu_model() -> str | None:
     try:
         cpuinfo = CPUINFO_PATH.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        cpuinfo = ""
     for line in cpuinfo.splitlines():
         key, separator, value = line.partition(":")
-        if separator and key.strip().lower() == "model name":
-            return value.strip() or None
+        if separator and key.strip().lower() == "model name" and (stripped := value.strip()):
+            return stripped
+    # ARM64 Linux 的 /proc/cpuinfo 通常不含 model name，回退读设备树型号。
+    try:
+        model = DEVICE_TREE_MODEL_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return model.replace("\x00", "").strip() or None
+
+
+def _darwin_cpu_model() -> str | None:
+    for key in ("machdep.cpu.brand_string", "hw.model"):
+        try:
+            result = subprocess.run(
+                ["sysctl", "-n", key],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except OSError:
+            return None
+        if result.returncode == 0 and (value := result.stdout.strip()):
+            return value
     return None
 
 
 def _cpu_model() -> str | None:
-    for candidate in (_linux_cpu_model(), platform.processor()):
-        if candidate:
-            model = " ".join(candidate.split())[:CPU_MODEL_MAX_LENGTH]
-            if model:
-                return model
+    system_name = platform.system()
+    candidates: tuple[str | None, ...]
+    if system_name == "Linux":
+        candidates = (_linux_cpu_model(), platform.processor())
+    elif system_name == "Darwin":
+        candidates = (_darwin_cpu_model(),)
+    else:
+        candidates = (platform.processor(),)
+    machine = platform.machine().strip().lower()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        model = " ".join(candidate.split())[:CPU_MODEL_MAX_LENGTH]
+        if not model:
+            continue
+        # 过滤仅返回架构名的退化值（如 macOS 的 i386/arm 或 ARM64 Linux 的 aarch64），避免污染聚合统计。
+        if model.lower() in _GENERIC_CPU_ARCHITECTURES or model.lower() == machine:
+            continue
+        return model
     return None
 
 

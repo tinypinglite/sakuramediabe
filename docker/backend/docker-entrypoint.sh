@@ -10,6 +10,7 @@ SETPRIV_BIN="${SAKURAMEDIA_SETPRIV_BIN:-$(command -v setpriv || echo /usr/bin/se
 LOG_ROTATOR_BIN="${SAKURAMEDIA_LOG_ROTATOR_BIN:-/usr/local/bin/log-rotator}"
 LOG_MAX_BYTES="${SAKURAMEDIA_LOG_MAX_BYTES:-52428800}"
 LOG_BACKUP_COUNT="${SAKURAMEDIA_LOG_BACKUP_COUNT:-10}"
+GRACEFUL_SHUTDOWN_TIMEOUT="${SAKURAMEDIA_GRACEFUL_SHUTDOWN_TIMEOUT:-5}"
 SERVER_PID=""
 LOG_ROTATOR_PID=""
 STOP_REQUESTED=0
@@ -119,24 +120,7 @@ request_stop() {
     fi
 }
 
-start_server() {
-    HOME="/home/${APP_USER}" \
-        PYTHONPATH="${APP_ROOT}" \
-        SAKURAMEDIA_MANAGED_RESTART=1 \
-        "${SETPRIV_BIN}" \
-        --reuid="${PUID:-1000}" \
-        --regid="${PGID:-1000}" \
-        --clear-groups \
-        "${PYTHON_BIN}" -m uvicorn src.api.app:app \
-        --workers 1 \
-        --host 0.0.0.0 \
-        --port 8000 \
-        --log-config "${APP_ROOT}/src/api/uvicorn_config.json" >&3 2>&1 3>&- &
-    SERVER_PID=$!
-}
-
-run_server_loop() {
-    cd "${APP_ROOT}"
+start_log_rotator() {
     local log_fifo_dir log_fifo
     log_fifo_dir="$(mktemp -d)"
     log_fifo="${log_fifo_dir}/app.log.fifo"
@@ -150,9 +134,58 @@ run_server_loop() {
     LOG_ROTATOR_PID=$!
     exec 3> "${log_fifo}"
     rm -rf "${log_fifo_dir}"
+}
+
+start_server() {
+    HOME="/home/${APP_USER}" \
+        PYTHONPATH="${APP_ROOT}" \
+        SAKURAMEDIA_MANAGED_RESTART=1 \
+        "${SETPRIV_BIN}" \
+        --reuid="${PUID:-1000}" \
+        --regid="${PGID:-1000}" \
+        --clear-groups \
+        "${PYTHON_BIN}" -m uvicorn src.api.app:app \
+        --workers 1 \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --timeout-graceful-shutdown "${GRACEFUL_SHUTDOWN_TIMEOUT}" \
+        --log-config "${APP_ROOT}/src/api/uvicorn_config.json" >&3 2>&1 3>&- &
+    SERVER_PID=$!
+    # 防止在 start_server 赋值 SERVER_PID 前一刻收到 SIGTERM 漏发信号。
+    if [ "${STOP_REQUESTED}" -eq 1 ]; then
+        kill -TERM "${SERVER_PID}" 2>/dev/null || true
+    fi
+}
+
+run_server_loop() {
+    cd "${APP_ROOT}"
+    if ! [[ "${LOG_MAX_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: Invalid SAKURAMEDIA_LOG_MAX_BYTES: ${LOG_MAX_BYTES}" >&2
+        exit 2
+    fi
+    if ! [[ "${LOG_BACKUP_COUNT}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Invalid SAKURAMEDIA_LOG_BACKUP_COUNT: ${LOG_BACKUP_COUNT}" >&2
+        exit 2
+    fi
+    if ! [[ "${GRACEFUL_SHUTDOWN_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: Invalid SAKURAMEDIA_GRACEFUL_SHUTDOWN_TIMEOUT: ${GRACEFUL_SHUTDOWN_TIMEOUT}" >&2
+        exit 2
+    fi
+
+    # 避免 log-rotator 异常退出导致向 FD 3 写日志触发 SIGPIPE 杀掉 PID 1。
+    trap '' PIPE
+    start_log_rotator
 
     trap request_stop TERM INT
     while [ "${STOP_REQUESTED}" -eq 0 ]; do
+        if [ -z "${LOG_ROTATOR_PID}" ] || ! kill -0 "${LOG_ROTATOR_PID}" 2>/dev/null; then
+            if [ -n "${LOG_ROTATOR_PID}" ]; then
+                wait "${LOG_ROTATOR_PID}" 2>/dev/null || true
+                LOG_ROTATOR_PID=""
+            fi
+            exec 3>&- 2>/dev/null || true
+            start_log_rotator
+        fi
         start_server
         local status=0
         wait "${SERVER_PID}" || status=$?
@@ -167,7 +200,8 @@ run_server_loop() {
         SERVER_PID=""
         # 正常退出视为「立即生效」触发的自重启；异常崩溃短暂退避后再拉起。
         if [ "${status}" -ne 0 ]; then
-            echo "Server exited with status ${status}, restarting in 1s..." >&3
+            echo "Server exited with status ${status}, restarting in 1s..." >&3 2>/dev/null || \
+                echo "Server exited with status ${status}, restarting in 1s..." >&2
             sleep 1 || true
         fi
     done

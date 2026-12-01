@@ -206,3 +206,36 @@ def test_corrupt_cache_falls_back_to_bundled_without_repeated_rebuilds(
     assert directory.search("三上")[0].name == "三上悠亚"
     assert build_calls == 1
     assert not directory.index_path.with_suffix(".sqlite.lock").exists()
+
+
+def test_refresh_with_empty_payload_preserves_existing_valid_cache(
+    tmp_path, monkeypatch
+):
+    cache_path = tmp_path / "gfriends-filetree.json"
+    valid_payload = {"Content": {"三上悠亚.jpg": "三上悠亚/三上悠亚.jpg"}}
+    _write_filetree(cache_path, valid_payload)
+    directory = _resolver(tmp_path, cache_path=cache_path)
+    assert directory.search("三上")
+
+    monkeypatch.setattr(directory, "request_json", lambda *_args, **_kwargs: {})
+    result = directory.refresh(force=True)
+
+    assert result["source"] == "stale_cache"
+    assert result["entries"] == 1
+    assert json.loads(cache_path.read_text(encoding="utf-8")) == valid_payload
+
+
+def test_corrupted_sqlite_index_self_heals_on_next_query(tmp_path):
+    bundled_path = tmp_path / "gfriends-filetree.json.gz"
+    _write_bundled_filetree(
+        bundled_path,
+        {"Content": {"三上悠亚.jpg": "三上悠亚/三上悠亚.jpg"}},
+    )
+    directory = _resolver(tmp_path, bundled_path=bundled_path)
+    assert directory.search("三上")[0].name == "三上悠亚"
+
+    # 破坏已有 sqlite 文件，首次查询报错后自动清理并允许下一次重建自愈。
+    directory.index_path.write_bytes(b"corrupted-sqlite-bytes")
+    assert directory.search("三上") == []
+    assert not directory.index_path.exists()
+    assert directory.search("三上")[0].name == "三上悠亚"

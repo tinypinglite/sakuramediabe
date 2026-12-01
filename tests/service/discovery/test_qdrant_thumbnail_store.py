@@ -181,3 +181,42 @@ def test_scalar_indices_use_on_disk_exact_match_integer_schema(
         }
         for _ in expected_fields
     ]
+
+
+def test_discard_client_waits_for_in_flight_borrow_before_closing(monkeypatch):
+    store = QdrantThumbnailStore()
+    first = _RetryClient(fail=False)
+    second = _RetryClient(fail=False)
+    clients = iter((first, second))
+    monkeypatch.setattr(store._conn, "create_client", lambda _timeout: next(clients))
+
+    with store._conn.borrow_client() as borrowed:
+        assert borrowed is first
+        store._conn.discard_client(first)
+        # 并发读仍在途时不能立刻 close，新调用会拿到重建后的 client。
+        assert first.closed is False
+        assert store._conn.get_client() is second
+
+    assert first.closed is True
+
+
+def test_dense_vector_search_returns_empty_on_404_without_warning(monkeypatch):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    class _MissingCollectionClient:
+        def query_points(self, **_kwargs):
+            raise UnexpectedResponse(
+                status_code=404,
+                reason_phrase="Not Found",
+                content=b"not found",
+                headers={},
+            )
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        qdrant_base.logger, "warning", lambda msg, *args: warnings.append(msg)
+    )
+    store = QdrantThumbnailStore(client=_MissingCollectionClient())
+
+    assert store.search([0.1, 0.2], limit=5) == []
+    assert warnings == []

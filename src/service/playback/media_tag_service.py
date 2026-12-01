@@ -223,10 +223,17 @@ def match_rules(
     )
     matches: list[MediaTagMatch] = []
     for rule in rules:
-        if any(_normalized_term_key(term) in match_text for term in rule.exclude_terms):
+        if any(
+            term.strip() and _normalized_term_key(term) in match_text
+            for term in rule.exclude_terms
+        ):
             continue
         matched_term = next(
-            (term for term in rule.include_terms if _normalized_term_key(term) in match_text),
+            (
+                term
+                for term in rule.include_terms
+                if term.strip() and _normalized_term_key(term) in match_text
+            ),
             None,
         )
         if matched_term is not None:

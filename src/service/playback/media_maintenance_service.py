@@ -203,7 +203,19 @@ def _save_missing_info(media: Media, info: dict) -> tuple[bool, bool]:
 
     if updates:
         updates[Media.updated_at] = utc_now_for_db()
-        Media.update(updates).where(Media.id == media.id).execute()
+        affected = (
+            Media.update(updates)
+            .where(Media.id == media.id, Media.valid == True)
+            .execute()
+        )
+        if affected != 1:
+            return False, False
+    elif not (
+        Media.select(Media.id)
+        .where(Media.id == media.id, Media.valid == True)
+        .exists()
+    ):
+        return False, False
 
     incomplete = (
         new_video_info is None
@@ -489,7 +501,14 @@ def _reconcile_media(
         )
         updates.update(Media.thumbnail_reset_values(thumb_state))
 
-    Media.update(**updates).where(Media.id == media.id).execute()
+    updated = (
+        Media.update(**updates)
+        .where(Media.id == media.id, Media.valid == media.valid)
+        .execute()
+    )
+    if updated != 1:
+        stats["skipped_media"] += 1
+        return
     stats["updated_media"] += 1
     stats["revived_media" if exists else "invalidated_media"] += 1
 

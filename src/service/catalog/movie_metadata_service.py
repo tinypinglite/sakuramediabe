@@ -408,87 +408,87 @@ def _refresh_movie_records(
     )
 
     with MovieImageService() as image_service:
+        # 先解析演员（可能触发远端头像下载），缩短新封面/剧照在资产目录暴露的窗口。
+        actors = (
+            actor_resolution_service.resolve_movie_actors(
+                detail.actors, image_service=image_service
+            )
+            if actors_managed and detail.actors
+            else []
+        )
         with image_service.prepare_metadata_images(
             movie_number,
             cover_path,
             plot_paths,
             generate_thin_cover=False,
-        ) as (cover_task, plot_tasks, _thin):
-            actors = (
-                actor_resolution_service.resolve_movie_actors(
-                    detail.actors, image_service=image_service
-                )
-                if actors_managed and detail.actors
-                else []
+        ) as (cover_task, plot_tasks, _thin), get_database().atomic():
+            locked = Movie.select().where(Movie.id == movie.id).for_update().get()
+            locked_owners = locked.field_owners or {}
+            old_cover = locked.cover_image
+            old_plot_links = list(
+                MoviePlotImage.select(MoviePlotImage, Image)
+                .join(Image)
+                .where(MoviePlotImage.movie == locked.id)
+                .order_by(MoviePlotImage.id)
             )
-            with get_database().atomic():
-                locked = Movie.select().where(Movie.id == movie.id).for_update().get()
-                locked_owners = locked.field_owners or {}
-                old_cover = locked.cover_image
-                old_plot_links = list(
-                    MoviePlotImage.select(MoviePlotImage, Image)
-                    .join(Image)
-                    .where(MoviePlotImage.movie == locked.id)
-                    .order_by(MoviePlotImage.id)
-                )
-                obsolete_images: list[Image] = []
-                old_plot_image_ids: list[int] = []
+            obsolete_images: list[Image] = []
+            old_plot_image_ids: list[int] = []
 
-                locked.release_date = detail.release_date
-                locked.duration_minutes = detail.duration_minutes
-                locked.metadata_source = source
-                if detail.series_name:
-                    locked.series = Movie.resolve_series(detail.series_name)
-                locked.save(
-                    only=[
-                        Movie.release_date,
-                        Movie.duration_minutes,
-                        Movie.metadata_source,
-                        *([Movie.series] if detail.series_name else []),
-                    ]
-                )
+            locked.release_date = detail.release_date
+            locked.duration_minutes = detail.duration_minutes
+            locked.metadata_source = source
+            if detail.series_name:
+                locked.series = Movie.resolve_series(detail.series_name)
+            locked.save(
+                only=[
+                    Movie.release_date,
+                    Movie.duration_minutes,
+                    Movie.metadata_source,
+                    *([Movie.series] if detail.series_name else []),
+                ]
+            )
 
-                protected_fields = {"title": detail.title}
-                if detail.summary.strip():
-                    protected_fields["summary"] = detail.summary
-                if detail.maker_name:
-                    protected_fields["maker_name"] = detail.maker_name
-                if detail.director_name:
-                    protected_fields["director_name"] = detail.director_name
-                update_movie_host_unowned(locked.id, protected_fields)
+            protected_fields = {"title": detail.title}
+            if detail.summary.strip():
+                protected_fields["summary"] = detail.summary
+            if detail.maker_name:
+                protected_fields["maker_name"] = detail.maker_name
+            if detail.director_name:
+                protected_fields["director_name"] = detail.director_name
+            update_movie_host_unowned(locked.id, protected_fields)
 
-                if (
-                    actors
-                    and locked_owners.get(MOVIE_ACTOR_LIST_FIELD)
-                    != MANUAL_MOVIE_FIELD_OWNER
-                ):
-                    MovieActor.delete().where(MovieActor.movie == locked.id).execute()
-                    _link_movie_actors(locked, actors)
+            if (
+                actors
+                and locked_owners.get(MOVIE_ACTOR_LIST_FIELD)
+                != MANUAL_MOVIE_FIELD_OWNER
+            ):
+                MovieActor.delete().where(MovieActor.movie == locked.id).execute()
+                _link_movie_actors(locked, actors)
 
-                if detail.tags:
-                    MovieTag.delete().where(MovieTag.movie == locked.id).execute()
-                    _link_movie_tags(locked, detail.tags)
+            if detail.tags:
+                MovieTag.delete().where(MovieTag.movie == locked.id).execute()
+                _link_movie_tags(locked, detail.tags)
 
-                images_changed = False
-                if cover_task is not None and locked_owners.get("cover_image") is None:
-                    new_cover = image_service.persist_prepared_image(cover_task)
-                    if new_cover is not None:
-                        locked.cover_image = new_cover
-                        locked.save(only=[Movie.cover_image])
-                        images_changed = True
-                        if old_cover is not None:
-                            obsolete_images.append(old_cover)
-
-                if plot_tasks and locked_owners.get("plot_images") is None:
-                    MoviePlotImage.delete().where(
-                        MoviePlotImage.movie == locked.id
-                    ).execute()
-                    _attach_plot_images(locked, image_service, plot_tasks)
+            images_changed = False
+            if cover_task is not None and locked_owners.get("cover_image") is None:
+                new_cover = image_service.persist_prepared_image(cover_task)
+                if new_cover is not None:
+                    locked.cover_image = new_cover
+                    locked.save(only=[Movie.cover_image])
                     images_changed = True
-                    obsolete_images.extend(link.image for link in old_plot_links)
-                    old_plot_image_ids = [link.id for link in old_plot_links]
+                    if old_cover is not None:
+                        obsolete_images.append(old_cover)
 
-                movie_id = locked.id
+            if plot_tasks and locked_owners.get("plot_images") is None:
+                MoviePlotImage.delete().where(
+                    MoviePlotImage.movie == locked.id
+                ).execute()
+                _attach_plot_images(locked, image_service, plot_tasks)
+                images_changed = True
+                obsolete_images.extend(link.image for link in old_plot_links)
+                old_plot_image_ids = [link.id for link in old_plot_links]
+
+            movie_id = locked.id
 
         obsolete_paths: set[str] = set()
         for image in obsolete_images:

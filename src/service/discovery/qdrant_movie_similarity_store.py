@@ -53,7 +53,8 @@ class QdrantMovieSimilarityStore:
 
     def get_alias_target(self) -> str | None:
         try:
-            aliases = self._conn.get_client().get_aliases().aliases
+            with self._conn.borrow_client() as client:
+                aliases = client.get_aliases().aliases
         except Exception as exc:
             raise MovieSimilarityUnavailableError(str(exc)) from exc
         for alias in aliases:
@@ -185,39 +186,40 @@ class QdrantMovieSimilarityStore:
 
         models = qdrant_models()
         try:
-            source_points = self._conn.get_client().retrieve(
-                collection_name=self.ALIAS_NAME,
-                ids=unique_source_ids,
-                with_payload=False,
-                with_vectors=[self.VECTOR_NAME],
-            )
-            vectors_by_movie_id = {
-                int(point.id): point.vector[self.VECTOR_NAME]
-                for point in source_points
-                if isinstance(point.vector, dict) and self.VECTOR_NAME in point.vector
-            }
-            searchable_ids = [
-                movie_id for movie_id in unique_source_ids
-                if movie_id in vectors_by_movie_id
-            ]
-            requests = [
-                models.QueryRequest(
-                    query=vectors_by_movie_id[movie_id],
-                    using=self.VECTOR_NAME,
-                    limit=int(limit) + 1,
-                    with_payload=False,
-                    with_vector=False,
-                )
-                for movie_id in searchable_ids
-            ]
-            responses = (
-                self._conn.get_client().query_batch_points(
+            with self._conn.borrow_client() as client:
+                source_points = client.retrieve(
                     collection_name=self.ALIAS_NAME,
-                    requests=requests,
+                    ids=unique_source_ids,
+                    with_payload=False,
+                    with_vectors=[self.VECTOR_NAME],
                 )
-                if requests
-                else []
-            )
+                vectors_by_movie_id = {
+                    int(point.id): point.vector[self.VECTOR_NAME]
+                    for point in source_points
+                    if isinstance(point.vector, dict) and self.VECTOR_NAME in point.vector
+                }
+                searchable_ids = [
+                    movie_id for movie_id in unique_source_ids
+                    if movie_id in vectors_by_movie_id
+                ]
+                requests = [
+                    models.QueryRequest(
+                        query=vectors_by_movie_id[movie_id],
+                        using=self.VECTOR_NAME,
+                        limit=int(limit) + 1,
+                        with_payload=False,
+                        with_vector=False,
+                    )
+                    for movie_id in searchable_ids
+                ]
+                responses = (
+                    client.query_batch_points(
+                        collection_name=self.ALIAS_NAME,
+                        requests=requests,
+                    )
+                    if requests
+                    else []
+                )
         except MovieSimilarityIndexError:
             raise
         except Exception as exc:

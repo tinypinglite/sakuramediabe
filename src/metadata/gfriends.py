@@ -149,6 +149,7 @@ class GfriendsActorImageResolver:
                 str(self.index_path),
                 exc,
             )
+            self._invalidate_corrupted_index()
         return None
 
     def search(self, query: str, *, limit: int = 20) -> list[GfriendsActorCandidate]:
@@ -167,6 +168,7 @@ class GfriendsActorImageResolver:
                 str(self.index_path),
                 exc,
             )
+            self._invalidate_corrupted_index()
             return []
 
         return [
@@ -189,11 +191,19 @@ class GfriendsActorImageResolver:
                 str(self.index_path),
                 exc,
             )
+            self._invalidate_corrupted_index()
             return None
         if row is None:
             return None
         name, aliases_json, relative_path = row
         return self._candidate_from_row(candidate_id, name, aliases_json, relative_path)
+
+    def _invalidate_corrupted_index(self) -> None:
+        """查询遭遇 SQLite 损坏时删除旧索引文件并重置缓存状态，让下次查询自动重建。"""
+        with self._lock:
+            self.index_path.unlink(missing_ok=True)
+            self._index_usable = False
+            self._next_disk_check = 0.0
 
     def refresh(self, *, force: bool = False) -> dict[str, Any]:
         """拉取 Filetree、写 disk cache 并重建本地 SQLite 索引。"""
@@ -213,6 +223,10 @@ class GfriendsActorImageResolver:
             logger.info("GFriends filetree refresh started force={}", force)
             try:
                 payload = self.request_json("GET", self.filetree_url)
+                # 先校验上游响应能解析出有效条目，再写盘覆盖现有缓存，避免坏数据冲掉本地有效文件。
+                entries = self._extract_file_entries(payload)
+                if not entries:
+                    raise ValueError("GFriends filetree payload contains no valid entries")
             except Exception as exc:
                 self._ensure_index_ready_locked()
                 entry_count = self._read_entry_count()
@@ -231,20 +245,17 @@ class GfriendsActorImageResolver:
                 raise
 
             bytes_written = self._write_cache_payload(payload)
-            self._failed_source_sigs.clear()
-            entries = self._extract_file_entries(payload)
             del payload
+            self._failed_source_sigs.clear()
             source_sig = self._source_signature("cache", self.cache_path)
-            entry_count = 0
-            if source_sig is not None and entries:
-                try:
-                    entry_count = self._write_index(entries, source_sig)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to rebuild GFriends index path={} detail={}",
-                        str(self.index_path),
-                        exc,
-                    )
+            if source_sig is None:
+                self._index_usable = False
+                raise RuntimeError("Failed to stat newly written GFriends cache file")
+            try:
+                entry_count = self._write_index(entries, source_sig)
+            except Exception:
+                self._index_usable = False
+                raise
             self._index_usable = entry_count > 0
             self._next_disk_check = time.time() + self._DISK_RECHECK_INTERVAL_SECONDS
             return {
@@ -419,6 +430,8 @@ class GfriendsActorImageResolver:
             connection.commit()
             connection.close()
             connection = None
+            with open(temp_path, "rb") as handle:
+                os.fsync(handle.fileno())
             os.replace(temp_path, self.index_path)
             replaced = True
             return len(grouped)

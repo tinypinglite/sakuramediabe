@@ -93,6 +93,8 @@ def _delete_or_rebuild_pack(
         return
 
     if pack_relative.name == MOVIE_ASSETS_PACK_NAME:
+        for relative_path in members:
+            (image_root / relative_path).unlink(missing_ok=True)
         image_pack_service.rebuild_movie_asset_pack(pack_relative.parent)
         return
 

@@ -203,10 +203,11 @@ def _require_movie(movie_number: str) -> Movie:
 
 def set_subscription(movie_number: str, subscribed: bool) -> None:
     movie = _require_movie(movie_number)
-    updates: dict = {"is_subscribed": subscribed}
+    now = utc_now_for_db()
+    updates: dict = {"is_subscribed": subscribed, "updated_at": now}
     if subscribed:
         if not movie.is_subscribed or movie.subscribed_at is None:
-            updates["subscribed_at"] = utc_now_for_db()
+            updates["subscribed_at"] = now
             updates.update(reset_search_state_updates())
     else:
         updates["subscribed_at"] = None

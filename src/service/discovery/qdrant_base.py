@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from loguru import logger
@@ -14,6 +16,7 @@ from src.config.optional_services import image_search_enabled
 QdrantClient: Any = None
 models: Any = None
 ResponseHandlingException: Any = ()
+UnexpectedResponse: Any = ()
 
 CLIENT_TIMEOUT_SECONDS = 30
 CLEAR_TIMEOUT_SECONDS = 300
@@ -22,7 +25,7 @@ UPSERT_RETRY_DELAYS_SECONDS = (3, 10, 20, 60, 60)
 
 def load_qdrant_module() -> None:
     """延迟导入 qdrant-client：仅实际访问向量库时才需要，避免 API 进程启动即常驻约 30MB。"""
-    global QdrantClient, models, ResponseHandlingException
+    global QdrantClient, models, ResponseHandlingException, UnexpectedResponse
     if QdrantClient is not None and models is not None:
         return
     try:
@@ -31,11 +34,15 @@ def load_qdrant_module() -> None:
         from qdrant_client.http.exceptions import (
             ResponseHandlingException as response_handling_exception,
         )
+        from qdrant_client.http.exceptions import (
+            UnexpectedResponse as unexpected_response,
+        )
     except ImportError:  # pragma: no cover - 依赖缺失时由运行期错误明确暴露。
         return
     QdrantClient = client_class
     models = qdrant_models
     ResponseHandlingException = response_handling_exception
+    UnexpectedResponse = unexpected_response
 
 
 def qdrant_models() -> Any:
@@ -63,6 +70,9 @@ class QdrantConnection:
         self._client_was_injected = client is not None
         self._dependency_error_cls = dependency_error_cls
         self._enabled_check = enabled_check
+        self._lock = threading.Lock()
+        self._in_flight: dict[int, int] = {}
+        self._retired_clients: dict[int, Any] = {}
 
     @property
     def client_was_injected(self) -> bool:
@@ -88,16 +98,51 @@ class QdrantConnection:
         )
 
     def get_client(self):
-        if self._client is None:
-            self._client = self.create_client(CLIENT_TIMEOUT_SECONDS)
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = self.create_client(CLIENT_TIMEOUT_SECONDS)
+            return self._client
 
-    def discard_client(self) -> None:
+    @contextmanager
+    def borrow_client(self):
+        """借用共享客户端并做在途引用计数，避免后台写重试 close 打断并发读请求。"""
+        with self._lock:
+            if self._client is None:
+                self._client = self.create_client(CLIENT_TIMEOUT_SECONDS)
+            client = self._client
+            key = id(client)
+            self._in_flight[key] = self._in_flight.get(key, 0) + 1
+        try:
+            yield client
+        finally:
+            to_close = None
+            with self._lock:
+                remaining = self._in_flight.get(key, 1) - 1
+                if remaining <= 0:
+                    self._in_flight.pop(key, None)
+                    to_close = self._retired_clients.pop(key, None)
+                else:
+                    self._in_flight[key] = remaining
+            if to_close is not None:
+                to_close.close()
+
+    def discard_client(self, failed_client: Any | None = None) -> None:
         if self._client_was_injected:
             return
-        client, self._client = self._client, None
-        if client is not None:
-            client.close()
+        to_close = None
+        with self._lock:
+            if self._client is None:
+                return
+            if failed_client is not None and self._client is not failed_client:
+                return
+            client, self._client = self._client, None
+            key = id(client)
+            if self._in_flight.get(key, 0) > 0:
+                self._retired_clients[key] = client
+            else:
+                to_close = client
+        if to_close is not None:
+            to_close.close()
 
     def upsert_points(
         self,
@@ -106,15 +151,17 @@ class QdrantConnection:
         collection_name: str,
     ) -> None:
         for retry_index in range(len(UPSERT_RETRY_DELAYS_SECONDS) + 1):
+            client = None
             try:
-                self.get_client().upsert(
-                    collection_name=collection_name,
-                    points=points,
-                    wait=True,
-                )
+                with self.borrow_client() as client:
+                    client.upsert(
+                        collection_name=collection_name,
+                        points=points,
+                        wait=True,
+                    )
                 return
             except ResponseHandlingException as exc:
-                self.discard_client()
+                self.discard_client(client)
                 if retry_index == len(UPSERT_RETRY_DELAYS_SECONDS):
                     raise
                 delay_seconds = UPSERT_RETRY_DELAYS_SECONDS[retry_index]
@@ -194,34 +241,37 @@ class QdrantDenseVectorStore:
         if vector_size <= 0:
             raise ValueError("vector_size must be positive")
         self._conn.ensure_dependency()
-        client = self._conn.get_client()
-        if self._has_collection():
-            self._validate_collection(vector_size)
-            return
-        client.create_collection(
-            collection_name=self.collection_name,
-            vectors_config=models.VectorParams(
-                size=int(vector_size),
-                distance=models.Distance.COSINE,
-                datatype=models.Datatype.FLOAT16,
-                on_disk=True,
-            ),
-            hnsw_config=models.HnswConfigDiff(
-                m=self.HNSW_M,
-                ef_construct=self.HNSW_EF_CONSTRUCT,
-                max_indexing_threads=self.HNSW_MAX_INDEXING_THREADS,
-                on_disk=True,
-            ),
-            optimizers_config=models.OptimizersConfigDiff(
-                max_optimization_threads=self.MAX_OPTIMIZATION_THREADS,
-                indexing_threshold=self.INDEXING_THRESHOLD,
-            ),
-            # 非索引 payload 落盘，避免普通元数据常驻内存。
-            on_disk_payload=True,
-        )
+        with self._conn.borrow_client() as client:
+            if self._has_collection(client=client):
+                self._validate_collection(vector_size, client=client)
+                # 历史部署可能未设线程/阈值上限，对齐到当前配置避免 HNSW rebuild 打满 CPU。
+                self._apply_runtime_config(client=client)
+                return
+            client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=models.VectorParams(
+                    size=int(vector_size),
+                    distance=models.Distance.COSINE,
+                    datatype=models.Datatype.FLOAT16,
+                    on_disk=True,
+                ),
+                hnsw_config=models.HnswConfigDiff(
+                    m=self.HNSW_M,
+                    ef_construct=self.HNSW_EF_CONSTRUCT,
+                    max_indexing_threads=self.HNSW_MAX_INDEXING_THREADS,
+                    on_disk=True,
+                ),
+                optimizers_config=models.OptimizersConfigDiff(
+                    max_optimization_threads=self.MAX_OPTIMIZATION_THREADS,
+                    indexing_threshold=self.INDEXING_THRESHOLD,
+                ),
+                # 非索引 payload 落盘，避免普通元数据常驻内存。
+                on_disk_payload=True,
+            )
 
-    def _validate_collection(self, expected_size: int) -> None:
-        info = self._conn.get_client().get_collection(self.collection_name)
+    def _validate_collection(self, expected_size: int, *, client: Any | None = None) -> None:
+        target = client if client is not None else self._conn.get_client()
+        info = target.get_collection(self.collection_name)
         vector_params = self._get_vector_params(info)
         if vector_params is None:
             return
@@ -242,6 +292,51 @@ class QdrantDenseVectorStore:
             raise ValueError(
                 f"Qdrant collection `{self.collection_name}` vector dtype mismatch: "
                 f"expected=float16, actual={actual_dtype}"
+            )
+
+    def _apply_runtime_config(self, *, client: Any | None = None) -> None:
+        target = client if client is not None else self._conn.get_client()
+        try:
+            info = target.get_collection(self.collection_name)
+        except Exception as exc:
+            logger.warning(
+                "Skip qdrant runtime config diff collection={} detail={}",
+                self.collection_name,
+                exc,
+            )
+            return
+
+        config = getattr(info, "config", None)
+        optimizer_cfg = getattr(config, "optimizer_config", None)
+        hnsw_cfg = getattr(config, "hnsw_config", None)
+        optimizers_patch: dict[str, Any] = {}
+        if optimizer_cfg is not None:
+            if getattr(optimizer_cfg, "max_optimization_threads", None) != self.MAX_OPTIMIZATION_THREADS:
+                optimizers_patch["max_optimization_threads"] = self.MAX_OPTIMIZATION_THREADS
+            if getattr(optimizer_cfg, "indexing_threshold", None) != self.INDEXING_THRESHOLD:
+                optimizers_patch["indexing_threshold"] = self.INDEXING_THRESHOLD
+
+        hnsw_patch: dict[str, Any] = {}
+        if (
+            hnsw_cfg is not None
+            and getattr(hnsw_cfg, "max_indexing_threads", None) != self.HNSW_MAX_INDEXING_THREADS
+        ):
+            hnsw_patch["max_indexing_threads"] = self.HNSW_MAX_INDEXING_THREADS
+        if not optimizers_patch and not hnsw_patch:
+            return
+
+        kwargs: dict[str, Any] = {"collection_name": self.collection_name}
+        if optimizers_patch:
+            kwargs["optimizers_config"] = models.OptimizersConfigDiff(**optimizers_patch)
+        if hnsw_patch:
+            kwargs["hnsw_config"] = models.HnswConfigDiff(**hnsw_patch)
+        try:
+            target.update_collection(**kwargs)
+        except Exception as exc:
+            logger.warning(
+                "Qdrant collection config upgrade failed collection={} detail={}",
+                self.collection_name,
+                exc,
             )
 
     @staticmethod
@@ -381,18 +476,28 @@ class QdrantDenseVectorStore:
         if offset < 0:
             raise ValueError("offset must be non-negative")
         try:
-            result = self._conn.get_client().query_points(
-                collection_name=self.collection_name,
-                query=prepare_vector(query_vector),
-                limit=int(limit),
-                offset=int(offset),
-                query_filter=self._build_filter(
-                    movie_ids=movie_ids, exclude_movie_ids=exclude_movie_ids
-                ),
-                search_params=models.SearchParams(hnsw_ef=self.HNSW_EF_SEARCH),
-                with_payload=True,
-                with_vectors=False,
+            with self._conn.borrow_client() as client:
+                result = client.query_points(
+                    collection_name=self.collection_name,
+                    query=prepare_vector(query_vector),
+                    limit=int(limit),
+                    offset=int(offset),
+                    query_filter=self._build_filter(
+                        movie_ids=movie_ids, exclude_movie_ids=exclude_movie_ids
+                    ),
+                    search_params=models.SearchParams(hnsw_ef=self.HNSW_EF_SEARCH),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+        except UnexpectedResponse as exc:
+            if exc.status_code == 404:
+                return []
+            logger.warning(
+                "Qdrant dense vector search failed collection={} detail={}",
+                self.collection_name,
+                exc,
             )
+            return []
         except Exception as exc:
             logger.warning(
                 "Qdrant dense vector search failed collection={} detail={}",

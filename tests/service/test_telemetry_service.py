@@ -90,3 +90,22 @@ def test_disabled_report_does_not_send_or_create_instance_id(tmp_path, monkeypat
     telemetry_service.report()
 
     assert not (tmp_path / "telemetry.json").exists()
+
+
+def test_cpu_model_uses_device_tree_on_arm_linux_and_filters_generic_arch(
+    tmp_path, monkeypatch
+):
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("processor\t: 0\nFeatures\t: fp asimd\n", encoding="utf-8")
+    dt_model = tmp_path / "model"
+    dt_model.write_bytes(b"Raspberry Pi 5 Model B\x00")
+    monkeypatch.setattr(telemetry_service, "CPUINFO_PATH", cpuinfo)
+    monkeypatch.setattr(telemetry_service, "DEVICE_TREE_MODEL_PATH", dt_model)
+    monkeypatch.setattr(telemetry_service.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(telemetry_service.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(telemetry_service.platform, "processor", lambda: "aarch64")
+
+    assert telemetry_service._cpu_model() == "Raspberry Pi 5 Model B"
+
+    dt_model.unlink()
+    assert telemetry_service._cpu_model() is None

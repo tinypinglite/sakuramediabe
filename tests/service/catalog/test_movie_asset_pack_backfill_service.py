@@ -158,3 +158,63 @@ def test_live_origins_returns_direct_children_for_underscore_number(
         Image.create(origin=origin)
 
     assert image_pack_service.live_origins(movie_dir) == sorted([cover, plot])
+
+
+def test_rebuild_movie_asset_pack_retries_on_concurrent_new_image(
+    test_db, monkeypatch, tmp_path
+):
+    movie, movie_dir, _ = _prepare_movie(tmp_path, monkeypatch)
+    rel_dir = movie_asset_relative_dir(normalize_asset_dir_name(movie.movie_number))
+    new_origin = (rel_dir / "cover-new.png").as_posix()
+    original_write_pack = image_pack_service.write_pack
+    injected = {"done": False}
+
+    def write_pack_with_concurrent_commit(target_path, entries):
+        original_write_pack(target_path, entries)
+        if not injected["done"]:
+            injected["done"] = True
+            (movie_dir / "cover-new.png").write_bytes(b"new-cover-bytes")
+            Image.create(origin=new_origin)
+
+    monkeypatch.setattr(
+        image_pack_service, "write_pack", write_pack_with_concurrent_commit
+    )
+
+    assert image_pack_service.rebuild_movie_asset_pack(rel_dir) is True
+    assert read_image_bytes(new_origin) == b"new-cover-bytes"
+    with zipfile.ZipFile(movie_dir / MOVIE_ASSETS_PACK_NAME) as archive:
+        assert "cover-new.png" in archive.namelist()
+
+
+def test_prepare_metadata_images_failure_does_not_leak_or_touch_existing_pack(
+    test_db, monkeypatch, tmp_path
+):
+    import pytest
+    from PIL import UnidentifiedImageError
+
+    from src.service.catalog.movie_image_service import MovieImageService
+
+    movie, movie_dir, origins = _prepare_movie(tmp_path, monkeypatch)
+    rel_dir = movie_asset_relative_dir(normalize_asset_dir_name(movie.movie_number))
+    assert image_pack_service.rebuild_movie_asset_pack(rel_dir) is True
+    concurrent_loose = movie_dir / "cover-concurrent.png"
+    concurrent_loose.write_bytes(b"concurrent")
+    corrupt_src = tmp_path / "corrupt.jpg"
+    corrupt_src.write_bytes(b"not-a-valid-image")
+
+    with (
+        MovieImageService() as image_service,
+        pytest.raises(UnidentifiedImageError),
+        image_service.prepare_metadata_images(
+            movie.movie_number, str(corrupt_src), [], generate_thin_cover=False
+        ),
+    ):
+        pass
+
+    # 失败路径绝不应在资产目录留下残留文件，也不应误触发 rebuild 删掉并发散落文件。
+    assert concurrent_loose.is_file()
+    assert sorted(p.name for p in movie_dir.iterdir()) == [
+        MOVIE_ASSETS_PACK_NAME,
+        "cover-concurrent.png",
+    ]
+    assert read_image_bytes(origins[0]) == b"cover-bytes"

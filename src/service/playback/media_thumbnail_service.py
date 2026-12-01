@@ -408,6 +408,23 @@ def _generate_one_locked(media_id: int, progress_callback=None) -> ThumbnailGene
             error_code=error_code,
         )
     except Exception as exc:
+        # 缩略图已落库但清理临时目录/备份等后置步骤异常时，按成功收口，
+        # 避免媒体既有缩略图又永久滞留失败态（候选查询会排除已有缩略图的媒体）。
+        persisted_count = (
+            MediaThumbnail.select(MediaThumbnail.id)
+            .where(MediaThumbnail.media == media)
+            .count()
+        )
+        if persisted_count > 0:
+            logger.warning(
+                "Media thumbnail post-commit cleanup failed after persistence media_id={} detail={}",
+                media_id,
+                exc,
+            )
+            _mark_succeeded(media)
+            return ThumbnailGenerationOutcome(
+                "succeeded", generated_count=persisted_count
+            )
         terminal = _mark_failure(media, exc)
         error_code = _error_code(exc)
         logger.warning(

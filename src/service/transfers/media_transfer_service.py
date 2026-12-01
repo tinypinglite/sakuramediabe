@@ -13,7 +13,7 @@ from peewee import DatabaseError
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
-from src.model import BackgroundTaskRun, Media, MediaLibrary
+from src.model import BackgroundTaskRun, Media, MediaLibrary, get_database
 from src.plugins.operation_lock import plugin_operation_lock
 from src.plugins.provider_protocol import (
     ImportPlacement,
@@ -283,6 +283,8 @@ def _stage_transfer_with_retry(
 def _is_batch_fatal(exc: Exception) -> bool:
     if isinstance(exc, ProviderUnavailableError | DatabaseError):
         return True
+    if isinstance(exc, RuntimeError) and str(exc) == "media_operation_connection_lost":
+        return True
     if isinstance(exc, ProviderOperationError):
         return exc.code == "authentication_failed"
     return isinstance(exc, ApiError) and exc.status_code != 409
@@ -303,7 +305,9 @@ def _transfer_single_media(
     """在单媒体锁内执行一条媒体的两阶段迁移（stage → switch → finalize → cleanup）。"""
     with ExitStack() as item_scope:
         try:
-            item_scope.enter_context(media_operation_lock(MEDIA_LOCK, media_id))
+            check_connection = item_scope.enter_context(
+                media_operation_lock(MEDIA_LOCK, media_id)
+            )
         except MediaOperationBusy:
             _record_issue(summary, index, media_id=media_id, reason_code="media_busy")
             _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
@@ -324,7 +328,9 @@ def _transfer_single_media(
 
         original = media_handle_for(media)
         staged: StagedMediaTransfer | None = None
+        switch_attempted = False
         switched = False
+        skipped_not_available = False
         phase_reason = "media_unavailable"
         try:
             with source_storage.open_transfer_source(media=original) as source:
@@ -346,45 +352,45 @@ def _transfer_single_media(
                 if not isinstance(staged, StagedMediaTransfer):
                     raise TypeError("invalid transfer response")
                 if staged.status == "not_available":
-                    summary["skipped_count"] += 1
-                    summary["files"][index].update(
-                        status="skipped",
-                        reason_code="target_not_available",
-                        target_committed=False,
+                    skipped_not_available = True
+                else:
+                    _validate_staged(
+                        staged,
+                        expected_file_name=original.file_name,
+                        source_size_bytes=source.info.size_bytes,
                     )
-                    _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
-                    return
-                _validate_staged(
-                    staged,
-                    expected_file_name=original.file_name,
-                    source_size_bytes=source.info.size_bytes,
-                )
-                phase_reason = "source_changed"
-                source.assert_unchanged()
-                phase_reason = "switch_failed"
-                Media.update(
-                    library=target_library.id,
-                    storage_ref=staged.storage_ref,
-                    file_name=staged.file_name,
-                    file_size_bytes=staged.size_bytes,
-                    import_source_identity=None,
-                    updated_at=utc_now_for_db(),
-                ).where(Media.id == media.id).execute()
-                switched = True
-                phase_reason = "target_verification_failed"
-                target_storage.finalize_transfer(receipt=staged.receipt)
-                phase_reason = "source_cleanup_failed"
-                source_storage.cleanup_transfer_source(media=original, source=source)
-                summary["transferred_count"] += 1
-                summary["files"][index].update(
-                    status="transferred",
-                    reason_code=None,
-                    target_committed=True,
-                )
-                _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+                    phase_reason = "source_changed"
+                    source.assert_unchanged()
+                    phase_reason = "switch_failed"
+                    check_connection()
+                    # 先置标记再更新库，避免提交成功但 ACK 丢失时误删目标文件。
+                    switch_attempted = True
+                    updated = (
+                        Media.update(
+                            library=target_library.id,
+                            storage_ref=staged.storage_ref,
+                            file_name=staged.file_name,
+                            file_size_bytes=staged.size_bytes,
+                            import_source_identity=None,
+                            updated_at=utc_now_for_db(),
+                        )
+                        .where(
+                            Media.id == media.id,
+                            Media.library == source_id,
+                            Media.valid == True,
+                        )
+                        .execute()
+                    )
+                    if updated != 1:
+                        raise RuntimeError("media_transfer_source_changed")
+                    switched = True
+                    phase_reason = "target_verification_failed"
+                    target_storage.finalize_transfer(receipt=staged.receipt)
+                    phase_reason = "source_cleanup_failed"
+                    source_storage.cleanup_transfer_source(media=original, source=source)
         except Exception as exc:
             if (
-                not switched
+                not switch_attempted
                 and isinstance(staged, StagedMediaTransfer)
                 and staged.status == "staged"
                 and staged.receipt
@@ -409,6 +415,23 @@ def _transfer_single_media(
                 _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
                 raise _BatchFatalError(phase_reason) from exc
             _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            return
+
+        if skipped_not_available:
+            summary["skipped_count"] += 1
+            summary["files"][index].update(
+                status="skipped",
+                reason_code="target_not_available",
+                target_committed=False,
+            )
+        else:
+            summary["transferred_count"] += 1
+            summary["files"][index].update(
+                status="transferred",
+                reason_code=None,
+                target_committed=True,
+            )
+        _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
 
 
 def list_candidates(
@@ -462,15 +485,17 @@ def enqueue(
         unexecuted_media_ids=[media.id for media in medias],
         files=files,
     ).model_dump()
-    task = task_runs.create_task_run(
-        task_key=MEDIA_TRANSFER_TASK_KEY,
-        task_name="媒体存储迁移",
-        trigger_type="manual",
-        scope_key=library_import_scope_key(library=target),
-        params=params,
-    )
-    task.result_summary = summary
-    task.save(only=[BackgroundTaskRun.result_summary])
+    # 建行与初始化 result_summary 必须在同一事务内，避免后台 TaskWorker 抢先领走空 summary。
+    with get_database().atomic():
+        task = task_runs.create_task_run(
+            task_key=MEDIA_TRANSFER_TASK_KEY,
+            task_name="媒体存储迁移",
+            trigger_type="manual",
+            scope_key=library_import_scope_key(library=target),
+            params=params,
+        )
+        task.result_summary = summary
+        task.save(only=[BackgroundTaskRun.result_summary])
     return MediaStorageTransferAcceptedResponse(
         task_run_id=task.id, task_key=task.task_key, state=task.state
     )
@@ -544,10 +569,15 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(exc, ApiError) and exc.status_code == 409
                 else "transfer_setup_failed"
             )
-            _mark_remaining_unexecuted(summary, 0)
+            completed = sum(
+                1
+                for item in summary.get("files") or []
+                if item.get("status") != "pending"
+            )
+            _mark_remaining_unexecuted(summary, completed)
             summary["reason_code"] = reason
             try:
-                _save_progress(task_id, summary, completed=0, reporter=reporter)
+                _save_progress(task_id, summary, completed=completed, reporter=reporter)
             except Exception:
                 logger.warning("媒体迁移结果未确认 task_run_id={}", task_id)
         # 只记 reason，不落 provider 异常细节，避免凭据进入日志。

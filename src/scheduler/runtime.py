@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,9 @@ from src.service.system.job_service import (
 )
 from src.service.system.language_service import task_language_scope
 
+BOOTSTRAP_ERROR_RETRY_SECONDS = 5
+BOOTSTRAP_ERROR_MAX_RETRIES = 3
+
 
 def _schedule_bootstrap_job(
     scheduler: BaseScheduler,
@@ -45,6 +50,7 @@ def _schedule_bootstrap_job(
     *,
     job_id: str,
     params: dict[str, Any] | None = None,
+    should_enqueue: Callable[[], bool] | None = None,
 ) -> None:
     """把一次性引导任务挂成立刻入队的 date job；同 key 已有活跃任务时按 skip 忽略。"""
     job_def = JOB_REGISTRY_BY_KEY.get(job_key)
@@ -52,8 +58,10 @@ def _schedule_bootstrap_job(
         logger.warning("引导任务未在注册表中，跳过 job_key={}", job_key)
         return
 
-    def _enqueue_bootstrap() -> None:
+    def _enqueue_bootstrap(attempt: int = 0) -> None:
         try:
+            if should_enqueue is not None and not should_enqueue():
+                return
             ensure_database_ready()
             with task_language_scope():
                 task_queue_service.enqueue(
@@ -65,6 +73,22 @@ def _schedule_bootstrap_job(
                 )
         except Exception:
             logger.exception("Bootstrap job enqueue failed job_key={}", job_def.task_key)
+            if attempt < BOOTSTRAP_ERROR_MAX_RETRIES:
+                try:
+                    scheduler.add_job(
+                        _enqueue_bootstrap,
+                        args=[attempt + 1],
+                        trigger="date",
+                        run_date=runtime_now() + timedelta(seconds=BOOTSTRAP_ERROR_RETRY_SECONDS),
+                        id=f"{job_id}_retry",
+                        replace_existing=True,
+                        misfire_grace_time=None,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Bootstrap job retry scheduling failed job_key={}",
+                        job_def.task_key,
+                    )
 
     scheduler.add_job(
         _enqueue_bootstrap,
@@ -97,10 +121,11 @@ def _bootstrap_gfriends_filetree_refresh(scheduler: BaseScheduler) -> None:
 
 
 def _bootstrap_movie_similarity_index(scheduler: BaseScheduler) -> None:
-    """相似度 alias 缺失时立刻安排首次构建，不阻塞 APS 启动。"""
+    """相似度 alias 缺失时安排首次构建；Qdrant 探测放在异步 date job 中，避免阻塞 API 启动。"""
     if not movie_similarity_enabled():
         return
-    try:
+
+    def _should_enqueue() -> bool:
         from src.service.discovery.qdrant_movie_similarity_store import (
             MovieSimilarityIndexError,
             get_qdrant_movie_similarity_store,
@@ -108,18 +133,18 @@ def _bootstrap_movie_similarity_index(scheduler: BaseScheduler) -> None:
 
         try:
             if get_qdrant_movie_similarity_store().is_ready():
-                return
+                return False
         except MovieSimilarityIndexError as exc:
             logger.warning("检查影片相似度索引失败，仍安排启动构建 detail={}", exc)
-
         logger.info("影片相似度索引尚未就绪，安排一次启动构建")
-        _schedule_bootstrap_job(
-            scheduler,
-            "movie_similarity_recompute",
-            job_id="bootstrap_movie_similarity_index",
-        )
-    except Exception:
-        logger.exception("Skip bootstrap movie similarity index due to unexpected error")
+        return True
+
+    _schedule_bootstrap_job(
+        scheduler,
+        "movie_similarity_recompute",
+        job_id="bootstrap_movie_similarity_index",
+        should_enqueue=_should_enqueue,
+    )
 
 
 def build_scheduler(
@@ -134,11 +159,21 @@ def build_scheduler(
     for job_def in JOB_REGISTRY:
         if job_def.manual_only or job_disabled_reason(job_def.task_key):
             continue
-        cron_expr = resolve_job_cron_expr(job_def)
+        try:
+            cron_expr = resolve_job_cron_expr(job_def)
+            trigger = CronTrigger.from_crontab(cron_expr, timezone=timezone)
+        except (ValueError, TypeError, RuntimeError) as exc:
+            # 单个任务 cron 配置非法只跳过该任务并记录错误，不阻断单进程 API 启动。
+            logger.error(
+                "定时任务 cron 配置无效，已跳过调度 task_key={} detail={}",
+                job_def.task_key,
+                exc,
+            )
+            continue
         scheduler.add_job(
             enqueue_scheduled_job,
             args=[job_def],
-            trigger=CronTrigger.from_crontab(cron_expr, timezone=timezone),
+            trigger=trigger,
             id=job_def.task_key,
             replace_existing=True,
         )
@@ -158,21 +193,26 @@ def build_scheduler(
 def prepare_scheduler_runtime(
     scheduler_cls: type[BaseScheduler],
 ) -> tuple[BaseScheduler, TaskWorker]:
-    # 先启动 worker 回收旧进程遗留的 running 行，再挂引导任务，避免被历史残留阻塞。
-    worker = TaskWorker()
-    worker.start()
+    # 先装配调度器（此时尚未 start），再启动 worker 同步回收历史 running 行，
+    # 既避免装配异常泄漏存活 worker 线程，也确保引导任务触发前残留锁已释放。
     scheduler = build_scheduler(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
-    cron_info = " ".join(
-        f"{get_job_cron_setting(j)}={resolve_job_cron_expr(j)}"
-        for j in JOB_REGISTRY
-        if not j.manual_only
-    )
+    worker = TaskWorker()
+    worker.start()
+    cron_parts: list[str] = []
+    for job_def in JOB_REGISTRY:
+        if job_def.manual_only:
+            continue
+        try:
+            cron_expr = resolve_job_cron_expr(job_def)
+        except RuntimeError:
+            cron_expr = "<invalid>"
+        cron_parts.append(f"{get_job_cron_setting(job_def)}={cron_expr}")
     logger.info(
         "Starting scheduler runtime_timezone={} {}",
         get_runtime_timezone_name(),
-        cron_info,
+        " ".join(cron_parts),
     )
     return scheduler, worker
 

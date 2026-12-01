@@ -146,3 +146,44 @@ def test_thumbnail_provider_progress_callback_compatibility(
     assert result["successful_media"] == result["generated_thumbnails"] == 1
     assert events[-1]["current"] == events[-1]["total"] == 1
     assert any("STEP_SENTINEL 1/1" in e["text"] for e in events) == supports_progress
+
+
+def test_thumbnail_post_commit_cleanup_failure_still_marks_succeeded(
+    test_db, monkeypatch, tmp_path
+):
+    from src.service.playback import media_thumbnail_storage
+
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(tmp_path / "img"))
+    library = MediaLibrary.create(name="cleanup", provider_key="local", provider_config={})
+    movie = Movie.create(movie_number="POST-001", title="post")
+    media = Media.create(movie=movie, library=library, file_name="post.mp4")
+
+    monkeypatch.setattr(
+        MEDIA_PROVIDER_REGISTRY,
+        "storage_for",
+        lambda _handle: SimpleNamespace(
+            generate_thumbnails=lambda *, media, workspace, progress_callback=None: _write_webp(
+                workspace
+            )
+        ),
+    )
+
+    real_persist = media_thumbnail_storage.persist_thumbnails
+
+    def persist_then_cleanup_error(target_media, artifacts):
+        real_persist(target_media, artifacts)
+        raise OSError("cleanup temp dir failed")
+
+    monkeypatch.setattr(
+        media_thumbnail_storage, "persist_thumbnails", persist_then_cleanup_error
+    )
+
+    result = media_thumbnail_service.generate_pending_thumbnails(
+        reporter=SimpleNamespace(emit=lambda **_kwargs: None)
+    )
+    stored = Media.get_by_id(media.id)
+    assert result["successful_media"] == 1
+    assert result["generated_thumbnails"] == 1
+    assert result["retryable_failed_media"] == 0
+    assert result["terminal_failed_media"] == 0
+    assert stored.thumbnail_generation_state == Media.THUMBNAIL_STATE_SUCCEEDED

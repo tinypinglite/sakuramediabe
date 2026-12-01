@@ -146,11 +146,14 @@ def _capture_payload(payload, *, login_spec) -> dict[str, Any]:
         "cookies": captured_cookies,
         "local_storage": captured_storage,
     }
-    encoded = json.dumps(
-        captured,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            captured,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise _invalid_capture() from exc
     if len(encoded) > MAX_CAPTURE_BYTES:
         raise _invalid_capture()
     return captured

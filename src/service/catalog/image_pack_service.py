@@ -22,6 +22,7 @@ from src.i18n import translate
 from src.model import Image, Movie, MoviePlotImage
 
 MOVIE_ASSET_PACK_BACKFILL_TASK_KEY = "movie_asset_pack_backfill"
+MAX_REBUILD_ATTEMPTS = 3
 
 
 def _like_prefix_pattern(prefix: str):
@@ -68,28 +69,41 @@ def rebuild_movie_asset_pack(movie_dir_relative: PurePosixPath | str) -> bool:
     pack_path = image_root / movie_dir / MOVIE_ASSETS_PACK_NAME
     scope_dir = image_root / movie_dir
 
-    origins = live_origins(movie_dir)
-    if not origins:
-        pack_path.unlink(missing_ok=True)
-        return False
-    entries = _load_entries(pack_path, image_root, origins)
-    if entries is None:
-        logger.warning("Rebuild movie asset pack skipped due to missing files dir={}", movie_dir)
-        return pack_path.is_file()
-    _cleanup_stale_temp_packs(pack_path)
-    tmp_path = pack_path.with_name(f"{pack_path.name}.tmp-{uuid.uuid4().hex}")
-    try:
-        write_pack(tmp_path, entries)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.replace(tmp_path, pack_path)
-    for entry in _loose_asset_files(scope_dir, pack_path):
-        try:
-            entry.unlink()
-        except OSError:
+    for _attempt in range(MAX_REBUILD_ATTEMPTS):
+        origins = live_origins(movie_dir)
+        if not origins:
+            pack_path.unlink(missing_ok=True)
+            return False
+        entries = _load_entries(pack_path, image_root, origins)
+        if entries is None:
             continue
-    return True
+        _cleanup_stale_temp_packs(pack_path)
+        tmp_path = pack_path.with_name(f"{pack_path.name}.tmp-{uuid.uuid4().hex}")
+        try:
+            write_pack(tmp_path, entries)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        # 并发写图可能已提交新 Image 行：替换前复检活跃集，避免旧快照覆盖新包并误删新图。
+        if live_origins(movie_dir) != origins:
+            tmp_path.unlink(missing_ok=True)
+            continue
+        os.replace(tmp_path, pack_path)
+        packed_names = {PurePosixPath(origin).name for origin in origins}
+        for entry in _loose_asset_files(scope_dir, pack_path):
+            if entry.name not in packed_names:
+                continue
+            try:
+                entry.unlink()
+            except OSError:
+                continue
+        return True
+
+    logger.warning(
+        "Rebuild movie asset pack skipped due to missing or unstable files dir={}",
+        movie_dir,
+    )
+    return pack_path.is_file()
 
 
 def live_origins(movie_dir: PurePosixPath) -> list[str]:
@@ -179,7 +193,12 @@ def _process_backfill_movie(movie_number: str, stats: dict[str, Any]) -> None:
         return
 
     had_pack = pack_path.is_file()
-    loose_files = [p for p in _loose_asset_files(scope_dir, pack_path) if p.is_file()]
+    live_names = {PurePosixPath(origin).name for origin in origins}
+    loose_files = [
+        p
+        for p in _loose_asset_files(scope_dir, pack_path)
+        if p.is_file() and p.name in live_names
+    ]
     if had_pack and not loose_files:
         stats["already_packed_movies"] += 1
         return

@@ -366,6 +366,22 @@ def _load_plugin_dir(
             register_version=registration.version,
             manifest_version=manifest.version,
         )
+    supported_registration_versions = {
+        manifest.host_api_version,
+        HOST_API_VERSION,
+    }
+    if registration.host_api_version not in supported_registration_versions:
+        raise _load_error(
+            plugin_id,
+            "validate_registration",
+            "plugins.load_error.registration_host_api_mismatch",
+            "register 返回的 host_api_version 与 manifest/宿主版本不兼容: "
+            f"register={registration.host_api_version} "
+            f"manifest={manifest.host_api_version} host={HOST_API_VERSION}",
+            register_version=registration.host_api_version,
+            manifest_version=manifest.host_api_version,
+            host_version=HOST_API_VERSION,
+        )
     jobs = _validate_plugin_jobs(
         plugin_id=plugin_id,
         registration=registration,
@@ -376,6 +392,7 @@ def _load_plugin_dir(
     )
     return registration.model_copy(update={
         "jobs": jobs,
+        "host_api_version": manifest.host_api_version,
         # 插件可以只在 manifest 或 registration 里声明展示名翻译；manifest 是
         # 安装期就能读到的兼容边界，registration 未提供时用它补全，两边都有
         # 时以 registration 为准。

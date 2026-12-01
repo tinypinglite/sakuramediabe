@@ -151,3 +151,22 @@ def test_search_state_branches_restore_subscription_statuses(client):
         assert by_number[number].status == expected
     assert by_number["SRCH-003"].last_error == "indexer timeout"
     assert by_number["SRCH-005"].last_error_code == ERROR_CODE_FILTERED_BY_POLICY
+
+
+def test_set_subscription_updates_movie_updated_at(test_db):
+    from datetime import timedelta
+
+    old_time = utc_now_for_db() - timedelta(days=1)
+    movie = Movie.create(
+        movie_number="UPD-001",
+        title="title UPD-001",
+        is_subscribed=False,
+        updated_at=old_time,
+    )
+    Movie.update(updated_at=old_time).where(Movie.id == movie.id).execute()
+
+    movie_subscription_service.set_subscription("UPD-001", True)
+
+    refreshed = Movie.get_by_id(movie.id)
+    assert refreshed.is_subscribed is True
+    assert refreshed.updated_at > old_time

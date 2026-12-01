@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -252,14 +254,20 @@ def resolve_thin_cover(
     plot_items: Iterable[tuple[int, bytes]],
     *,
     token: str | None = None,
+    output_root: Path | None = None,
 ) -> ThinCoverResolution:
     if cover_bytes is not None and not should_skip_thin_cover_crop(movie_number):
         thin_task = _build_generated_thin_cover_task(
             movie_number, cover_extension or ".jpg", token=token
         )
-        if split_cover_image(cover_bytes, thin_task.absolute_path):
+        target_path = (
+            output_root / thin_task.relative_path
+            if output_root is not None
+            else thin_task.absolute_path
+        )
+        if split_cover_image(cover_bytes, target_path):
             return ThinCoverResolution(generated_task=thin_task)
-        thin_task.absolute_path.unlink(missing_ok=True)
+        target_path.unlink(missing_ok=True)
     return ThinCoverResolution(
         selected_plot_index=_select_portrait_plot_index(plot_items)
     )
@@ -475,24 +483,29 @@ class MovieImageService:
         *,
         generate_thin_cover: bool = True,
     ):
-        """将插件交付的本地封面/剧照带随机 token 独立落盘；未落库时自动回收。"""
+        """将插件交付的本地封面/剧照在临时目录校验后带随机 token 迁入资产目录；未落库时直接删散落文件。"""
         token = uuid4().hex
         cover_task, plot_tasks = _build_movie_image_tasks(
             movie_number, cover, list(dict.fromkeys(plots)), token=token
         )
         tasks = [task for task in (cover_task, *plot_tasks) if task is not None]
-        written_paths: list[str] = []
+        root = media_image_root_path()
+        root.mkdir(parents=True, exist_ok=True)
+        temp_root = Path(tempfile.mkdtemp(prefix="metadata-", dir=root))
+        staged_tasks: list[ImagePersistTask] = []
+        published_paths: list[str] = []
         yielded = False
         try:
             for task in tasks:
-                task.absolute_path.parent.mkdir(parents=True, exist_ok=True)
-                written_paths.append(task.relative_path)
-                shutil.copyfile(task.image_url, task.absolute_path)
-                with PillowImage.open(task.absolute_path) as image:
+                temp_path = temp_root / task.relative_path
+                temp_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(task.image_url, temp_path)
+                with PillowImage.open(temp_path) as image:
                     image.load()
+                staged_tasks.append(task)
             if generate_thin_cover:
                 cover_bytes = (
-                    cover_task.absolute_path.read_bytes()
+                    (temp_root / cover_task.relative_path).read_bytes()
                     if cover_task is not None
                     else None
                 )
@@ -506,34 +519,43 @@ class MovieImageService:
                     cover_bytes,
                     cover_ext,
                     (
-                        (int(task.plot_index), task.absolute_path.read_bytes())
+                        (
+                            int(task.plot_index),
+                            (temp_root / task.relative_path).read_bytes(),
+                        )
                         for task in plot_tasks
                         if task.plot_index is not None
                     ),
                     token=token,
+                    output_root=temp_root,
                 )
                 if thin.generated_task is not None:
-                    written_paths.append(thin.generated_task.relative_path)
+                    staged_tasks.append(thin.generated_task)
             else:
                 thin = ThinCoverResolution()
+            for task in staged_tasks:
+                task.absolute_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(temp_root / task.relative_path, task.absolute_path)
+                published_paths.append(task.relative_path)
             yielded = True
             yield cover_task, plot_tasks, thin
         finally:
-            if written_paths:
+            shutil.rmtree(temp_root, ignore_errors=True)
+            if published_paths:
                 try:
                     used = (
                         {
                             item.origin
                             for item in Image.select(Image.origin).where(
-                                Image.origin.in_(written_paths)
+                                Image.origin.in_(published_paths)
                             )
                         }
                         if yielded
                         else set()
                     )
-                    image_cleanup_service.delete_obsolete_image_files(
-                        set(written_paths) - used
-                    )
+                    # 这些文件都带本次独立 token 且从未打包进 assets.zip，直接 unlink 避免误触发整包重建。
+                    for relative_path in set(published_paths) - used:
+                        (root / relative_path).unlink(missing_ok=True)
                 except Exception as exc:
                     logger.warning("元数据未引用图片清理失败 detail={}", exc)
 

@@ -77,7 +77,18 @@ static int rotate_log_file(
         }
         int n = snprintf(dst, sizeof(dst), "%s.1", log_path);
         if (n > 0 && (size_t)n < sizeof(dst)) {
-            (void)rename(log_path, dst);
+            if (rename(log_path, dst) != 0 && errno != ENOENT) {
+                fprintf(
+                    stderr,
+                    "Failed to rotate log file %s -> %s: %s\n",
+                    log_path,
+                    dst,
+                    strerror(errno)
+                );
+                /* 归档失败时不截断活跃日志，保持原文件句柄等待下次重试。 */
+                *fd_ptr = open_log_file(log_path, 0, current_size);
+                return -1;
+            }
         }
     } else {
         (void)unlink(log_path);
@@ -100,6 +111,10 @@ int main(int argc, char **argv) {
 
     char *end = NULL;
     errno = 0;
+    if (argv[2][0] < '0' || argv[2][0] > '9') {
+        fprintf(stderr, "Invalid max_bytes: %s\n", argv[2]);
+        return 2;
+    }
     unsigned long long max_bytes_ull = strtoull(argv[2], &end, 10);
     if (errno != 0 || end == argv[2] || *end != '\0' || max_bytes_ull == 0) {
         fprintf(stderr, "Invalid max_bytes: %s\n", argv[2]);
@@ -108,6 +123,10 @@ int main(int argc, char **argv) {
     size_t max_bytes = (size_t)max_bytes_ull;
 
     errno = 0;
+    if (argv[3][0] < '0' || argv[3][0] > '9') {
+        fprintf(stderr, "Invalid backup_count: %s\n", argv[3]);
+        return 2;
+    }
     long backup_long = strtol(argv[3], &end, 10);
     if (errno != 0 || end == argv[3] || *end != '\0' || backup_long < 0 || backup_long > 1000) {
         fprintf(stderr, "Invalid backup_count: %s\n", argv[3]);

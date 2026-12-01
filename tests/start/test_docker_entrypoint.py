@@ -183,7 +183,8 @@ def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     app_root = tmp_path / "app"
     assert (
         "setpriv:--reuid=1000 --regid=1000 --clear-groups python -m uvicorn "
-        f"src.api.app:app --workers 1 --host 0.0.0.0 --port 8000 "
+        "src.api.app:app --workers 1 --host 0.0.0.0 --port 8000 "
+        "--timeout-graceful-shutdown 5 "
         f"--log-config {app_root}/src/api/uvicorn_config.json"
     ) in lines
     assert "home:/home/app" in lines
@@ -303,3 +304,17 @@ def test_docker_entrypoint_chowns_managed_dirs_only(tmp_path):
     assert str(data_root) not in chown_targets
     assert str(data_root / "user-stuff") not in chown_targets
     assert str(data_root / "backup") not in chown_targets
+
+
+def test_docker_entrypoint_rejects_invalid_log_max_bytes(tmp_path):
+    script_path, _log_path, env = _prepare_entrypoint_env(tmp_path)
+    env["SAKURAMEDIA_LOG_MAX_BYTES"] = "50MB"
+    result = subprocess.run(
+        ["bash", str(script_path), "start"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "Invalid SAKURAMEDIA_LOG_MAX_BYTES" in result.stderr

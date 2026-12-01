@@ -430,3 +430,25 @@ def test_loader_isolates_duplicate_media_provider_key(tmp_path):
     )
     assert [registration.plugin_id for registration in loaded] == ["first"]
     assert PLUGIN_LOAD_ERRORS["second"]["stage"] == "provider_registry"
+
+
+def test_media_provider_registry_handles_optional_capability_attributes_gracefully():
+    bundle = _Bundle()
+    bundle.downloads = _Downloads()
+    registration = type(
+        "Reg",
+        (),
+        {
+            "plugin_id": "demo_plugin",
+            "host_api_version": HOST_API_VERSION,
+            "extensions": (
+                PluginExtension(key=MEDIA_PROVIDER_EXTENSION_KEY, data=bundle),
+            ),
+        },
+    )()
+    registry = MediaProviderRegistry()
+    assert registry.replace((registration,)) == set()
+    # _Bundle 未声明 supports_in_place_import，_Downloads 未声明 supports_torrent_bytes / supported_source_kinds
+    assert registry.supports_in_place_import("demo") is False
+    assert registry.supports_torrent_bytes("demo") is False
+    assert registry.supported_source_kinds("demo") == frozenset({"magnet", "torrent"})

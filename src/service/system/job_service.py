@@ -113,18 +113,22 @@ def submit_manual_job(
     ensure_database_ready()
     task_name = resolve_job_task_name(job_def)
     with language_scope_if_needed():
-        try:
-            return task_queue_service.enqueue(
-                task_key=job_def.task_key,
-                task_name=task_name,
-                trigger_type="manual",
-                params=params,
-                conflict="raise",
-            )
-        except TaskQueueConflictError as exc:
-            if exc.blocking_task_run is not None:
-                raise TaskRunConflictError(exc.blocking_task_run) from exc
-            raise
+        for attempt in range(2):
+            try:
+                return task_queue_service.enqueue(
+                    task_key=job_def.task_key,
+                    task_name=task_name,
+                    trigger_type="manual",
+                    params=params,
+                    conflict="raise",
+                )
+            except TaskQueueConflictError as exc:
+                if exc.blocking_task_run is not None:
+                    raise TaskRunConflictError(exc.blocking_task_run) from exc
+                # 阻塞方在撞唯一索引到反查 mutex 之间恰好结束释放锁时，仅重试一次入队。
+                if attempt == 1:
+                    raise
+        raise AssertionError("unreachable manual job enqueue retry state")
 
 
 def run_job(

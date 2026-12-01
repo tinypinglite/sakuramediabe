@@ -682,13 +682,17 @@ class MediaProviderRegistry:
     def supports_in_place_import(self, provider_key: str) -> bool:
         """Whether the active bundle opts into ``in_place`` import disposition."""
         entry = self._bundles.get(provider_key)
-        return entry is not None and entry[1].supports_in_place_import
+        return entry is not None and bool(
+            getattr(entry[1], "supports_in_place_import", False)
+        )
 
     def supports_torrent_bytes(self, provider_key: str) -> bool:
         """Whether the active download component accepts uploaded torrent bytes."""
         entry = self._bundles.get(provider_key)
         downloads = entry[1].downloads if entry is not None else None
-        return downloads is not None and downloads.supports_torrent_bytes
+        return downloads is not None and bool(
+            getattr(downloads, "supports_torrent_bytes", False)
+        )
 
     def supported_source_kinds(
         self, provider_key: str
@@ -698,10 +702,11 @@ class MediaProviderRegistry:
         downloads = entry[1].downloads if entry is not None else None
         if downloads is None:
             return frozenset()
+        declared = getattr(
+            downloads, "supported_source_kinds", DEFAULT_DOWNLOAD_SOURCE_KINDS
+        )
         return frozenset(
-            kind
-            for kind in downloads.supported_source_kinds
-            if kind in DOWNLOAD_SOURCE_KINDS
+            kind for kind in declared if kind in DOWNLOAD_SOURCE_KINDS
         )
 
     def require(self, provider_key: str) -> MediaProviderBundle:

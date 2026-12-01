@@ -660,3 +660,52 @@ def test_changed_media_is_recorded_as_failed_item(move, with_following):
             "target_committed": False,
         }
     ]
+
+
+def test_enqueue_rolls_back_task_run_if_initial_summary_save_fails(move, monkeypatch):
+    def fail_save(self, *args, **kwargs):
+        raise RuntimeError("summary save failed")
+
+    monkeypatch.setattr(BackgroundTaskRun, "save", fail_save)
+
+    with pytest.raises(RuntimeError, match="summary save failed"):
+        Service.enqueue(
+            MediaStorageTransferRequest(
+                media_ids=[move.media.id], target_library_id=move.target_lib.id
+            )
+        )
+
+    assert BackgroundTaskRun.select().count() == 0
+
+
+def test_post_cleanup_progress_error_preserves_completed_items(move, monkeypatch):
+    second = add_following_media(move)
+    run = enqueue(move, [move.media.id, second.id])
+
+    real_save = Service._save_progress
+    save_calls = 0
+
+    def fail_on_second_save(task_id, summary, *, completed, reporter):
+        nonlocal save_calls
+        save_calls += 1
+        # 第 2 次是第 2 项清理完毕后的进度落盘；第 3 次是外层 except 的兜底落盘。
+        if save_calls == 2:
+            raise RuntimeError("db progress write lost")
+        real_save(task_id, summary, completed=completed, reporter=reporter)
+
+    monkeypatch.setattr(Service, "_save_progress", fail_on_second_save)
+
+    with pytest.raises(RuntimeError, match="未全部完成"):
+        execute(run)
+
+    # 2 个媒体都已经成功切换并清理，不应把已完成项回退成 unexecuted，也不应误记 cleanup_incomplete。
+    assert Media.get_by_id(move.media.id).library_id == move.target_lib.id
+    assert Media.get_by_id(second.id).library_id == move.target_lib.id
+    persisted = BackgroundTaskRun.get_by_id(run.id).result_summary
+    assert persisted["transferred_count"] == 2
+    assert persisted["cleanup_incomplete_count"] == 0
+    assert persisted["unexecuted_media_ids"] == []
+    assert [item["status"] for item in persisted["files"]] == [
+        "transferred",
+        "transferred",
+    ]

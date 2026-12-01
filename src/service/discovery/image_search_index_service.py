@@ -451,11 +451,15 @@ def index_pending_images(
         if not thumbnails and not plot_images:
             break
 
+        # 长任务每批校验嵌入空间，防止中途切换同维模型后向旧集合静默混写向量。
+        space = resolved_embedder.describe()
+        prepare_for_indexing(space.space_id)
         if not stores_ready:
-            space = resolved_embedder.describe()
-            prepare_for_indexing(space.space_id)
+            vector_size = int(space.dimension)
+            if vector_size <= 0:
+                raise RuntimeError("embedding service dimension is invalid")
             for target_store in (thumbnail_store, resolved_plot_store):
-                target_store.ensure_table(space.dimension)
+                target_store.ensure_table(vector_size)
                 target_store.ensure_scalar_indices()
             stores_ready = True
 

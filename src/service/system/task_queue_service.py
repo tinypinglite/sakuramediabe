@@ -203,9 +203,9 @@ def recover_expired_leases(
 ) -> list[BackgroundTaskRun]:
     """在单个 PostgreSQL 事务内锁定并回收租约过期的 running 行。
 
-    固定一次 ``now``，候选通过 ``FOR UPDATE SKIP LOCKED`` 领取并在锁内再次校验；
-    heartbeat 先持锁/续租则本轮跳过，recovery 先持锁则 heartbeat 的 state 条件更新
-    为 0，并发 recovery 也只有持锁方能完成终态与通知。领域侧联动仍由调用方处理。
+    固定一次 ``now``，候选通过 ``FOR UPDATE SKIP LOCKED`` 领取（PG READ COMMITTED
+    下若行在等锁期被更新会重检 WHERE）；heartbeat 先持锁/续租则本轮跳过，recovery
+    先持锁则 heartbeat 的 state 条件更新为 0。领域侧联动仍由调用方处理。
     """
     message = error_message or translate(
         "system.queue.lease_expired",

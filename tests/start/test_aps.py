@@ -250,17 +250,34 @@ def test_build_scheduler_respects_scheduler_cls_and_telemetry_disable(monkeypatc
 
 def test_bootstrap_movie_similarity_index_schedules_missing_alias(monkeypatch):
     scheduler = build_scheduler()
+    probed = []
     monkeypatch.setattr(
         "src.service.discovery.qdrant_movie_similarity_store."
         "get_qdrant_movie_similarity_store",
-        lambda: type("Store", (), {"is_ready": lambda self: False})(),
+        lambda: type(
+            "Store", (), {"is_ready": lambda self: probed.append(1) or False}
+        )(),
     )
 
     _bootstrap_movie_similarity_index(scheduler)
 
+    # 注册阶段不应同步探测 Qdrant，避免在 FastAPI lifespan 启动阶段阻塞 8000 端口绑定。
+    assert probed == []
     job = scheduler.get_job("bootstrap_movie_similarity_index")
     assert job is not None
     assert job.trigger.run_date is not None
+
+
+def test_build_scheduler_skips_invalid_cron_without_crashing_api_startup(monkeypatch):
+    monkeypatch.setattr(
+        "src.scheduler.runtime.settings.scheduler.movie_stats_sync_cron",
+        "invalid cron expr",
+    )
+
+    scheduler = build_scheduler(scheduler_cls=BackgroundScheduler)
+
+    assert scheduler.get_job("movie_stats_sync") is None
+    assert scheduler.get_job("download_task_sync") is not None
 
 
 def test_similarity_bootstrap_enqueues_startup_run_and_worker_executes_handler(

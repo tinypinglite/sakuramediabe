@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Sequence
 from datetime import datetime
 
 from pydantic import Field, field_validator
@@ -15,7 +16,7 @@ from src.schema.common.media_tags import MediaTagBriefResource
 
 
 def _normalize_terms(value):
-    if not isinstance(value, list):
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         return value
     normalized: list[str] = []
     seen: set[str] = set()
