@@ -16,6 +16,7 @@ _SUBMODULES = frozenset(
         "qdrant_thumbnail_store",
         "ranking_service",
         "recommendation_service",
+        "roam_service",
         "taste_profile_service",
     }
 )
@@ -75,6 +76,7 @@ __all__ = [
     "normalize_image_search_query",
     "ranking_service",
     "recommendation_service",
+    "roam_service",
     "taste_profile_service",
 ]
 

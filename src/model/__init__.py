@@ -41,6 +41,7 @@ from .collections import (
     PlaylistMovie,
 )
 from .discovery import (
+    DailyRecommendationExposure,
     DailyRecommendationItem,
     ImageSearchIndexState,
     ImageSearchSession,
@@ -100,6 +101,7 @@ __all__ = [
     "BaseModel",
     "ClipCollection",
     "ClipCollectionItem",
+    "DailyRecommendationExposure",
     "DailyRecommendationItem",
     "DownloadClient",
     "DownloadResourceBlacklist",

@@ -987,3 +987,29 @@ def test_replace_movie_interactions_migration_backfills_and_drops_legacy_columns
     assert Movie.get_by_id(empty.id).interaction_stats is None
     assert Movie.get_by_id(empty.id).stats_source is None
     assert Movie.get_by_id(empty.id).heat_version is None
+
+
+def test_discovery_exposure_and_creator_indexes_migration_is_idempotent(clean_db):
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+    clean_db.execute_sql("DROP TABLE IF EXISTS daily_recommendation_exposure")
+    clean_db.execute_sql("DROP INDEX IF EXISTS movie_director_name")
+    clean_db.execute_sql("DROP INDEX IF EXISTS movie_maker_name")
+
+    migration = _load_migration_module(
+        "20261204_01_add_discovery_exposure_and_creator_indexes"
+    )
+    migration.migrate(clean_db)
+    migration.migrate(clean_db)
+
+    assert clean_db.table_exists("daily_recommendation_exposure")
+    exposure_indexes = {
+        index.name for index in clean_db.get_indexes("daily_recommendation_exposure")
+    }
+    assert {
+        "daily_recommendation_exposure_movie_id",
+        "daily_recommendation_exposure_snapshot_date",
+        "daily_recommendation_exposure_movie_id_snapshot_date",
+    } <= exposure_indexes
+    movie_indexes = {index.name for index in clean_db.get_indexes("movie")}
+    assert {"movie_director_name", "movie_maker_name"} <= movie_indexes

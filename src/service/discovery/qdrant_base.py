@@ -463,6 +463,45 @@ class QdrantDenseVectorStore:
     def _parse_hit(self, point: Any):
         raise NotImplementedError
 
+    def retrieve_vectors(self, record_ids: Sequence[int]) -> dict[int, list[float]]:
+        """批量取出已索引点的稠密向量，用于跨片视觉氛围检索；集合缺失或出错时返回空映射。"""
+        unique_ids = [int(item) for item in dict.fromkeys(record_ids)]
+        if not unique_ids:
+            return {}
+        try:
+            with self._conn.borrow_client() as client:
+                points = client.retrieve(
+                    collection_name=self.collection_name,
+                    ids=unique_ids,
+                    with_payload=False,
+                    with_vectors=True,
+                )
+        except UnexpectedResponse as exc:
+            if exc.status_code == 404:
+                return {}
+            logger.warning(
+                "Qdrant dense vector retrieve failed collection={} detail={}",
+                self.collection_name,
+                exc,
+            )
+            return {}
+        except Exception as exc:
+            logger.warning(
+                "Qdrant dense vector retrieve failed collection={} detail={}",
+                self.collection_name,
+                exc,
+            )
+            return {}
+
+        vectors: dict[int, list[float]] = {}
+        for point in points:
+            vector = getattr(point, "vector", None)
+            if isinstance(vector, dict):
+                vector = vector.get("") or next(iter(vector.values()), None)
+            if isinstance(vector, Sequence) and not isinstance(vector, (str, bytes)):
+                vectors[int(point.id)] = [float(item) for item in vector]
+        return vectors
+
     def search(
         self,
         query_vector: Sequence[float],

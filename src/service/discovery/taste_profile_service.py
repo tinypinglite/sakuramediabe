@@ -20,10 +20,8 @@ from src.model import (
     MomentCollectionItem,
     Movie,
     MovieActor,
-    MovieTag,
     Playlist,
     PlaylistMovie,
-    Tag,
 )
 from src.schema.catalog.actors import ActorResource
 from src.schema.discovery import (
@@ -32,6 +30,10 @@ from src.schema.discovery import (
     TasteProfileTagResource,
 )
 from src.service.catalog import actor_service
+from src.service.discovery._taste_signals import (
+    TASTE_TAG_EXCLUDE_NAMES,
+    rank_seed_tags,
+)
 
 FAVORITE_WEIGHT = 3.0
 CUSTOM_PLAYLIST_WEIGHT = 2.0
@@ -42,24 +44,7 @@ ACTRESS_LIMIT = 20
 UNSUBSCRIBED_ACTRESS_LIMIT = 20
 TAG_LIMIT = 20
 
-# shortcut: 技术属性标签用固定名单排除，出现新变体时补名字；需要用户自定义时再迁到配置。
-# 不能按全库频率过滤：巨乳、中出、单体作品同样高频，但属于用户口味。
-TASTE_TAG_EXCLUDE_NAMES = frozenset(
-    {
-        "4K",
-        "VR",
-        "高清",
-        "HDTV",
-        "数位马赛克",
-        "薄马赛克",
-        "ハイビジョン(HD)",
-        "高品质VR",
-        "HD高画質ムービー",
-        "ストリーミング配信",
-        "独占配信",
-        "60fps",
-    }
-)
+__all__ = ["TASTE_TAG_EXCLUDE_NAMES", "get_profile"]
 
 
 def _add_moment_weights(weights: dict[int, float]) -> None:
@@ -189,39 +174,19 @@ def _actress_resources(
 
 
 def _tag_resources(movie_weights: dict[int, float]) -> list[TasteProfileTagResource]:
-    if not movie_weights:
-        return []
-    stats: dict[int, list[float]] = defaultdict(lambda: [0, 0.0])
-    names: dict[int, str] = {}
-    rows = (
-        MovieTag.select(MovieTag.movie, MovieTag.tag, Tag.name)
-        .join(Tag, JOIN.INNER, on=(MovieTag.tag == Tag.id))
-        .where(
-            MovieTag.movie.in_(list(movie_weights)),
-            Tag.name.not_in(list(TASTE_TAG_EXCLUDE_NAMES)),
-        )
-        .tuples()
-    )
-    for movie_id, tag_id, name in rows:
-        stats[tag_id][0] += 1
-        stats[tag_id][1] += movie_weights[movie_id]
-        names[tag_id] = name
-    ranked = sorted(
-        (
-            (tag_id, int(count), score)
-            for tag_id, (count, score) in stats.items()
-            if count >= MIN_MATCHED_MOVIE_COUNT
-        ),
-        key=lambda item: (-item[2], -item[1], item[0]),
+    ranked, _ = rank_seed_tags(
+        movie_weights,
+        limit=TAG_LIMIT,
+        min_movie_count=MIN_MATCHED_MOVIE_COUNT,
     )
     return [
         TasteProfileTagResource(
             tag_id=tag_id,
-            name=names[tag_id],
+            name=name,
             matched_movie_count=count,
             score=round(score, 1),
         )
-        for tag_id, count, score in ranked[:TAG_LIMIT]
+        for tag_id, name, count, score in ranked
     ]
 
 

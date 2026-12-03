@@ -273,6 +273,21 @@ Movie.add_index(
         where=(Movie.is_subscribed == True) & (Movie.is_blacklisted == False),
     )
 )
+# 漫游与推荐按导演/厂商筛选 30 万级片库时避免全表扫描。
+Movie.add_index(
+    peewee.ModelIndex(
+        Movie,
+        (Movie.director_name,),
+        name="movie_director_name",
+    )
+)
+Movie.add_index(
+    peewee.ModelIndex(
+        Movie,
+        (Movie.maker_name,),
+        name="movie_maker_name",
+    )
+)
 
 
 class MovieActor(BaseModel):

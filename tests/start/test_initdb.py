@@ -7,6 +7,7 @@ from src.model import (
     PLAYLIST_KIND_FAVORITES,
     PLAYLIST_KIND_RECENTLY_PLAYED,
     BackgroundTaskRun,
+    DailyRecommendationExposure,
     DailyRecommendationItem,
     DownloadClient,
     DownloadSelectionPolicy,
@@ -86,9 +87,10 @@ def test_create_tables_initializes_schema_defaults_indexes_and_constraints(clean
         database.connect()
 
     for model in (
-        User, MovieSeries, DailyRecommendationItem, Playlist, BackgroundTaskRun,
-        SchemaMigration, SystemNotification, DownloadSelectionPolicy, MediaTag,
-        MediaMediaTag, VideoItem, VideoCollection, VideoCollectionItem, IndexerDownloadClient,
+        User, MovieSeries, DailyRecommendationItem, DailyRecommendationExposure, Playlist,
+        BackgroundTaskRun, SchemaMigration, SystemNotification, DownloadSelectionPolicy,
+        MediaTag, MediaMediaTag, VideoItem, VideoCollection, VideoCollectionItem,
+        IndexerDownloadClient,
     ):
         assert model.table_exists(), f"missing table for {model.__name__}"
     for removed in ("resource_task_state", "resource_task_attempt", "system_event", "subtitle_import_job"):
@@ -124,7 +126,12 @@ def test_create_tables_initializes_schema_defaults_indexes_and_constraints(clean
     assert ("state", "scheduled_at") in {
         tuple(idx.columns) for idx in database.get_indexes("background_task_run")
     }
-    for index_name in ("movie_movie_number_upper", "image_origin_pattern"):
+    for index_name in (
+        "movie_movie_number_upper",
+        "image_origin_pattern",
+        "movie_director_name",
+        "movie_maker_name",
+    ):
         assert database.execute_sql(
             "SELECT 1 FROM pg_indexes WHERE indexname = %s AND schemaname = current_schema()",
             (index_name,),

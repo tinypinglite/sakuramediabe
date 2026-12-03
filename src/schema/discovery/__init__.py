@@ -16,6 +16,13 @@ from .rankings import (
     RankingBoardResource,
     RankingSourceResource,
 )
+from .roam import (
+    RoamRequest,
+    RoamResponseResource,
+    RoamScope,
+    RoamShelfRefreshRequest,
+    RoamShelfResource,
+)
 from .taste_profile import (
     TasteProfileActressResource,
     TasteProfileResource,
@@ -36,6 +43,11 @@ __all__ = [
     "RankingBoardItemsResource",
     "RankingBoardResource",
     "RankingSourceResource",
+    "RoamRequest",
+    "RoamResponseResource",
+    "RoamScope",
+    "RoamShelfRefreshRequest",
+    "RoamShelfResource",
     "TasteProfileActressResource",
     "TasteProfileResource",
     "TasteProfileTagResource",
