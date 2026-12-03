@@ -69,86 +69,45 @@ def _seed_api_movies(make_library):
             )
 
 
-def test_roam_endpoints_require_authentication(client):
+def test_roam_endpoint_requires_authentication(client):
     assert client.post("/discovery/roam", json={}).status_code == 401
-    assert (
-        client.post(
-            "/discovery/roam/shelf",
-            json={"shelf_type": "blind_box"},
-        ).status_code
-        == 401
-    )
 
 
-def test_roam_and_shelf_endpoints_contract_and_i18n(
+def test_roam_endpoint_contract(
     client, auth_headers, make_library, monkeypatch
 ):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
     _seed_api_movies(make_library)
 
-    zh_resp = client.post(
+    all_resp = client.post(
         "/discovery/roam",
-        headers={**auth_headers, "Accept-Language": "zh-CN"},
-        json={
-            "scope": "all",
-            "exclude_watched": True,
-            "prefer_new_faces": True,
-            "shelf_count": 4,
-            "items_per_shelf": 4,
-            "seed": 123,
-        },
+        headers=auth_headers,
+        json={"scope": "all", "limit": 6, "seed": 123},
     )
-    assert zh_resp.status_code == 200, zh_resp.text
-    zh_body = zh_resp.json()
-    assert zh_body["seed"] == 123
-    assert zh_body["scope"] == "all"
-    assert zh_body["exclude_watched"] is True
-    assert zh_body["prefer_new_faces"] is True
-    assert zh_body["shelves"]
+    assert all_resp.status_code == 200, all_resp.text
+    all_body = all_resp.json()
+    assert all_body["seed"] == 123
+    assert all_body["scope"] == "all"
+    assert len(all_body["items"]) == 6
+    assert all_body["has_more"] is True
+    assert all(item["source_type"] for item in all_body["items"])
+    assert all("reason_label" not in item for item in all_body["items"])
 
-    en_resp = client.post(
+    playable_resp = client.post(
         "/discovery/roam",
-        headers={**auth_headers, "Accept-Language": "en"},
-        json={
-            "scope": "playable",
-            "shelf_count": 3,
-            "items_per_shelf": 4,
-            "seed": 123,
-        },
+        headers=auth_headers,
+        json={"scope": "playable", "limit": 6, "seed": 123},
     )
-    assert en_resp.status_code == 200, en_resp.text
-    en_body = en_resp.json()
-    assert en_body["scope"] == "playable"
-    assert en_body["shelves"][0]["shelf_type"] == "dusty_library"
-    assert en_body["shelves"][0]["title"] == "Dusty library"
-    for shelf in en_body["shelves"]:
-        assert all(item["can_play"] is True for item in shelf["items"])
-
-    shelf_resp = client.post(
-        "/discovery/roam/shelf",
-        headers={**auth_headers, "Accept-Language": "en"},
-        json={
-            "shelf_type": "blind_box",
-            "items_per_shelf": 4,
-            "seed": 99,
-        },
+    assert playable_resp.status_code == 200, playable_resp.text
+    playable_body = playable_resp.json()
+    assert playable_body["scope"] == "playable"
+    assert playable_body["items"]
+    assert all(item["can_play"] is True for item in playable_body["items"])
+    assert any(
+        item["source_type"] == roam_service.SOURCE_DUSTY_LIBRARY
+        for item in playable_body["items"]
     )
-    assert shelf_resp.status_code == 200, shelf_resp.text
-    shelf_body = shelf_resp.json()
-    assert shelf_body["shelf_key"] == "blind_box"
-    assert shelf_body["shelf_type"] == "blind_box"
-    assert shelf_body["title"] == "Surprise blind box"
-    assert shelf_body["items"]
-
-    invalid_resp = client.post(
-        "/discovery/roam/shelf",
-        headers={**auth_headers, "Accept-Language": "en"},
-        json={"shelf_type": "not_a_real_shelf"},
-    )
-    assert invalid_resp.status_code == 422
-    error = invalid_resp.json()["error"]
-    assert error["code"] == "invalid_roam_filter"
-    assert error["message"] == "Invalid roam filter"
+    assert playable_body["has_more"] is False
 
 
 def test_daily_recommendations_api_localizes_reason_texts(

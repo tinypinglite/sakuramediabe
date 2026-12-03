@@ -1,12 +1,12 @@
+import random
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from src.common.errors import ApiError
 from src.config.config import settings
-from src.i18n.locale import LanguageState, reset_language_state, set_language_state
 from src.model import (
     PLAYLIST_KIND_FAVORITES,
     PLAYLIST_KIND_RECENTLY_PLAYED,
@@ -26,7 +26,7 @@ from src.model import (
     Tag,
     ViewHistory,
 )
-from src.schema.discovery import RoamRequest, RoamShelfRefreshRequest
+from src.schema.discovery import RoamRequest
 from src.service.discovery import roam_service
 
 
@@ -37,23 +37,8 @@ def _reset_roam_cache():
     roam_service.clear_era_heat_band_cache()
 
 
-@contextmanager
-def _language(locale: str):
-    token = set_language_state(LanguageState(header_language=locale))
-    try:
-        yield
-    finally:
-        reset_language_state(token)
-
-
 def _create_actor(name: str, *, gender: int = 1, is_subscribed: bool = False) -> Actor:
     return Actor.create(name=name, gender=gender, is_subscribed=is_subscribed)
-
-
-def _tag(movie: Movie, name: str) -> Tag:
-    tag, _ = Tag.get_or_create(name=name)
-    MovieTag.create(movie=movie, tag=tag)
-    return tag
 
 
 def _make_playable(
@@ -101,7 +86,6 @@ def _seed_rich_catalog(test_db):
     MovieActor.create(movie=seed_movie, actor=subscribed)
     MovieTag.create(movie=seed_movie, tag=tag_drama)
 
-    # 构造大量不同新面孔女优的影片，覆盖标签、系列、导演/厂商、历史年份、吃灰可播与小众女优。
     actresses = [_create_actor(f"新面孔-{i:02d}") for i in range(40)]
     for i, actress in enumerate(actresses):
         year = 2021 if i < 12 else (2022 if i < 24 else 2023)
@@ -125,7 +109,6 @@ def _seed_rich_catalog(test_db):
                 created_at=datetime(2024, 1, 1) + timedelta(days=i),
             )
 
-    # 给前 6 位新面孔女优各再补 3 部片，使其落入小众女优区间（3~20 部）。
     for idx in range(6):
         actress = actresses[idx]
         for extra in range(3):
@@ -159,558 +142,355 @@ def _seed_rich_catalog(test_db):
     )
 
 
-def test_build_roam_pure_pg_diversity_and_no_qdrant_when_disabled(
-    test_db, monkeypatch
-):
+def test_build_roam_interleaves_diverse_sources_and_caps_actresses(test_db, monkeypatch):
+    monkeypatch.setattr(settings.qdrant, "enabled", False)
     _seed_rich_catalog(test_db)
-    monkeypatch.setattr(settings.qdrant, "enabled", False)
-    monkeypatch.setattr(settings.image_search, "enabled", False)
-    monkeypatch.setattr(
-        roam_service,
-        "get_qdrant_plot_image_store",
-        lambda: pytest.fail("Qdrant plot store must not be touched when disabled"),
-    )
 
-    response = roam_service.build_roam(
-        RoamRequest(
-            scope="all",
-            exclude_watched=True,
-            prefer_new_faces=True,
-            shelf_count=6,
-            items_per_shelf=8,
-            seed=42,
-        )
-    )
+    res = roam_service.build_roam(RoamRequest(scope="all", limit=24, seed=42))
+    assert res.seed == 42
+    assert res.scope == "all"
+    assert len(res.items) == 24
+    assert res.has_more is True
 
-    assert response.seed == 42
-    assert response.scope == "all"
-    assert len(response.shelves) == 6
-    assert all(
-        shelf.shelf_type != roam_service.SHELF_TYPE_VISUAL_CROSSOVER
-        for shelf in response.shelves
-    )
+    movie_ids = [item.id for item in res.items]
+    assert len(movie_ids) == len(set(movie_ids))
 
-    all_movie_ids: list[int] = []
-    global_actress_counts: dict[int, int] = {}
+    source_types = {item.source_type for item in res.items}
+    assert len(source_types) >= 4
 
-    for shelf in response.shelves:
-        assert shelf.items
-        assert len(shelf.items) <= 8
-        shelf_movie_ids = [item.id for item in shelf.items]
-        all_movie_ids.extend(shelf_movie_ids)
-        actors_by_movie = roam_service.load_movie_diversity_actor_ids(shelf_movie_ids)
-        shelf_actresses: set[int] = set()
-        for movie_id in shelf_movie_ids:
-            for actor_id in actors_by_movie.get(movie_id, []):
-                # 单货架严格一位女优最多 1 部。
-                assert actor_id not in shelf_actresses
-                shelf_actresses.add(actor_id)
-                global_actress_counts[actor_id] = (
-                    global_actress_counts.get(actor_id, 0) + 1
-                )
-
-    # 跨货架零重复影片，全局每位女优最多 2 部。
-    assert len(all_movie_ids) == len(set(all_movie_ids))
-    assert all(count <= 2 for count in global_actress_counts.values())
+    # 每个女优在单批漫游结果里最多出现 GLOBAL_MAX_PER_ACTRESS 次。
+    actor_counts: dict[int, int] = {}
+    for movie_id, actor_id in (
+        MovieActor.select(MovieActor.movie, MovieActor.actor)
+        .where(MovieActor.movie.in_(movie_ids))
+        .tuples()
+    ):
+        actor_counts[int(actor_id)] = actor_counts.get(int(actor_id), 0) + 1
+    assert all(count <= roam_service.GLOBAL_MAX_PER_ACTRESS for count in actor_counts.values())
 
 
-def test_build_roam_playable_scope_filters_movies_and_prioritizes_dusty_library(
-    test_db, monkeypatch
-):
-    _seed_rich_catalog(test_db)
-    monkeypatch.setattr(settings.qdrant, "enabled", False)
-
-    response = roam_service.build_roam(
-        RoamRequest(
-            scope="playable",
-            exclude_watched=True,
-            prefer_new_faces=True,
-            shelf_count=5,
-            items_per_shelf=6,
-            seed=7,
-        )
-    )
-
-    assert response.scope == "playable"
-    assert response.shelves
-    assert response.shelves[0].shelf_type == roam_service.SHELF_TYPE_DUSTY_LIBRARY
-    for shelf in response.shelves:
-        assert all(item.can_play is True for item in shelf.items)
-
-
-def test_roam_exclude_watched_covers_playlist_and_unfinished_progress(
-    test_db, monkeypatch
-):
-    monkeypatch.setattr(settings.qdrant, "enabled", False)
-    library = MediaLibrary.create(name="w-lib", provider_key="demo", provider_config={})
-    recent = Playlist.create(kind=PLAYLIST_KIND_RECENTLY_PLAYED, name="最近播放")
-    tag = Tag.create(name="专属测试标签")
-
-    watched_playlist = Movie.create(movie_number="RW-1", title="playlist")
-    watched_progress = Movie.create(movie_number="RW-2", title="progress")
-    unwatched = Movie.create(movie_number="RW-3", title="unwatched")
-
-    for i, movie in enumerate((watched_playlist, watched_progress, unwatched)):
-        MovieTag.create(movie=movie, tag=tag)
-        MovieActor.create(movie=movie, actor=_create_actor(f"测试女优-{i}"))
-
-    PlaylistMovie.create(playlist=recent, movie=watched_playlist)
-    media = _make_playable(watched_progress, library)
-    MediaProgress.create(media=media, position_seconds=45)
-
-    excluded = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{tag.id}",
-            exclude_watched=True,
-            prefer_new_faces=False,
-            items_per_shelf=10,
-            seed=1,
-        )
-    )
-    assert [item.movie_number for item in excluded.items] == ["RW-3"]
-
-    included = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{tag.id}",
-            exclude_watched=False,
-            prefer_new_faces=False,
-            items_per_shelf=10,
-            seed=1,
-        )
-    )
-    assert {item.movie_number for item in included.items} == {"RW-1", "RW-2", "RW-3"}
-
-
-def test_roam_prefer_new_faces_excludes_known_and_falls_back_when_empty(
-    test_db, monkeypatch
-):
-    monkeypatch.setattr(settings.qdrant, "enabled", False)
-    subscribed = _create_actor("已订阅A", is_subscribed=True)
-    fresh = _create_actor("陌生B")
-    tag_mixed = Tag.create(name="混合标签")
-    tag_only_known = Tag.create(name="仅已知标签")
-
-    m_known = Movie.create(movie_number="NF-KNOWN", title="known")
-    m_fresh = Movie.create(movie_number="NF-FRESH", title="fresh")
-    m_fallback = Movie.create(movie_number="NF-FALLBACK", title="fallback")
-
-    MovieActor.create(movie=m_known, actor=subscribed)
-    MovieActor.create(movie=m_fresh, actor=fresh)
-    MovieActor.create(movie=m_fallback, actor=subscribed)
-
-    MovieTag.create(movie=m_known, tag=tag_mixed)
-    MovieTag.create(movie=m_fresh, tag=tag_mixed)
-    MovieTag.create(movie=m_fallback, tag=tag_only_known)
-
-    strict = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{tag_mixed.id}",
-            prefer_new_faces=True,
-            items_per_shelf=10,
-            seed=1,
-        )
-    )
-    assert [item.movie_number for item in strict.items] == ["NF-FRESH"]
-
-    # 没有任何新面孔时温和回退，避免整架为空。
-    fallback = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{tag_only_known.id}",
-            prefer_new_faces=True,
-            items_per_shelf=10,
-            seed=1,
-        )
-    )
-    assert [item.movie_number for item in fallback.items] == ["NF-FALLBACK"]
-
-
-def test_refresh_shelf_anchor_lock_switch_and_exhausted_fallback(test_db, monkeypatch):
+def test_build_roam_playable_scope_and_dusty_library(test_db, monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
     data = _seed_rich_catalog(test_db)
 
-    locked = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{data.tag_drama.id}",
-            change_anchor=False,
-            items_per_shelf=4,
-            seed=10,
-        )
+    # 把 ROAM-000 标记已看，把 ROAM-001 标记最近浏览：吃灰存货里都不应出现。
+    viewed_movie = Movie.get(Movie.movie_number == "ROAM-001")
+    ViewHistory.create(
+        entity_type=VIEW_HISTORY_ENTITY_MOVIE,
+        entity_id=viewed_movie.id,
+        viewed_at=datetime(2026, 2, 1),
     )
-    assert locked.shelf_key == f"tag_new_faces:{data.tag_drama.id}"
-    assert locked.anchor_type == "tag"
-    assert locked.anchor_id == data.tag_drama.id
+    watched_movie = Movie.get(Movie.movie_number == "ROAM-000")
+    watched_media = Media.get(Media.movie == watched_movie.movie_number)
+    MediaProgress.create(media=watched_media, position_seconds=120, duration_seconds=3600)
 
-    # 切锚点后应切换到另一个标签。
-    switched = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{data.tag_drama.id}",
-            change_anchor=True,
-            items_per_shelf=4,
-            seed=10,
-        )
-    )
-    assert switched.shelf_key != f"tag_new_faces:{data.tag_drama.id}"
-    assert switched.anchor_id == data.tag_office.id
+    res = roam_service.build_roam(RoamRequest(scope="playable", limit=12, seed=7))
+    assert len(res.items) == 12
+    assert all(item.can_play is True for item in res.items)
+    assert watched_movie.id not in {item.id for item in res.items}
 
-    # 锁定的锚点下所有影片均被排除时，自动回退到同类型其他锚点。
-    drama_ids = [
-        int(mid)
-        for (mid,) in MovieTag.select(MovieTag.movie)
-        .where(MovieTag.tag == data.tag_drama)
-        .tuples()
-    ]
-    exhausted = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_TAG_NEW_FACES,
-            shelf_key=f"tag_new_faces:{data.tag_drama.id}",
-            change_anchor=False,
-            exclude_movie_ids=drama_ids,
-            items_per_shelf=4,
-            seed=10,
-        )
-    )
-    assert exhausted.shelf_key == f"tag_new_faces:{data.tag_office.id}"
-    assert exhausted.items
-    assert not ({item.id for item in exhausted.items} & set(drama_ids))
+    dusty_ids = {
+        item.id
+        for item in res.items
+        if item.source_type == roam_service.SOURCE_DUSTY_LIBRARY
+    }
+    assert dusty_ids
+    assert viewed_movie.id not in dusty_ids
+    assert data.seed_movie.id not in dusty_ids
 
 
-def test_dusty_library_excludes_viewed_and_prefers_oldest_media(test_db, monkeypatch):
+def test_build_roam_auto_relaxes_when_all_playable_movies_watched(test_db, monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
-    library = MediaLibrary.create(name="dusty-lib", provider_key="demo", provider_config={})
+    library = MediaLibrary.create(
+        name="small-lib", provider_key="demo", provider_config={}
+    )
+    for i in range(6):
+        actress = _create_actor(f"已看女优-{i}")
+        movie = Movie.create(movie_number=f"WATCHED-{i}", title=f"Watched {i}", heat=20)
+        MovieActor.create(movie=movie, actor=actress)
+        media = _make_playable(movie, library)
+        MediaProgress.create(media=media, position_seconds=300, duration_seconds=3600)
 
-    oldest = Movie.create(movie_number="DUSTY-OLD", title="old")
-    viewed = Movie.create(movie_number="DUSTY-VIEWED", title="viewed")
-    invalid = Movie.create(movie_number="DUSTY-INVALID", title="invalid")
+    res = roam_service.build_roam(RoamRequest(scope="playable", limit=6, seed=11))
+    assert len(res.items) == 6
+    assert all(item.can_play is True for item in res.items)
 
-    _make_playable(oldest, library, created_at=datetime(2020, 1, 1))
-    _make_playable(viewed, library, created_at=datetime(2020, 1, 2))
-    _make_playable(invalid, library, created_at=datetime(2019, 1, 1), valid=False)
-    ViewHistory.create(entity_type=VIEW_HISTORY_ENTITY_MOVIE, entity_id=viewed.id)
 
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_DUSTY_LIBRARY,
-            items_per_shelf=4,
-            seed=1,
+def test_build_roam_session_dedup_excludes_previous_page_movies(test_db, monkeypatch):
+    monkeypatch.setattr(settings.qdrant, "enabled", False)
+    _seed_rich_catalog(test_db)
+
+    page1 = roam_service.build_roam(RoamRequest(scope="all", limit=16, seed=10))
+    page1_ids = {item.id for item in page1.items}
+    assert len(page1_ids) == 16
+
+    page2 = roam_service.build_roam(
+        RoamRequest(
+            scope="all",
+            limit=16,
+            seed=20,
+            exclude_movie_ids=sorted(page1_ids),
         )
     )
-    assert [item.movie_number for item in shelf.items] == ["DUSTY-OLD"]
+    page2_ids = {item.id for item in page2.items}
+    assert len(page2_ids) == 16
+    assert page1_ids.isdisjoint(page2_ids)
 
 
-def test_era_gems_prefers_historical_year_and_uses_p60_p95_band(test_db, monkeypatch):
+def test_build_roam_cold_start_and_no_qdrant_isolation(test_db, monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
-    # 当前年放一部片，2021 年放 20 部不同热度片。
-    Movie.create(
-        movie_number="ERA-CURR",
-        title="current",
-        release_date=datetime(2026, 6, 1),
-        heat=500,
-    )
-    for i in range(20):
+    monkeypatch.setattr(settings.image_search, "enabled", False)
+
+    def _forbid_qdrant():
+        raise AssertionError("Qdrant should not be touched when image search is disabled")
+
+    monkeypatch.setattr(roam_service, "get_qdrant_plot_image_store", _forbid_qdrant)
+
+    for i in range(12):
+        actress = _create_actor(f"冷启女优-{i}")
         movie = Movie.create(
-            movie_number=f"ERA-2021-{i:02d}",
-            title=f"era-{i}",
-            release_date=datetime(2021, 5, 1),
-            heat=(i + 1) * 10,
+            movie_number=f"COLD-{i:02d}",
+            title=f"Cold {i}",
+            release_date=datetime(2021, 1, 1 + i),
+            heat=10 + i * 5,
         )
-        MovieActor.create(movie=movie, actor=_create_actor(f"年代女优-{i}"))
+        MovieActor.create(movie=movie, actor=actress)
 
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_ERA_GEMS,
-            items_per_shelf=6,
-            seed=3,
-        )
+    res = roam_service.build_roam(RoamRequest(scope="all", limit=10, seed=5))
+    assert len(res.items) == 10
+    assert all(
+        item.source_type != roam_service.SOURCE_VISUAL_CROSSOVER for item in res.items
     )
-    assert shelf.shelf_key == "era_gems:2021"
-    assert shelf.anchor_id == 2021
-    # 20 部热度 10..200：P60=120, P95=190；抽出的影片热度应落在该区间内。
-    assert shelf.items
-    for item in shelf.items:
-        assert 120 <= item.heat <= 190
 
 
-def test_niche_actress_filters_count_range_gender_and_subscription(
-    test_db, monkeypatch
-):
-    monkeypatch.setattr(settings.qdrant, "enabled", False)
-    niche = _create_actor("小众女优", gender=1, is_subscribed=False)
-    too_few = _create_actor("作品太少", gender=1, is_subscribed=False)
-    subscribed = _create_actor("已订阅小众", gender=1, is_subscribed=True)
-    male = _create_actor("男优", gender=2, is_subscribed=False)
-
-    for i in range(4):
-        m = Movie.create(movie_number=f"NA-OK-{i}", title=f"ok-{i}", heat=80 + i)
-        MovieActor.create(movie=m, actor=niche)
-    for i in range(2):
-        m = Movie.create(movie_number=f"NA-FEW-{i}", title=f"few-{i}", heat=90)
-        MovieActor.create(movie=m, actor=too_few)
-    for i in range(4):
-        m = Movie.create(movie_number=f"NA-SUB-{i}", title=f"sub-{i}", heat=90)
-        MovieActor.create(movie=m, actor=subscribed)
-    for i in range(4):
-        m = Movie.create(movie_number=f"NA-MALE-{i}", title=f"male-{i}", heat=90)
-        MovieActor.create(movie=m, actor=male)
-
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_NICHE_ACTRESS,
-            items_per_shelf=4,
-            seed=1,
-        )
-    )
-    assert len(shelf.items) == 1
-    assert shelf.items[0].movie_number.startswith("NA-OK-")
-
-
-def test_visual_crossover_excludes_same_actress_and_degrades_on_qdrant_error(
-    test_db, monkeypatch
-):
+def test_build_roam_optional_visual_crossover_is_deterministic(test_db, monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", True)
     monkeypatch.setattr(settings.image_search, "enabled", True)
 
     favorites = Playlist.create(kind=PLAYLIST_KIND_FAVORITES, name="收藏")
-    seed_actress = _create_actor("种子女优")
-    cross_actress = _create_actor("跨界女优")
-
-    seed_movie = Movie.create(movie_number="VIS-SEED", title="seed")
-    same_actress_hit = Movie.create(movie_number="VIS-SAME", title="same")
-    cross_hit = Movie.create(movie_number="VIS-CROSS", title="cross")
-
+    seed_actor = _create_actor("种子女优")
+    seed_movie = Movie.create(movie_number="VIS-SEED", title="seed", heat=50)
     PlaylistMovie.create(playlist=favorites, movie=seed_movie)
-    MovieActor.create(movie=seed_movie, actor=seed_actress)
-    MovieActor.create(movie=same_actress_hit, actor=seed_actress)
-    MovieActor.create(movie=cross_hit, actor=cross_actress)
-
+    MovieActor.create(movie=seed_movie, actor=seed_actor)
     plot_img = Image.create(origin="plot/seed.jpg")
-    plot_link = MoviePlotImage.create(
+    seed_plot = MoviePlotImage.create(
         movie=seed_movie,
         image=plot_img,
         image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
     )
 
-    fake_store = SimpleNamespace(
-        retrieve_vectors=lambda ids: {plot_link.id: [0.5, 0.5]},
-        search=lambda vec, limit, exclude_movie_ids=None: [
-            SimpleNamespace(movie_id=same_actress_hit.id, score=0.95),
-            SimpleNamespace(movie_id=cross_hit.id, score=0.88),
-        ],
-    )
-    monkeypatch.setattr(roam_service, "get_qdrant_plot_image_store", lambda: fake_store)
+    candidate_ids: list[int] = []
+    for i in range(6):
+        actor = _create_actor(f"跨界女优-{i}")
+        movie = Movie.create(movie_number=f"VIS-CAND-{i}", title=f"cand {i}", heat=30)
+        MovieActor.create(movie=movie, actor=actor)
+        candidate_ids.append(int(movie.id))
 
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_VISUAL_CROSSOVER,
-            items_per_shelf=4,
-            seed=1,
-        )
-    )
-    assert [item.movie_number for item in shelf.items] == ["VIS-CROSS"]
+    class _FakePlotStore:
+        def retrieve_vectors(self, point_ids):
+            return {int(pid): [1.0, 0.0] for pid in point_ids if int(pid) == seed_plot.id}
 
-    # Qdrant 异常时静默降级返回空货架，不抛 500。
-    broken_store = SimpleNamespace(
-        retrieve_vectors=lambda ids: (_ for _ in ()).throw(RuntimeError("qdrant down")),
+        def search(self, vector, *, limit, exclude_movie_ids=None):
+            return [
+                SimpleNamespace(movie_id=mid, score=0.95 - idx * 0.01)
+                for idx, mid in enumerate(candidate_ids)
+            ]
+
+    monkeypatch.setattr(roam_service, "get_qdrant_plot_image_store", lambda: _FakePlotStore())
+
+    first = roam_service.build_roam(RoamRequest(scope="all", limit=6, seed=77))
+    second = roam_service.build_roam(RoamRequest(scope="all", limit=6, seed=77))
+    assert [item.id for item in first.items] == [item.id for item in second.items]
+    assert any(
+        item.source_type == roam_service.SOURCE_VISUAL_CROSSOVER for item in first.items
     )
-    monkeypatch.setattr(
-        roam_service, "get_qdrant_plot_image_store", lambda: broken_store
-    )
-    degraded = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_VISUAL_CROSSOVER,
-            items_per_shelf=4,
-            seed=1,
-        )
-    )
-    assert degraded.shelf_type == roam_service.SHELF_TYPE_VISUAL_CROSSOVER
-    assert degraded.items == []
 
 
-def test_refresh_shelf_rejects_unknown_shelf_type_and_localizes_titles(
+def test_niche_actress_playable_scope_counts_only_playable_movies(test_db, monkeypatch):
+    monkeypatch.setattr(settings.qdrant, "enabled", False)
+    library = MediaLibrary.create(
+        name="niche-playable-lib", provider_key="demo", provider_config={}
+    )
+    mostly_unplayable = _create_actor("大多不可播女优")
+    for idx in range(5):
+        movie = Movie.create(movie_number=f"NP-UNP-{idx}", title=f"u {idx}", heat=999)
+        MovieActor.create(movie=movie, actor=mostly_unplayable)
+        if idx == 0:
+            _make_playable(movie, library)
+
+    truly_playable_niche = _create_actor("真可播小众女优")
+    for idx in range(4):
+        movie = Movie.create(movie_number=f"NP-OK-{idx}", title=f"ok {idx}", heat=50)
+        MovieActor.create(movie=movie, actor=truly_playable_niche)
+        _make_playable(movie, library)
+
+    hot_playable_niche = _create_actor("高热可播小众女优")
+    for idx in range(4):
+        movie = Movie.create(movie_number=f"NP-HOT-{idx}", title=f"hot {idx}", heat=800)
+        MovieActor.create(movie=movie, actor=hot_playable_niche)
+        _make_playable(movie, library)
+
+    pool = roam_service._niche_actress_pool("playable")
+    pool_ids = [actor_id for actor_id, _ in pool]
+    assert int(truly_playable_niche.id) in pool_ids
+    assert int(hot_playable_niche.id) in pool_ids
+    assert int(mostly_unplayable.id) not in pool_ids
+    assert pool_ids.index(int(hot_playable_niche.id)) < pool_ids.index(
+        int(truly_playable_niche.id)
+    )
+
+
+def _make_roam_ctx(*, scope: str = "all", bucket_limit: int = 6, seed: int = 1):
+    return roam_service._RoamContext(
+        scope=scope,
+        exclude_watched=True,
+        prefer_new_faces=True,
+        bucket_limit=bucket_limit,
+        rng=random.Random(seed),
+        taste=roam_service.load_taste_signals(),
+        session_excluded_movie_ids=set(),
+        global_used_movie_ids=set(),
+        global_actress_counts=defaultdict(int),
+        used_bucket_keys=set(),
+    )
+
+
+def test_tag_new_faces_prioritizes_higher_heat_and_handles_zero_heat_catalog(
     test_db, monkeypatch
 ):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
-    _seed_rich_catalog(test_db)
+    tag = Tag.create(name="剧情")
 
-    with pytest.raises(ApiError) as exc_info:
-        roam_service.refresh_shelf(RoamShelfRefreshRequest(shelf_type="unknown_shelf"))
-    assert exc_info.value.status_code == 422
-    assert exc_info.value.code == "invalid_roam_filter"
+    cold_ids: set[int] = set()
+    hot_ids: set[int] = set()
+    for idx in range(30):
+        actress = _create_actor(f"冷门女优-{idx}")
+        movie = Movie.create(movie_number=f"TAG-COLD-{idx:02d}", title=f"cold {idx}", heat=0)
+        MovieActor.create(movie=movie, actor=actress)
+        MovieTag.create(movie=movie, tag=tag)
+        cold_ids.add(int(movie.id))
 
-    with _language("zh-CN"):
-        zh_shelf = roam_service.refresh_shelf(
-            RoamShelfRefreshRequest(
-                shelf_type=roam_service.SHELF_TYPE_BLIND_BOX,
-                items_per_shelf=4,
-                seed=5,
-            )
-        )
-    with _language("en"):
-        en_shelf = roam_service.refresh_shelf(
-            RoamShelfRefreshRequest(
-                shelf_type=roam_service.SHELF_TYPE_BLIND_BOX,
-                items_per_shelf=4,
-                seed=5,
-            )
-        )
+    for idx in range(8):
+        actress = _create_actor(f"高热女优-{idx}")
+        movie = Movie.create(movie_number=f"TAG-HOT-{idx:02d}", title=f"hot {idx}", heat=5000 + idx)
+        MovieActor.create(movie=movie, actor=actress)
+        MovieTag.create(movie=movie, tag=tag)
+        hot_ids.add(int(movie.id))
 
-    assert zh_shelf.title == "随机盲盒"
-    assert en_shelf.title == "Surprise blind box"
-    assert zh_shelf.subtitle != en_shelf.subtitle
+    hot_hits = 0
+    total_picks = 0
+    for seed in range(1, 9):
+        bucket = roam_service._build_tag_new_faces_bucket(_make_roam_ctx(bucket_limit=6, seed=seed))
+        assert bucket is not None
+        hot_hits += sum(1 for movie_id in bucket.movie_ids if movie_id in hot_ids)
+        total_picks += len(bucket.movie_ids)
+    # 有热度数据时高热影片应明显占优，而非被 30 部零热度影片淹没。
+    assert hot_hits / total_picks >= 0.75
+
+    # 无热度部署（全表 heat=0）应自动退化为均匀采样，不报错也不返回空结果。
+    Movie.update(heat=0).execute()
+    res = roam_service.build_roam(RoamRequest(scope="all", limit=12, seed=9))
+    assert len(res.items) == 12
+    assert any(item.id in cold_ids for item in res.items)
 
 
-def test_series_creator_and_blind_box_shelf_behaviors(test_db, monkeypatch):
+def test_era_gems_keeps_top_blockbusters_while_filtering_bottom_heat(test_db, monkeypatch):
     monkeypatch.setattr(settings.qdrant, "enabled", False)
-    series = MovieSeries.create(name="经典系列")
-    cover = Image.create(origin="bb/cover.jpg")
-
-    for i in range(5):
-        m = Movie.create(
-            movie_number=f"SER-BB-{i}",
-            title=f"ser-{i}",
-            series=series,
-            director_name="Studio:Director A",
-            maker_name="Maker:One",
-            heat=100 + i if i < 3 else 0,
-            cover_image=cover if i < 3 else None,
-        )
-        MovieActor.create(movie=m, actor=_create_actor(f"系列新星-{i}"))
-
-    series_shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_SERIES_DEEP_DIVE,
-            items_per_shelf=4,
-            seed=2,
-        )
-    )
-    assert series_shelf.shelf_key == f"series_deep_dive:{series.id}"
-    assert series_shelf.anchor_label == "经典系列"
-    assert len(series_shelf.items) == 4
-
-    creator_shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_CREATOR_EXPLORE,
-            shelf_key="creator_explore:director:Studio:Director A",
-            change_anchor=False,
-            items_per_shelf=4,
-            seed=2,
-        )
-    )
-    assert creator_shelf.anchor_type == "director"
-    assert creator_shelf.anchor_label == "Studio:Director A"
-    assert len(creator_shelf.items) == 4
-
-    blind_box = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_BLIND_BOX,
-            items_per_shelf=4,
-            seed=2,
-        )
-    )
-    # 3 部有封面且有热度的影片优先排在前面。
-    assert {item.movie_number for item in blind_box.items[:3]} == {
-        "SER-BB-0",
-        "SER-BB-1",
-        "SER-BB-2",
-    }
-
-    # 非锚定货架传 change_anchor=True 时不应把自身排除成空货架。
-    blind_box_rerolled = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_BLIND_BOX,
-            shelf_key="blind_box",
-            change_anchor=True,
-            items_per_shelf=4,
-            seed=3,
-        )
-    )
-    assert len(blind_box_rerolled.items) == 4
-
-
-def test_niche_actress_playable_scope_counts_only_playable_movies(test_db):
-    library = MediaLibrary.create(
-        name="NichePlayableLib", provider_key="demo", provider_config={}
-    )
-    # 演员 A：4 部片仅 1 部可播 -> 在 playable 作用域不满足 >= 3 部可播
-    actor_mostly_unplayable = _create_actor("仅有1部可播")
-    for idx in range(4):
-        movie = Movie.create(movie_number=f"NP-A-{idx}", title=f"a-{idx}", heat=900)
-        MovieActor.create(movie=movie, actor=actor_mostly_unplayable)
-        if idx == 0:
-            _make_playable(movie, library, created_at=datetime(2025, 1, 1))
-
-    # 演员 B：3 部片全部可播 -> 满足 playable 作用域 >= 3 部
-    actor_playable_niche = _create_actor("全可播小众")
-    for idx in range(3):
-        movie = Movie.create(movie_number=f"NP-B-{idx}", title=f"b-{idx}", heat=120)
-        MovieActor.create(movie=movie, actor=actor_playable_niche)
-        _make_playable(movie, library, created_at=datetime(2025, 1, 2 + idx))
-
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_NICHE_ACTRESS,
-            scope="playable",
-            items_per_shelf=4,
-            seed=11,
-        )
-    )
-    assert [item.movie_number for item in shelf.items]
-    assert all(item.movie_number.startswith("NP-B-") for item in shelf.items)
-
-
-def test_era_gems_ignores_year_9999_without_crashing(test_db):
-    Movie.create(
-        movie_number="ERA-9999",
-        title="future-sentinel",
-        release_date=datetime(9999, 12, 31),
-        heat=500,
-    )
-    for idx in range(4):
+    heats = [10 * (i + 1) for i in range(19)] + [50000]
+    movies_by_heat: dict[int, int] = {}
+    for idx, heat in enumerate(heats):
+        actress = _create_actor(f"年代女优-{idx}")
         movie = Movie.create(
-            movie_number=f"ERA-2019-{idx}",
-            title=f"old-{idx}",
-            release_date=datetime(2019, 3, 1 + idx),
-            heat=100 + idx * 20,
+            movie_number=f"ERA-2021-{idx:02d}",
+            title=f"Era {idx}",
+            release_date=datetime(2021, (idx % 12) + 1, 5),
+            heat=heat,
         )
-        MovieActor.create(movie=movie, actor=_create_actor(f"年代演员-{idx}"))
+        MovieActor.create(movie=movie, actor=actress)
+        movies_by_heat[heat] = int(movie.id)
 
-    shelf = roam_service.refresh_shelf(
-        RoamShelfRefreshRequest(
-            shelf_type=roam_service.SHELF_TYPE_ERA_GEMS,
-            items_per_shelf=4,
-            seed=7,
-        )
+    heat_floor = roam_service._get_year_heat_floor("all", 2021, len(heats))
+    assert heat_floor == 120
+
+    bottom_ids = {movie_id for heat, movie_id in movies_by_heat.items() if heat < heat_floor}
+    blockbuster_id = movies_by_heat[50000]
+
+    saw_blockbuster = False
+    for seed in range(1, 9):
+        bucket = roam_service._build_era_gems_bucket(_make_roam_ctx(bucket_limit=6, seed=seed))
+        assert bucket is not None
+        assert set(bucket.movie_ids).isdisjoint(bottom_ids)
+        if blockbuster_id in bucket.movie_ids:
+            saw_blockbuster = True
+    assert saw_blockbuster is True
+
+
+def test_dusty_library_balances_heat_weight_with_oldest_age(test_db, monkeypatch):
+    monkeypatch.setattr(settings.qdrant, "enabled", False)
+    library = MediaLibrary.create(
+        name="dusty-heat-lib", provider_key="demo", provider_config={}
     )
-    assert shelf.anchor_id == 2019
-    assert len(shelf.items) == 4
+    cold_oldest_ids: set[int] = set()
+    hot_dusty_ids: set[int] = set()
+
+    for idx in range(10):
+        actress = _create_actor(f"老冷门女优-{idx}")
+        movie = Movie.create(movie_number=f"DUSTY-COLD-{idx:02d}", title=f"cold {idx}", heat=0)
+        MovieActor.create(movie=movie, actor=actress)
+        _make_playable(movie, library, created_at=datetime(2024, 1, 1) + timedelta(days=idx))
+        cold_oldest_ids.add(int(movie.id))
+
+    for idx in range(10):
+        actress = _create_actor(f"老高热女优-{idx}")
+        movie = Movie.create(movie_number=f"DUSTY-HOT-{idx:02d}", title=f"hot {idx}", heat=8000)
+        MovieActor.create(movie=movie, actor=actress)
+        _make_playable(movie, library, created_at=datetime(2024, 1, 11) + timedelta(days=idx))
+        hot_dusty_ids.add(int(movie.id))
+
+    bucket = roam_service._build_dusty_library_bucket(
+        _make_roam_ctx(scope="playable", bucket_limit=6, seed=3)
+    )
+    assert bucket is not None
+    assert len(bucket.movie_ids) == 6
+    assert sum(1 for movie_id in bucket.movie_ids if movie_id in hot_dusty_ids) >= 4
+
+    # 全无热度时退化为越早入库越优先。
+    Movie.update(heat=0).execute()
+    zero_bucket = roam_service._build_dusty_library_bucket(
+        _make_roam_ctx(scope="playable", bucket_limit=6, seed=3)
+    )
+    assert zero_bucket is not None
+    assert len(zero_bucket.movie_ids) == 6
+    assert sum(1 for movie_id in zero_bucket.movie_ids if movie_id in cold_oldest_ids) >= 4
 
 
-def test_qdrant_dense_store_retrieve_vectors_filters_and_normalizes():
+def test_year_counts_skips_year_9999_without_datetime_overflow(test_db, monkeypatch):
+    monkeypatch.setattr(settings.qdrant, "enabled", False)
+    Movie.create(movie_number="Y9999-1", title="overflow guard", release_date=datetime(9999, 12, 31))
+    Movie.create(movie_number="Y2021-1", title="valid year", release_date=datetime(2021, 6, 1))
+
+    counts = roam_service._year_counts("all")
+    assert 9999 not in counts
+    assert counts[2021] == 1
+
+
+def test_qdrant_dense_vector_store_retrieve_vectors(monkeypatch):
     from src.service.discovery.qdrant_plot_image_store import QdrantPlotImageStore
 
-    class _FakeQdrantClient:
-        def get_collections(self):
-            return SimpleNamespace(
-                collections=[
-                    SimpleNamespace(name=QdrantPlotImageStore.COLLECTION_NAME)
-                ]
-            )
+    store = QdrantPlotImageStore()
+    fake_records = [
+        SimpleNamespace(id=10, vector=[0.1, 0.2]),
+        SimpleNamespace(id=11, vector={"default": [0.3, 0.4]}),
+        SimpleNamespace(id=12, vector=None),
+    ]
+    fake_client = SimpleNamespace(retrieve=lambda **kwargs: fake_records)
 
-        def retrieve(self, *, collection_name, ids, with_vectors, with_payload):
-            assert collection_name == QdrantPlotImageStore.COLLECTION_NAME
-            assert with_vectors is True
-            assert with_payload is False
-            return [
-                SimpleNamespace(id=10, vector=[0.1, 0.2]),
-                SimpleNamespace(id=11, vector={"default": [0.3, 0.4]}),
-                SimpleNamespace(id=12, vector=None),
-            ]
+    @contextmanager
+    def _borrow():
+        yield fake_client
 
-    store = QdrantPlotImageStore(client=_FakeQdrantClient())
-    vectors = store.retrieve_vectors([10, 11, 12, 10])
+    monkeypatch.setattr(store._conn, "borrow_client", _borrow)
+
+    vectors = store.retrieve_vectors([10, 11, 12])
     assert vectors == {10: [0.1, 0.2], 11: [0.3, 0.4]}
+    assert store.retrieve_vectors([]) == {}

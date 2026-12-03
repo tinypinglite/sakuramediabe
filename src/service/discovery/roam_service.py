@@ -1,7 +1,8 @@
-"""片库漫游与角落发掘服务：基于纯 PostgreSQL 元数据按多主题货架抽样，支持可选视觉跨界。"""
+"""片库漫游与角落发掘服务：基于纯 PostgreSQL 多维度采样并交错混排为单向探索流，支持可选视觉跨界。"""
 
 from __future__ import annotations
 
+import math
 import random
 import threading
 import time
@@ -14,28 +15,24 @@ from typing import Any
 from loguru import logger
 from peewee import JOIN, fn
 
-from src.common.errors import ApiError
 from src.common.runtime_time import runtime_now
 from src.config.optional_services import image_search_enabled
-from src.i18n import translate
 from src.model import (
     Actor,
     Media,
     Movie,
     MovieActor,
     MoviePlotImage,
-    MovieSeries,
     MovieTag,
     Tag,
     get_database,
 )
 from src.model.expressions import year_expression
 from src.schema.discovery.roam import (
+    RoamMovieItemResource,
     RoamRequest,
     RoamResponseResource,
     RoamScope,
-    RoamShelfRefreshRequest,
-    RoamShelfResource,
 )
 from src.service.catalog.actor_service import FEMALE_GENDER
 from src.service.catalog.movie_query_service import load_movie_cards_by_ids
@@ -51,40 +48,28 @@ from src.service.discovery._taste_signals import (
 from src.service.discovery.qdrant_plot_image_store import get_qdrant_plot_image_store
 from src.service.helpers import playable_exists_expression
 
-SHELF_TYPE_TAG_NEW_FACES = "tag_new_faces"
-SHELF_TYPE_SERIES_DEEP_DIVE = "series_deep_dive"
-SHELF_TYPE_CREATOR_EXPLORE = "creator_explore"
-SHELF_TYPE_ERA_GEMS = "era_gems"
-SHELF_TYPE_DUSTY_LIBRARY = "dusty_library"
-SHELF_TYPE_NICHE_ACTRESS = "niche_actress"
-SHELF_TYPE_BLIND_BOX = "blind_box"
-SHELF_TYPE_VISUAL_CROSSOVER = "visual_crossover"
+SOURCE_TAG_NEW_FACES = "tag_new_faces"
+SOURCE_SERIES_DEEP_DIVE = "series_deep_dive"
+SOURCE_CREATOR_EXPLORE = "creator_explore"
+SOURCE_ERA_GEMS = "era_gems"
+SOURCE_DUSTY_LIBRARY = "dusty_library"
+SOURCE_NICHE_ACTRESS = "niche_actress"
+SOURCE_BLIND_BOX = "blind_box"
+SOURCE_VISUAL_CROSSOVER = "visual_crossover"
 
-VALID_SHELF_TYPES = frozenset(
-    {
-        SHELF_TYPE_TAG_NEW_FACES,
-        SHELF_TYPE_SERIES_DEEP_DIVE,
-        SHELF_TYPE_CREATOR_EXPLORE,
-        SHELF_TYPE_ERA_GEMS,
-        SHELF_TYPE_DUSTY_LIBRARY,
-        SHELF_TYPE_NICHE_ACTRESS,
-        SHELF_TYPE_BLIND_BOX,
-        SHELF_TYPE_VISUAL_CROSSOVER,
-    }
-)
-ANCHORED_SHELF_TYPES = (
-    SHELF_TYPE_TAG_NEW_FACES,
-    SHELF_TYPE_ERA_GEMS,
-    SHELF_TYPE_CREATOR_EXPLORE,
-    SHELF_TYPE_SERIES_DEEP_DIVE,
+ANCHORED_SOURCES = (
+    SOURCE_TAG_NEW_FACES,
+    SOURCE_ERA_GEMS,
+    SOURCE_CREATOR_EXPLORE,
+    SOURCE_SERIES_DEEP_DIVE,
 )
 
 GLOBAL_MAX_PER_ACTRESS = 2
 MAX_CANDIDATE_POOL_MULTIPLIER = 15
-MIN_CANDIDATE_POOL_SIZE = 240
+MIN_CANDIDATE_POOL_SIZE = 160
 BLIND_BOX_SMALL_RANGE_THRESHOLD = 500
 BLIND_BOX_PROBE_COUNT = 6
-DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE = 4
+DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE = 3
 NICHE_ACTRESS_MIN_MOVIES = 3
 NICHE_ACTRESS_MAX_MOVIES = 20
 NICHE_ACTRESS_CACHE_LIMIT = 200
@@ -97,72 +82,15 @@ VISUAL_CROSSOVER_SEED_PLOT_LIMIT = 6
 CATALOG_CACHE_TTL_SECONDS = 6 * 3600
 _CACHE_LOCK = threading.Lock()
 _ERA_HEAT_BAND_CACHE: dict[
-    tuple[str, str, int], tuple[float, int, tuple[int, int] | None]
+    tuple[str, str, int], tuple[float, int, int | None]
 ] = {}
 _AGGREGATE_CACHE: dict[tuple[str, str, str], tuple[float, tuple[int, int], Any]] = {}
 
-# (anchor_type, title_key, subtitle_key, preserve_key)
-_EMPTY_SHELF_SPECS: dict[str, tuple[str | None, str, str, bool]] = {
-    SHELF_TYPE_TAG_NEW_FACES: (
-        "tag",
-        "discovery.roam.shelf.tag_new_faces.empty_title",
-        "discovery.roam.shelf.tag_new_faces.empty_subtitle",
-        True,
-    ),
-    SHELF_TYPE_SERIES_DEEP_DIVE: (
-        "series",
-        "discovery.roam.shelf.series_deep_dive.empty_title",
-        "discovery.roam.shelf.series_deep_dive.empty_subtitle",
-        True,
-    ),
-    SHELF_TYPE_CREATOR_EXPLORE: (
-        None,
-        "discovery.roam.shelf.creator_explore.empty_title",
-        "discovery.roam.shelf.creator_explore.empty_subtitle",
-        True,
-    ),
-    SHELF_TYPE_ERA_GEMS: (
-        "year",
-        "discovery.roam.shelf.era_gems.empty_title",
-        "discovery.roam.shelf.era_gems.empty_subtitle",
-        True,
-    ),
-    SHELF_TYPE_DUSTY_LIBRARY: (
-        "dusty",
-        "discovery.roam.shelf.dusty_library.title",
-        "discovery.roam.shelf.dusty_library.subtitle",
-        False,
-    ),
-    SHELF_TYPE_NICHE_ACTRESS: (
-        "niche_actress",
-        "discovery.roam.shelf.niche_actress.title",
-        "discovery.roam.shelf.niche_actress.subtitle",
-        False,
-    ),
-    SHELF_TYPE_BLIND_BOX: (
-        "blind_box",
-        "discovery.roam.shelf.blind_box.title",
-        "discovery.roam.shelf.blind_box.subtitle",
-        False,
-    ),
-    SHELF_TYPE_VISUAL_CROSSOVER: (
-        "visual",
-        "discovery.roam.shelf.visual_crossover.title",
-        "discovery.roam.shelf.visual_crossover.subtitle",
-        False,
-    ),
-}
-
 
 @dataclass(frozen=True, slots=True)
-class _BuiltShelf:
-    shelf_key: str
-    shelf_type: str
-    title: str
-    subtitle: str
-    anchor_type: str | None
-    anchor_id: int | None
-    anchor_label: str | None
+class _RoamBucket:
+    bucket_key: str
+    source_type: str
     movie_ids: list[int]
     actors_by_movie_id: dict[int, list[int]]
 
@@ -172,13 +100,13 @@ class _RoamContext:
     scope: RoamScope
     exclude_watched: bool
     prefer_new_faces: bool
-    items_per_shelf: int
+    bucket_limit: int
     rng: random.Random
     taste: TasteSignals
     session_excluded_movie_ids: set[int]
     global_used_movie_ids: set[int]
-    global_actress_counts: dict[int, int] | None
-    excluded_shelf_keys: set[str]
+    global_actress_counts: dict[int, int]
+    used_bucket_keys: set[str]
 
     @property
     def excluded_movie_ids(self) -> set[int]:
@@ -249,8 +177,27 @@ def _apply_sql_exclusions(query, excluded_ids: set[int]):
     return query.where(Movie.id.not_in(list(excluded_ids))) if excluded_ids else query
 
 
-def _pool_limit(items_per_shelf: int) -> int:
-    return max(items_per_shelf * MAX_CANDIDATE_POOL_MULTIPLIER, MIN_CANDIDATE_POOL_SIZE)
+def _pool_limit(bucket_limit: int) -> int:
+    return max(bucket_limit * MAX_CANDIDATE_POOL_MULTIPLIER, MIN_CANDIDATE_POOL_SIZE)
+
+
+def _rank_by_heat(
+    candidates: Sequence[tuple[int, int]],
+    rng: random.Random,
+) -> list[int]:
+    """有热度数据时按 log 热度加权随机排序（高热优先且保留换批随机性）；全无热度时退化为纯随机。"""
+    if not candidates:
+        return []
+    if not any(heat > 0 for _, heat in candidates):
+        ids = [movie_id for movie_id, _ in candidates]
+        rng.shuffle(ids)
+        return ids
+    scored = [
+        ((1.0 + math.log1p(max(heat, 0))) * (0.4 + rng.random()), movie_id)
+        for movie_id, heat in candidates
+    ]
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [movie_id for _, movie_id in scored]
 
 
 def _fetch_bounded_movie_ids(
@@ -260,44 +207,57 @@ def _fetch_bounded_movie_ids(
     pool_limit: int,
     excluded_ids: set[int],
 ) -> list[int]:
-    """用随机主键锚点做有界范围采样，避免 30 万级全表 ORDER BY RANDOM()。"""
+    """融合高热前缀与随机主键锚点采样，并在池内按热度加权排序；全无热度时退化为纯随机锚点采样。"""
     filtered = _apply_sql_exclusions(base_query.clone(), excluded_ids)
-    bounds = filtered.select(fn.MIN(Movie.id), fn.MAX(Movie.id)).tuples().first()
-    if not bounds or bounds[0] is None or bounds[1] is None:
-        return []
-    min_id, max_id = int(bounds[0]), int(bounds[1])
-    pivot = rng.randint(min_id, max_id)
+    candidates: list[tuple[int, int]] = []
+    seen: set[int] = set()
 
-    first_rows = (
-        filtered.select(Movie.id)
-        .where(Movie.id >= pivot)
-        .order_by(Movie.id.asc())
-        .limit(pool_limit)
-        .tuples()
-    )
-    movie_ids = [
-        int(movie_id)
-        for (movie_id,) in first_rows
-        if int(movie_id) not in excluded_ids
-    ]
-    remaining = pool_limit - len(movie_ids)
-    if remaining > 0 and pivot > min_id:
-        wrap_rows = (
-            filtered.select(Movie.id)
-            .where(Movie.id < pivot)
-            .order_by(Movie.id.asc())
-            .limit(remaining)
-            .tuples()
-        )
-        seen = set(movie_ids)
-        for (movie_id,) in wrap_rows:
+    def _collect(rows) -> None:
+        for movie_id, heat in rows:
+            if len(candidates) >= pool_limit:
+                break
             mid = int(movie_id)
             if mid not in excluded_ids and mid not in seen:
                 seen.add(mid)
-                movie_ids.append(mid)
+                candidates.append((mid, int(heat or 0)))
 
-    rng.shuffle(movie_ids)
-    return movie_ids
+    hot_limit = pool_limit // 2
+    if hot_limit > 0:
+        hot_rows = (
+            filtered.select(Movie.id, Movie.heat)
+            .where(Movie.heat > 0)
+            .order_by(Movie.heat.desc(), Movie.id.desc())
+            .limit(hot_limit)
+            .tuples()
+        )
+        _collect(hot_rows)
+
+    remaining = pool_limit - len(candidates)
+    if remaining > 0:
+        bounds = filtered.select(fn.MIN(Movie.id), fn.MAX(Movie.id)).tuples().first()
+        if bounds and bounds[0] is not None and bounds[1] is not None:
+            min_id, max_id = int(bounds[0]), int(bounds[1])
+            pivot = rng.randint(min_id, max_id)
+            first_rows = (
+                filtered.select(Movie.id, Movie.heat)
+                .where(Movie.id >= pivot)
+                .order_by(Movie.id.asc())
+                .limit(remaining + len(seen))
+                .tuples()
+            )
+            _collect(first_rows)
+            wrap_remaining = pool_limit - len(candidates)
+            if wrap_remaining > 0 and pivot > min_id:
+                wrap_rows = (
+                    filtered.select(Movie.id, Movie.heat)
+                    .where(Movie.id < pivot)
+                    .order_by(Movie.id.asc())
+                    .limit(wrap_remaining + len(seen))
+                    .tuples()
+                )
+                _collect(wrap_rows)
+
+    return _rank_by_heat(candidates, rng)
 
 
 def _select_diverse_movies(
@@ -305,12 +265,12 @@ def _select_diverse_movies(
     *,
     limit: int,
     excluded_movie_ids: set[int],
-    global_actress_counts: dict[int, int] | None = None,
+    global_actress_counts: dict[int, int],
     max_global_per_actress: int = GLOBAL_MAX_PER_ACTRESS,
     hard_excluded_actress_ids: set[int] | None = None,
     soft_avoid_actress_ids: set[int] | None = None,
 ) -> tuple[list[int], dict[int, list[int]]]:
-    """从有序候选中挑选满足单货架女优唯一与全局上限的影片 ID。"""
+    """从有序候选中挑选满足单桶女优唯一与全局上限的影片 ID。"""
     if limit <= 0:
         return [], {}
 
@@ -329,7 +289,7 @@ def _select_diverse_movies(
 
     def _pick(avoid_actresses: set[int] | None) -> list[int]:
         selected: list[int] = []
-        shelf_used_actresses: set[int] = set()
+        bucket_used_actresses: set[int] = set()
         for movie_id in filtered_ids:
             if len(selected) >= limit:
                 break
@@ -342,19 +302,19 @@ def _select_diverse_movies(
                 actor_id in avoid_actresses for actor_id in actor_ids
             ):
                 continue
-            if any(actor_id in shelf_used_actresses for actor_id in actor_ids):
+            if any(actor_id in bucket_used_actresses for actor_id in actor_ids):
                 continue
-            if global_actress_counts is not None and any(
+            if any(
                 global_actress_counts.get(actor_id, 0) >= max_global_per_actress
                 for actor_id in actor_ids
             ):
                 continue
             selected.append(movie_id)
-            shelf_used_actresses.update(actor_ids)
+            bucket_used_actresses.update(actor_ids)
         return selected
 
     selected = _pick(soft_avoid_actress_ids)
-    # 仅在严格新面孔筛选结果为空时温和回退，避免已知演员渗入已有新面孔的货架。
+    # 仅在严格新面孔筛选结果为空时温和回退，避免已知演员渗入已有新面孔的批次。
     if not selected and soft_avoid_actress_ids:
         selected = _pick(None)
     return selected, actors_by_movie_id
@@ -363,16 +323,19 @@ def _select_diverse_movies(
 def _sample_diverse_from_query(
     ctx: _RoamContext,
     base_query,
+    *,
+    limit: int | None = None,
 ) -> tuple[list[int], dict[int, list[int]]]:
+    target = limit or ctx.bucket_limit
     candidate_ids = _fetch_bounded_movie_ids(
         base_query,
         rng=ctx.rng,
-        pool_limit=_pool_limit(ctx.items_per_shelf),
+        pool_limit=_pool_limit(target),
         excluded_ids=ctx.excluded_movie_ids,
     )
     return _select_diverse_movies(
         candidate_ids,
-        limit=ctx.items_per_shelf,
+        limit=target,
         excluded_movie_ids=ctx.excluded_movie_ids,
         global_actress_counts=ctx.global_actress_counts,
         soft_avoid_actress_ids=ctx.soft_avoid_actresses,
@@ -394,48 +357,23 @@ def _shuffle_weighted_anchors(
     return [item for _, item in scored]
 
 
-def _iter_anchors(
-    ctx: _RoamContext,
-    preferred: Any | None,
-    stream: Iterator[Any],
-    key_fn: Callable[[Any], str],
-) -> Iterator[Any]:
-    preferred_key = key_fn(preferred) if preferred is not None else None
-    if preferred is not None:
-        yield preferred
-    for anchor in stream:
-        anchor_key = key_fn(anchor)
-        if anchor_key == preferred_key or anchor_key in ctx.excluded_shelf_keys:
-            continue
-        yield anchor
-
-
-def _parse_int_anchor(shelf_key: str | None, prefix: str) -> int | None:
-    if not shelf_key or not shelf_key.startswith(f"{prefix}:"):
-        return None
-    try:
-        return int(shelf_key[len(prefix) + 1 :])
-    except ValueError:
-        return None
-
-
-def _tag_anchors(ctx: _RoamContext) -> Iterator[tuple[int, str]]:
+def _tag_anchors(ctx: _RoamContext) -> Iterator[int]:
     seen_ids: set[int] = set()
     if ctx.taste.compressed_seed_weights:
         ranked_tags, _ = rank_seed_tags(ctx.taste.compressed_seed_weights, limit=20)
-        weighted = [((tag_id, tag_name), weight) for tag_id, tag_name, _, weight in ranked_tags]
-        for tag_id, tag_name in _shuffle_weighted_anchors(weighted, ctx.rng):
+        weighted = [(tag_id, weight) for tag_id, _, _, weight in ranked_tags]
+        for tag_id in _shuffle_weighted_anchors(weighted, ctx.rng):
             if tag_id not in seen_ids:
                 seen_ids.add(tag_id)
-                yield (tag_id, tag_name)
+                yield tag_id
 
     popular = _cached_aggregate(
         "popular_tags",
         ctx.scope,
         lambda: [
-            ((int(tag_id), str(tag_name)), float(count))
-            for tag_id, tag_name, count in (
-                MovieTag.select(Tag.id, Tag.name, fn.COUNT(MovieTag.movie))
+            (int(tag_id), float(count))
+            for tag_id, count in (
+                MovieTag.select(Tag.id, fn.COUNT(MovieTag.movie))
                 .join(Tag, JOIN.INNER, on=(MovieTag.tag == Tag.id))
                 .switch(MovieTag)
                 .join(Movie, JOIN.INNER, on=(MovieTag.movie == Movie.id))
@@ -443,37 +381,24 @@ def _tag_anchors(ctx: _RoamContext) -> Iterator[tuple[int, str]]:
                     Tag.name.not_in(list(TASTE_TAG_EXCLUDE_NAMES)),
                     *_scope_movie_conditions(ctx.scope),
                 )
-                .group_by(Tag.id, Tag.name)
+                .group_by(Tag.id)
                 .order_by(fn.COUNT(MovieTag.movie).desc(), Tag.id.asc())
                 .limit(30)
                 .tuples()
             )
         ],
     )
-    fallback_candidates = [item for item in popular if item[0][0] not in seen_ids]
-    for tag_id, tag_name in _shuffle_weighted_anchors(fallback_candidates, ctx.rng):
+    fallback_candidates = [item for item in popular if item[0] not in seen_ids]
+    for tag_id in _shuffle_weighted_anchors(fallback_candidates, ctx.rng):
         seen_ids.add(tag_id)
-        yield (tag_id, tag_name)
+        yield tag_id
 
 
-def _build_tag_new_faces_shelf(
-    ctx: _RoamContext,
-    *,
-    preferred_shelf_key: str | None = None,
-) -> _BuiltShelf | None:
-    preferred_tag_id = _parse_int_anchor(preferred_shelf_key, SHELF_TYPE_TAG_NEW_FACES)
-    preferred: tuple[int, str] | None = None
-    if preferred_tag_id is not None:
-        tag = Tag.get_or_none(Tag.id == preferred_tag_id)
-        if tag is not None and tag.name not in TASTE_TAG_EXCLUDE_NAMES:
-            preferred = (int(tag.id), str(tag.name))
-
-    for tag_id, tag_name in _iter_anchors(
-        ctx,
-        preferred,
-        _tag_anchors(ctx),
-        lambda item: f"{SHELF_TYPE_TAG_NEW_FACES}:{item[0]}",
-    ):
+def _build_tag_new_faces_bucket(ctx: _RoamContext) -> _RoamBucket | None:
+    for tag_id in _tag_anchors(ctx):
+        bucket_key = f"{SOURCE_TAG_NEW_FACES}:{tag_id}"
+        if bucket_key in ctx.used_bucket_keys:
+            continue
         base_query = (
             Movie.select(Movie.id)
             .join(MovieTag, JOIN.INNER, on=(MovieTag.movie == Movie.id))
@@ -485,82 +410,66 @@ def _build_tag_new_faces_shelf(
         selected_ids, actors_by_movie_id = _sample_diverse_from_query(ctx, base_query)
         if not selected_ids:
             continue
-        return _BuiltShelf(
-            shelf_key=f"{SHELF_TYPE_TAG_NEW_FACES}:{tag_id}",
-            shelf_type=SHELF_TYPE_TAG_NEW_FACES,
-            title=translate("discovery.roam.shelf.tag_new_faces.title", tag=tag_name),
-            subtitle=translate("discovery.roam.shelf.tag_new_faces.subtitle", tag=tag_name),
-            anchor_type="tag",
-            anchor_id=tag_id,
-            anchor_label=tag_name,
+        return _RoamBucket(
+            bucket_key=bucket_key,
+            source_type=SOURCE_TAG_NEW_FACES,
             movie_ids=selected_ids,
             actors_by_movie_id=actors_by_movie_id,
         )
     return None
 
 
-def _series_anchors(ctx: _RoamContext) -> Iterator[tuple[int, str]]:
+def _series_anchors(ctx: _RoamContext) -> Iterator[int]:
     seen_ids: set[int] = set()
     if ctx.taste.compressed_seed_weights:
         series_weights: dict[int, float] = defaultdict(float)
-        series_names: dict[int, str] = {}
         rows = (
-            Movie.select(Movie.id, MovieSeries.id, MovieSeries.name)
-            .join(MovieSeries, JOIN.INNER, on=(Movie.series == MovieSeries.id))
-            .where(Movie.id.in_(list(ctx.taste.compressed_seed_weights)))
+            Movie.select(Movie.id, Movie.series)
+            .where(
+                Movie.id.in_(list(ctx.taste.compressed_seed_weights)),
+                Movie.series.is_null(False),
+            )
             .tuples()
         )
-        for movie_id, series_id, series_name in rows:
+        for movie_id, series_id in rows:
             sid = int(series_id)
             series_weights[sid] += ctx.taste.compressed_seed_weights.get(int(movie_id), 0.0)
-            series_names[sid] = str(series_name)
         top_series = sorted(series_weights.items(), key=lambda item: (-item[1], item[0]))[:20]
         for sid in _shuffle_weighted_anchors(top_series, ctx.rng):
             if sid not in seen_ids:
                 seen_ids.add(sid)
-                yield (sid, series_names[sid])
+                yield sid
 
     catalog_series = _cached_aggregate(
         "popular_series",
         ctx.scope,
         lambda: [
-            ((int(series_id), str(series_name)), float(count))
-            for series_id, series_name, count in (
-                Movie.select(MovieSeries.id, MovieSeries.name, fn.COUNT(Movie.id))
-                .join(MovieSeries, JOIN.INNER, on=(Movie.series == MovieSeries.id))
-                .where(*_scope_movie_conditions(ctx.scope))
-                .group_by(MovieSeries.id, MovieSeries.name)
+            (int(series_id), float(count))
+            for series_id, count in (
+                Movie.select(Movie.series, fn.COUNT(Movie.id))
+                .where(
+                    Movie.series.is_null(False),
+                    *_scope_movie_conditions(ctx.scope),
+                )
+                .group_by(Movie.series)
                 .having(fn.COUNT(Movie.id) >= COLD_START_MIN_SERIES_MOVIES)
-                .order_by(fn.COUNT(Movie.id).desc(), MovieSeries.id.asc())
+                .order_by(fn.COUNT(Movie.id).desc(), Movie.series.asc())
                 .limit(40)
                 .tuples()
             )
         ],
     )
-    fallback_candidates = [item for item in catalog_series if item[0][0] not in seen_ids]
-    for series_id, series_name in _shuffle_weighted_anchors(fallback_candidates, ctx.rng):
+    fallback_candidates = [item for item in catalog_series if item[0] not in seen_ids]
+    for series_id in _shuffle_weighted_anchors(fallback_candidates, ctx.rng):
         seen_ids.add(series_id)
-        yield (series_id, series_name)
+        yield series_id
 
 
-def _build_series_deep_dive_shelf(
-    ctx: _RoamContext,
-    *,
-    preferred_shelf_key: str | None = None,
-) -> _BuiltShelf | None:
-    preferred_series_id = _parse_int_anchor(preferred_shelf_key, SHELF_TYPE_SERIES_DEEP_DIVE)
-    preferred: tuple[int, str] | None = None
-    if preferred_series_id is not None:
-        series = MovieSeries.get_or_none(MovieSeries.id == preferred_series_id)
-        if series is not None:
-            preferred = (int(series.id), str(series.name))
-
-    for series_id, series_name in _iter_anchors(
-        ctx,
-        preferred,
-        _series_anchors(ctx),
-        lambda item: f"{SHELF_TYPE_SERIES_DEEP_DIVE}:{item[0]}",
-    ):
+def _build_series_deep_dive_bucket(ctx: _RoamContext) -> _RoamBucket | None:
+    for series_id in _series_anchors(ctx):
+        bucket_key = f"{SOURCE_SERIES_DEEP_DIVE}:{series_id}"
+        if bucket_key in ctx.used_bucket_keys:
+            continue
         base_query = Movie.select(Movie.id).where(
             Movie.series == series_id,
             *_scope_movie_conditions(ctx.scope, exclude_watched=ctx.exclude_watched),
@@ -568,33 +477,13 @@ def _build_series_deep_dive_shelf(
         selected_ids, actors_by_movie_id = _sample_diverse_from_query(ctx, base_query)
         if not selected_ids:
             continue
-        return _BuiltShelf(
-            shelf_key=f"{SHELF_TYPE_SERIES_DEEP_DIVE}:{series_id}",
-            shelf_type=SHELF_TYPE_SERIES_DEEP_DIVE,
-            title=translate("discovery.roam.shelf.series_deep_dive.title", series=series_name),
-            subtitle=translate(
-                "discovery.roam.shelf.series_deep_dive.subtitle", series=series_name
-            ),
-            anchor_type="series",
-            anchor_id=series_id,
-            anchor_label=series_name,
+        return _RoamBucket(
+            bucket_key=bucket_key,
+            source_type=SOURCE_SERIES_DEEP_DIVE,
             movie_ids=selected_ids,
             actors_by_movie_id=actors_by_movie_id,
         )
     return None
-
-
-def _parse_creator_anchor(shelf_key: str | None) -> tuple[str, str] | None:
-    if not shelf_key or not shelf_key.startswith(f"{SHELF_TYPE_CREATOR_EXPLORE}:"):
-        return None
-    parts = shelf_key.split(":", 2)
-    if len(parts) != 3:
-        return None
-    _, kind, name = parts
-    normalized_name = name.strip()
-    if kind not in {"director", "maker"} or not normalized_name:
-        return None
-    return kind, normalized_name
 
 
 def _load_catalog_creators(scope: RoamScope) -> list[tuple[tuple[str, str], float]]:
@@ -653,18 +542,11 @@ def _creator_anchors(ctx: _RoamContext) -> Iterator[tuple[str, str]]:
         yield key
 
 
-def _build_creator_explore_shelf(
-    ctx: _RoamContext,
-    *,
-    preferred_shelf_key: str | None = None,
-) -> _BuiltShelf | None:
-    preferred = _parse_creator_anchor(preferred_shelf_key)
-    for kind, name in _iter_anchors(
-        ctx,
-        preferred,
-        _creator_anchors(ctx),
-        lambda item: f"{SHELF_TYPE_CREATOR_EXPLORE}:{item[0]}:{item[1]}",
-    ):
+def _build_creator_explore_bucket(ctx: _RoamContext) -> _RoamBucket | None:
+    for kind, name in _creator_anchors(ctx):
+        bucket_key = f"{SOURCE_CREATOR_EXPLORE}:{kind}:{name}"
+        if bucket_key in ctx.used_bucket_keys:
+            continue
         field = Movie.director_name if kind == "director" else Movie.maker_name
         base_query = Movie.select(Movie.id).where(
             field == name,
@@ -673,18 +555,9 @@ def _build_creator_explore_shelf(
         selected_ids, actors_by_movie_id = _sample_diverse_from_query(ctx, base_query)
         if not selected_ids:
             continue
-        return _BuiltShelf(
-            shelf_key=f"{SHELF_TYPE_CREATOR_EXPLORE}:{kind}:{name}",
-            shelf_type=SHELF_TYPE_CREATOR_EXPLORE,
-            title=translate(
-                f"discovery.roam.shelf.creator_explore.{kind}.title", creator=name
-            ),
-            subtitle=translate(
-                f"discovery.roam.shelf.creator_explore.{kind}.subtitle", creator=name
-            ),
-            anchor_type=kind,
-            anchor_id=None,
-            anchor_label=name,
+        return _RoamBucket(
+            bucket_key=bucket_key,
+            source_type=SOURCE_CREATOR_EXPLORE,
             movie_ids=selected_ids,
             actors_by_movie_id=actors_by_movie_id,
         )
@@ -716,12 +589,12 @@ def _year_counts(scope: RoamScope) -> dict[int, int]:
     return _cached_aggregate("year_counts", scope, _load)
 
 
-def _get_year_heat_band(
+def _get_year_heat_floor(
     scope: RoamScope,
     year: int,
     year_movie_count: int,
-) -> tuple[int, int] | None:
-    """获取某年份的 P60–P95 热度区间（6 小时内存 TTL 缓存，按条目原地更新避免键泄漏）。"""
+) -> int | None:
+    """获取某年份的 P60 热度下限（过滤垫底冷门、保留头部高热；6 小时内存 TTL 缓存）。"""
     cache_key = (_db_cache_name(), scope, year)
     now = time.monotonic()
     with _CACHE_LOCK:
@@ -745,30 +618,22 @@ def _get_year_heat_band(
     )
     positive_heats = sorted(int(heat) for (heat,) in rows if heat and int(heat) > 0)
     if len(positive_heats) < ERA_GEMS_MIN_POSITIVE_HEATS:
-        band: tuple[int, int] | None = None
+        floor: int | None = None
     else:
         p60_index = int((len(positive_heats) - 1) * 0.60)
-        p95_index = int((len(positive_heats) - 1) * 0.95)
-        band = (positive_heats[p60_index], positive_heats[p95_index])
+        floor = positive_heats[p60_index]
 
     with _CACHE_LOCK:
-        _ERA_HEAT_BAND_CACHE[cache_key] = (now, year_movie_count, band)
-    return band
+        _ERA_HEAT_BAND_CACHE[cache_key] = (now, year_movie_count, floor)
+    return floor
 
 
-def _build_era_gems_shelf(
-    ctx: _RoamContext,
-    *,
-    preferred_shelf_key: str | None = None,
-) -> _BuiltShelf | None:
+def _build_era_gems_bucket(ctx: _RoamContext) -> _RoamBucket | None:
     counts_by_year = _year_counts(ctx.scope)
     if not counts_by_year:
         return None
 
     current_year = runtime_now().year
-    preferred_year = _parse_int_anchor(preferred_shelf_key, SHELF_TYPE_ERA_GEMS)
-    preferred = preferred_year if preferred_year in counts_by_year else None
-
     eligible_years = [
         year for year, count in counts_by_year.items() if count >= ERA_GEMS_MIN_YEAR_MOVIES
     ] or list(counts_by_year.keys())
@@ -777,56 +642,50 @@ def _build_era_gems_shelf(
     ctx.rng.shuffle(historical)
     ctx.rng.shuffle(recent)
 
-    for year in _iter_anchors(
-        ctx,
-        preferred,
-        iter(historical + recent),
-        lambda value: f"{SHELF_TYPE_ERA_GEMS}:{value}",
-    ):
+    for year in historical + recent:
+        bucket_key = f"{SOURCE_ERA_GEMS}:{year}"
+        if bucket_key in ctx.used_bucket_keys:
+            continue
         year_base = Movie.select(Movie.id).where(
             Movie.release_date >= datetime(year, 1, 1),
             Movie.release_date < datetime(year + 1, 1, 1),
             *_scope_movie_conditions(ctx.scope, exclude_watched=ctx.exclude_watched),
         )
-        band = _get_year_heat_band(ctx.scope, year, counts_by_year[year])
+        heat_floor = _get_year_heat_floor(ctx.scope, year, counts_by_year[year])
         selected_ids: list[int] = []
         actors_by_movie_id: dict[int, list[int]] = {}
-        if band is not None:
-            p60, p95 = band
+        if heat_floor is not None:
             selected_ids, actors_by_movie_id = _sample_diverse_from_query(
                 ctx,
-                year_base.clone().where(Movie.heat >= p60, Movie.heat <= p95),
+                year_base.clone().where(Movie.heat >= heat_floor),
             )
         if not selected_ids:
-            # 热度全为 0 或分位带已被看光时，温和回退到该年份的全部合格影片。
             selected_ids, actors_by_movie_id = _sample_diverse_from_query(ctx, year_base)
         if not selected_ids:
             continue
-        return _BuiltShelf(
-            shelf_key=f"{SHELF_TYPE_ERA_GEMS}:{year}",
-            shelf_type=SHELF_TYPE_ERA_GEMS,
-            title=translate("discovery.roam.shelf.era_gems.title", year=year),
-            subtitle=translate("discovery.roam.shelf.era_gems.subtitle", year=year),
-            anchor_type="year",
-            anchor_id=year,
-            anchor_label=str(year),
+        return _RoamBucket(
+            bucket_key=bucket_key,
+            source_type=SOURCE_ERA_GEMS,
             movie_ids=selected_ids,
             actors_by_movie_id=actors_by_movie_id,
         )
     return None
 
 
-def _build_dusty_library_shelf(
+def _build_dusty_library_bucket(
     ctx: _RoamContext,
     *,
     min_items: int = 1,
-) -> _BuiltShelf | None:
-    if SHELF_TYPE_DUSTY_LIBRARY in ctx.excluded_shelf_keys:
+) -> _RoamBucket | None:
+    if SOURCE_DUSTY_LIBRARY in ctx.used_bucket_keys or not ctx.exclude_watched:
         return None
-    # 吃灰片库的核心定义是「本地可播、从未看过且不在最近浏览里」，全部下推到 SQL 过滤。
-    pool_limit = max(ctx.items_per_shelf * 8, 96)
+    pool_limit = max(ctx.bucket_limit * 16, 160)
     query = _apply_sql_exclusions(
-        Movie.select(Movie.id, fn.MIN(Media.created_at).alias("oldest_media_at"))
+        Movie.select(
+            Movie.id,
+            Movie.heat,
+            fn.MIN(Media.created_at).alias("oldest_media_at"),
+        )
         .join(Media, JOIN.INNER, on=(Media.movie == Movie.movie_number))
         .where(
             Movie.is_collection == False,
@@ -838,59 +697,70 @@ def _build_dusty_library_shelf(
         ctx.excluded_movie_ids,
     )
     rows = list(
-        query.group_by(Movie.id)
-        .order_by(fn.MIN(Media.created_at).asc(), Movie.id.asc())
+        query.group_by(Movie.id, Movie.heat)
+        .order_by(fn.MIN(Media.created_at).asc(), Movie.heat.desc(), Movie.id.asc())
         .limit(pool_limit)
         .tuples()
     )
-    ordered_ids = [
-        int(movie_id)
-        for movie_id, _oldest_at in rows
+    ordered_rows = [
+        (int(movie_id), int(heat or 0))
+        for movie_id, heat, _oldest_at in rows
         if int(movie_id) not in ctx.excluded_movie_ids
     ]
-    if not ordered_ids:
+    if not ordered_rows:
         return None
 
-    # 保持「更早入库优先」的同时加轻微扰动，让刷新仍能换出不同的老存货。
-    jitter_band = max(4, min(len(ordered_ids) // 3, ctx.items_per_shelf))
-    perturbed = [
-        (index + ctx.rng.uniform(0.0, float(jitter_band)), movie_id)
-        for index, movie_id in enumerate(ordered_ids)
-    ]
-    perturbed.sort(key=lambda item: item[0])
-    candidate_ids = [movie_id for _, movie_id in perturbed]
+    # 有热度数据时综合「热度权重 + 吃灰时长」排序，无热度时退回「越早入库越优先 + 轻微扰动」。
+    max_heat = max(heat for _, heat in ordered_rows)
+    if max_heat > 0:
+        max_log_heat = math.log1p(max_heat)
+        total = len(ordered_rows)
+        scored = [
+            (
+                0.55 * (math.log1p(max(heat, 0)) / max_log_heat)
+                + 0.45 * (1.0 - index / total)
+                + ctx.rng.uniform(0.0, 0.25),
+                movie_id,
+            )
+            for index, (movie_id, heat) in enumerate(ordered_rows)
+        ]
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        candidate_ids = [movie_id for _, movie_id in scored]
+    else:
+        jitter_band = max(4, min(len(ordered_rows) // 3, ctx.bucket_limit))
+        perturbed = [
+            (index + ctx.rng.uniform(0.0, float(jitter_band)), movie_id)
+            for index, (movie_id, _) in enumerate(ordered_rows)
+        ]
+        perturbed.sort(key=lambda item: item[0])
+        candidate_ids = [movie_id for _, movie_id in perturbed]
 
     selected_ids, actors_by_movie_id = _select_diverse_movies(
         candidate_ids,
-        limit=ctx.items_per_shelf,
+        limit=ctx.bucket_limit,
         excluded_movie_ids=ctx.excluded_movie_ids,
         global_actress_counts=ctx.global_actress_counts,
         soft_avoid_actress_ids=ctx.soft_avoid_actresses,
     )
     if len(selected_ids) < min_items:
         return None
-    return _BuiltShelf(
-        shelf_key=SHELF_TYPE_DUSTY_LIBRARY,
-        shelf_type=SHELF_TYPE_DUSTY_LIBRARY,
-        title=translate("discovery.roam.shelf.dusty_library.title"),
-        subtitle=translate("discovery.roam.shelf.dusty_library.subtitle"),
-        anchor_type="dusty",
-        anchor_id=None,
-        anchor_label=None,
+    return _RoamBucket(
+        bucket_key=SOURCE_DUSTY_LIBRARY,
+        source_type=SOURCE_DUSTY_LIBRARY,
         movie_ids=selected_ids,
         actors_by_movie_id=actors_by_movie_id,
     )
 
 
-def _niche_actress_pool(scope: RoamScope) -> list[int]:
-    """按当前作用域（all / playable）直接统计未订阅少产女优池，避免跨作用域误算与全表重聚合。"""
+def _niche_actress_pool(scope: RoamScope) -> list[tuple[int, float]]:
+    """按当前作用域（all / playable）直接统计未订阅少产女优池与平均热度，避免跨作用域误算。"""
     return _cached_aggregate(
         "niche_actresses",
         scope,
         lambda: [
-            int(actor_id)
-            for (actor_id,) in (
-                MovieActor.select(Actor.id)
+            (int(actor_id), float(avg_heat or 0.0))
+            for actor_id, avg_heat in (
+                MovieActor.select(Actor.id, fn.AVG(Movie.heat))
                 .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
                 .switch(MovieActor)
                 .join(Movie, JOIN.INNER, on=(MovieActor.movie == Movie.id))
@@ -913,26 +783,29 @@ def _niche_actress_pool(scope: RoamScope) -> list[int]:
     )
 
 
-def _build_niche_actress_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
-    if SHELF_TYPE_NICHE_ACTRESS in ctx.excluded_shelf_keys:
+def _build_niche_actress_bucket(ctx: _RoamContext) -> _RoamBucket | None:
+    if SOURCE_NICHE_ACTRESS in ctx.used_bucket_keys:
         return None
 
-    all_niche_actor_ids = list(_niche_actress_pool(ctx.scope))
-    if not all_niche_actor_ids:
+    all_niche_actors = list(_niche_actress_pool(ctx.scope))
+    if not all_niche_actors:
         return None
 
     if ctx.soft_avoid_actresses:
-        fresh_actor_ids = [
-            actor_id
-            for actor_id in all_niche_actor_ids
-            if actor_id not in ctx.soft_avoid_actresses
+        fresh_actors = [
+            item for item in all_niche_actors if item[0] not in ctx.soft_avoid_actresses
         ]
-        actor_pool = fresh_actor_ids or all_niche_actor_ids
+        actor_pool = fresh_actors or all_niche_actors
     else:
-        actor_pool = all_niche_actor_ids
+        actor_pool = all_niche_actors
 
-    ctx.rng.shuffle(actor_pool)
-    sampled_actor_ids = actor_pool[: max(ctx.items_per_shelf * 5, 60)]
+    weighted_actors = [
+        (actor_id, 1.0 + math.log1p(max(avg_heat, 0.0)))
+        for actor_id, avg_heat in actor_pool
+    ]
+    sampled_actor_ids = _shuffle_weighted_anchors(weighted_actors, ctx.rng)[
+        : max(ctx.bucket_limit * 5, 40)
+    ]
 
     movie_query = _apply_sql_exclusions(
         MovieActor.select(MovieActor.actor, Movie.id, Movie.heat)
@@ -949,41 +822,43 @@ def _build_niche_actress_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
         if mid not in ctx.excluded_movie_ids:
             movies_by_actor[int(actor_id)].append((mid, int(heat or 0)))
 
-    candidate_ids: list[int] = []
+    picked_candidates: list[tuple[int, int]] = []
     for actor_id in sampled_actor_ids:
         actor_movies = movies_by_actor.get(actor_id)
         if not actor_movies:
             continue
         actor_movies.sort(key=lambda item: (-item[1], item[0]))
-        picked_movie_id, _ = ctx.rng.choice(actor_movies[:3])
-        candidate_ids.append(picked_movie_id)
+        top_slice = actor_movies[:3] if actor_movies[0][1] > 0 else actor_movies
+        picked_candidates.append(ctx.rng.choice(top_slice))
+
+    candidate_ids = _rank_by_heat(picked_candidates, ctx.rng)
 
     selected_ids, actors_by_movie_id = _select_diverse_movies(
         candidate_ids,
-        limit=ctx.items_per_shelf,
+        limit=ctx.bucket_limit,
         excluded_movie_ids=ctx.excluded_movie_ids,
         global_actress_counts=ctx.global_actress_counts,
         soft_avoid_actress_ids=ctx.soft_avoid_actresses,
     )
     if not selected_ids:
         return None
-    return _BuiltShelf(
-        shelf_key=SHELF_TYPE_NICHE_ACTRESS,
-        shelf_type=SHELF_TYPE_NICHE_ACTRESS,
-        title=translate("discovery.roam.shelf.niche_actress.title"),
-        subtitle=translate("discovery.roam.shelf.niche_actress.subtitle"),
-        anchor_type="niche_actress",
-        anchor_id=None,
-        anchor_label=None,
+    return _RoamBucket(
+        bucket_key=SOURCE_NICHE_ACTRESS,
+        source_type=SOURCE_NICHE_ACTRESS,
         movie_ids=selected_ids,
         actors_by_movie_id=actors_by_movie_id,
     )
 
 
-def _build_blind_box_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
-    if SHELF_TYPE_BLIND_BOX in ctx.excluded_shelf_keys:
+def _build_blind_box_bucket(
+    ctx: _RoamContext,
+    *,
+    limit: int | None = None,
+) -> _RoamBucket | None:
+    if SOURCE_BLIND_BOX in ctx.used_bucket_keys:
         return None
 
+    target = limit or ctx.bucket_limit
     base_query = _apply_sql_exclusions(
         Movie.select(Movie.id, Movie.cover_image, Movie.heat).where(
             *_scope_movie_conditions(ctx.scope, exclude_watched=ctx.exclude_watched)
@@ -1011,51 +886,52 @@ def _build_blind_box_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
                 probed[mid] = (cover_image_id is not None, int(heat or 0))
 
     if max_id - min_id <= BLIND_BOX_SMALL_RANGE_THRESHOLD:
-        _probe(min_id, max(ctx.items_per_shelf * 15, 300))
+        _probe(min_id, max(target * 15, 240))
     else:
-        probe_window = max(ctx.items_per_shelf * 3, 40)
+        probe_window = max(target * 3, 40)
         for _ in range(BLIND_BOX_PROBE_COUNT):
             _probe(ctx.rng.randint(min_id, max_id), probe_window)
-        if len(probed) < ctx.items_per_shelf * 2:
+        if len(probed) < target * 2:
             _probe(min_id, probe_window * 2)
 
     if not probed:
         return None
 
-    tiers: tuple[list[int], list[int], list[int]] = ([], [], [])
+    tiers: tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]] = (
+        [],
+        [],
+        [],
+    )
     for movie_id in sorted(probed):
         has_cover, heat = probed[movie_id]
         tier_index = 0 if (has_cover and heat > 0) else (1 if (has_cover or heat > 0) else 2)
-        tiers[tier_index].append(movie_id)
-    for tier in tiers:
-        ctx.rng.shuffle(tier)
-    candidate_ids = tiers[0] + tiers[1] + tiers[2]
+        tiers[tier_index].append((movie_id, heat))
+    candidate_ids = (
+        _rank_by_heat(tiers[0], ctx.rng)
+        + _rank_by_heat(tiers[1], ctx.rng)
+        + _rank_by_heat(tiers[2], ctx.rng)
+    )
 
     selected_ids, actors_by_movie_id = _select_diverse_movies(
         candidate_ids,
-        limit=ctx.items_per_shelf,
+        limit=target,
         excluded_movie_ids=ctx.excluded_movie_ids,
         global_actress_counts=ctx.global_actress_counts,
         soft_avoid_actress_ids=ctx.soft_avoid_actresses,
     )
     if not selected_ids:
         return None
-    return _BuiltShelf(
-        shelf_key=SHELF_TYPE_BLIND_BOX,
-        shelf_type=SHELF_TYPE_BLIND_BOX,
-        title=translate("discovery.roam.shelf.blind_box.title"),
-        subtitle=translate("discovery.roam.shelf.blind_box.subtitle"),
-        anchor_type="blind_box",
-        anchor_id=None,
-        anchor_label=None,
+    return _RoamBucket(
+        bucket_key=SOURCE_BLIND_BOX,
+        source_type=SOURCE_BLIND_BOX,
         movie_ids=selected_ids,
         actors_by_movie_id=actors_by_movie_id,
     )
 
 
-def _build_visual_crossover_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
-    """可选视觉跨界货架：仅在图搜启用时查询已索引剧情图向量，未启用时绝不接触 Qdrant。"""
-    if not image_search_enabled() or SHELF_TYPE_VISUAL_CROSSOVER in ctx.excluded_shelf_keys:
+def _build_visual_crossover_bucket(ctx: _RoamContext) -> _RoamBucket | None:
+    """可选视觉跨界采样：仅在图搜启用时查询已索引剧情图向量，未启用时绝不接触 Qdrant。"""
+    if not image_search_enabled() or SOURCE_VISUAL_CROSSOVER in ctx.used_bucket_keys:
         return None
 
     seed_movie_ids = sorted(
@@ -1102,7 +978,7 @@ def _build_visual_crossover_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
         vectors_by_plot_id = store.retrieve_vectors(selected_plot_ids)
         if not vectors_by_plot_id:
             return None
-        search_limit = max(ctx.items_per_shelf * 3, 40)
+        search_limit = max(ctx.bucket_limit * 3, 30)
         for plot_id in selected_plot_ids:
             vector = vectors_by_plot_id.get(plot_id)
             if vector is None:
@@ -1121,36 +997,47 @@ def _build_visual_crossover_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
                 if float(hit.score) > hit_scores.get(target_id, -1.0):
                     hit_scores[target_id] = float(hit.score)
     except Exception as exc:
-        logger.warning("片库漫游跳过画面氛围跨界货架 detail={}", exc)
+        logger.warning("片库漫游跳过画面氛围跨界采样 detail={}", exc)
         return None
 
     if not hit_scores:
         return None
 
-    eligible_ids = sorted(
-        int(movie_id)
-        for (movie_id,) in Movie.select(Movie.id)
+    eligible_heats = {
+        int(movie_id): int(heat or 0)
+        for movie_id, heat in Movie.select(Movie.id, Movie.heat)
         .where(
             Movie.id.in_(list(hit_scores)),
             *_scope_movie_conditions(ctx.scope, exclude_watched=ctx.exclude_watched),
         )
         .tuples()
-    )
-    if not eligible_ids:
+    }
+    if not eligible_heats:
         return None
 
     seed_actors = load_movie_diversity_actor_ids(sorted(matched_seed_movie_ids))
     hard_excluded_actresses = {
         actor_id for actor_ids in seed_actors.values() for actor_id in actor_ids
     }
+    max_heat = max(eligible_heats.values())
+    max_log_heat = math.log1p(max_heat) if max_heat > 0 else 0.0
     ranked_candidates = sorted(
-        eligible_ids,
-        key=lambda movie_id: (hit_scores[movie_id] + ctx.rng.uniform(0.0, 0.05), movie_id),
+        sorted(eligible_heats),
+        key=lambda movie_id: (
+            hit_scores[movie_id]
+            + (
+                0.12 * (math.log1p(max(eligible_heats[movie_id], 0)) / max_log_heat)
+                if max_log_heat > 0
+                else 0.0
+            )
+            + ctx.rng.uniform(0.0, 0.05),
+            movie_id,
+        ),
         reverse=True,
     )
     selected_ids, actors_by_movie_id = _select_diverse_movies(
         ranked_candidates,
-        limit=ctx.items_per_shelf,
+        limit=ctx.bucket_limit,
         excluded_movie_ids=ctx.excluded_movie_ids,
         global_actress_counts=ctx.global_actress_counts,
         hard_excluded_actress_ids=hard_excluded_actresses,
@@ -1158,121 +1045,46 @@ def _build_visual_crossover_shelf(ctx: _RoamContext) -> _BuiltShelf | None:
     )
     if not selected_ids:
         return None
-    return _BuiltShelf(
-        shelf_key=SHELF_TYPE_VISUAL_CROSSOVER,
-        shelf_type=SHELF_TYPE_VISUAL_CROSSOVER,
-        title=translate("discovery.roam.shelf.visual_crossover.title"),
-        subtitle=translate("discovery.roam.shelf.visual_crossover.subtitle"),
-        anchor_type="visual",
-        anchor_id=None,
-        anchor_label=None,
+    return _RoamBucket(
+        bucket_key=SOURCE_VISUAL_CROSSOVER,
+        source_type=SOURCE_VISUAL_CROSSOVER,
         movie_ids=selected_ids,
         actors_by_movie_id=actors_by_movie_id,
     )
 
 
-_SHELF_BUILDERS: dict[str, Callable[..., _BuiltShelf | None]] = {
-    SHELF_TYPE_TAG_NEW_FACES: lambda ctx, pref, _dmin: _build_tag_new_faces_shelf(
-        ctx, preferred_shelf_key=pref
-    ),
-    SHELF_TYPE_SERIES_DEEP_DIVE: lambda ctx, pref, _dmin: _build_series_deep_dive_shelf(
-        ctx, preferred_shelf_key=pref
-    ),
-    SHELF_TYPE_CREATOR_EXPLORE: lambda ctx, pref, _dmin: _build_creator_explore_shelf(
-        ctx, preferred_shelf_key=pref
-    ),
-    SHELF_TYPE_ERA_GEMS: lambda ctx, pref, _dmin: _build_era_gems_shelf(
-        ctx, preferred_shelf_key=pref
-    ),
-    SHELF_TYPE_DUSTY_LIBRARY: lambda ctx, _pref, dmin: _build_dusty_library_shelf(
-        ctx, min_items=dmin
-    ),
-    SHELF_TYPE_NICHE_ACTRESS: lambda ctx, _pref, _dmin: _build_niche_actress_shelf(ctx),
-    SHELF_TYPE_BLIND_BOX: lambda ctx, _pref, _dmin: _build_blind_box_shelf(ctx),
-    SHELF_TYPE_VISUAL_CROSSOVER: lambda ctx, _pref, _dmin: _build_visual_crossover_shelf(ctx),
+_SOURCE_BUILDERS: dict[str, Callable[[_RoamContext, int], _RoamBucket | None]] = {
+    SOURCE_TAG_NEW_FACES: lambda ctx, _dmin: _build_tag_new_faces_bucket(ctx),
+    SOURCE_SERIES_DEEP_DIVE: lambda ctx, _dmin: _build_series_deep_dive_bucket(ctx),
+    SOURCE_CREATOR_EXPLORE: lambda ctx, _dmin: _build_creator_explore_bucket(ctx),
+    SOURCE_ERA_GEMS: lambda ctx, _dmin: _build_era_gems_bucket(ctx),
+    SOURCE_DUSTY_LIBRARY: lambda ctx, dmin: _build_dusty_library_bucket(ctx, min_items=dmin),
+    SOURCE_NICHE_ACTRESS: lambda ctx, _dmin: _build_niche_actress_bucket(ctx),
+    SOURCE_BLIND_BOX: lambda ctx, _dmin: _build_blind_box_bucket(ctx),
+    SOURCE_VISUAL_CROSSOVER: lambda ctx, _dmin: _build_visual_crossover_bucket(ctx),
 }
 
 
-def _require_valid_shelf_type(shelf_type: str) -> None:
-    if shelf_type not in VALID_SHELF_TYPES:
-        raise ApiError(
-            422,
-            "invalid_roam_filter",
-            translate("errors.invalid_roam_filter", default="Invalid roam filter"),
-            {"shelf_type": shelf_type},
-        )
-
-
-def _build_shelf_by_type(
-    shelf_type: str,
-    ctx: _RoamContext,
-    *,
-    preferred_shelf_key: str | None = None,
-    dusty_min_items: int = 1,
-) -> _BuiltShelf | None:
-    _require_valid_shelf_type(shelf_type)
-    return _SHELF_BUILDERS[shelf_type](ctx, preferred_shelf_key, dusty_min_items)
-
-
-def _empty_shelf_resource(shelf_type: str, shelf_key: str | None) -> RoamShelfResource:
-    anchor_type, title_key, subtitle_key, preserve_key = _EMPTY_SHELF_SPECS[shelf_type]
-    return RoamShelfResource(
-        shelf_key=(shelf_key or shelf_type) if preserve_key else shelf_type,
-        shelf_type=shelf_type,
-        title=translate(title_key),
-        subtitle=translate(subtitle_key),
-        anchor_type=anchor_type,
-        items=[],
-    )
-
-
-def _create_roam_context(
-    *,
-    scope: RoamScope,
-    exclude_watched: bool,
-    prefer_new_faces: bool,
-    items_per_shelf: int,
-    seed: int | None,
-    exclude_movie_ids: Sequence[int],
-    excluded_shelf_keys: set[str],
-    track_global_actresses: bool,
-) -> tuple[int, _RoamContext]:
-    resolved_seed = _resolve_seed(seed)
-    ctx = _RoamContext(
-        scope=scope,
-        exclude_watched=exclude_watched,
-        prefer_new_faces=prefer_new_faces,
-        items_per_shelf=items_per_shelf,
-        rng=random.Random(resolved_seed),
-        taste=load_taste_signals(),
-        session_excluded_movie_ids={int(movie_id) for movie_id in exclude_movie_ids},
-        global_used_movie_ids=set(),
-        global_actress_counts=defaultdict(int) if track_global_actresses else None,
-        excluded_shelf_keys=excluded_shelf_keys,
-    )
-    return resolved_seed, ctx
-
-
-def _plan_shelf_order(scope: RoamScope, rng: random.Random) -> list[str]:
-    """按作用域排布货架顺序，平衡偏好发掘与角落探索。"""
+def _plan_source_order(scope: RoamScope, rng: random.Random) -> list[str]:
+    """按作用域交错排布各采样维度，平衡偏好发掘与角落探索。"""
     anchored_group = [
-        SHELF_TYPE_TAG_NEW_FACES,
-        SHELF_TYPE_SERIES_DEEP_DIVE,
-        SHELF_TYPE_CREATOR_EXPLORE,
+        SOURCE_TAG_NEW_FACES,
+        SOURCE_SERIES_DEEP_DIVE,
+        SOURCE_CREATOR_EXPLORE,
     ]
     discovery_group = [
-        SHELF_TYPE_ERA_GEMS,
-        SHELF_TYPE_NICHE_ACTRESS,
-        SHELF_TYPE_BLIND_BOX,
+        SOURCE_ERA_GEMS,
+        SOURCE_NICHE_ACTRESS,
+        SOURCE_BLIND_BOX,
     ]
     rng.shuffle(anchored_group)
     rng.shuffle(discovery_group)
 
     order: list[str] = []
     if scope == "playable":
-        order.append(SHELF_TYPE_DUSTY_LIBRARY)
+        order.append(SOURCE_DUSTY_LIBRARY)
     else:
-        discovery_group.insert(1, SHELF_TYPE_DUSTY_LIBRARY)
+        discovery_group.insert(1, SOURCE_DUSTY_LIBRARY)
 
     for index in range(max(len(anchored_group), len(discovery_group))):
         if index < len(anchored_group):
@@ -1281,126 +1093,140 @@ def _plan_shelf_order(scope: RoamScope, rng: random.Random) -> list[str]:
             order.append(discovery_group[index])
 
     if image_search_enabled():
-        order.insert(min(2, len(order)), SHELF_TYPE_VISUAL_CROSSOVER)
+        order.insert(min(2, len(order)), SOURCE_VISUAL_CROSSOVER)
     return order
 
 
-def _commit_shelf(ctx: _RoamContext, shelf: _BuiltShelf) -> None:
-    ctx.excluded_shelf_keys.add(shelf.shelf_key)
-    ctx.global_used_movie_ids.update(shelf.movie_ids)
-    if ctx.global_actress_counts is not None:
-        for movie_id in shelf.movie_ids:
-            for actor_id in shelf.actors_by_movie_id.get(movie_id, []):
-                ctx.global_actress_counts[actor_id] += 1
+def _commit_bucket(ctx: _RoamContext, bucket: _RoamBucket) -> None:
+    ctx.used_bucket_keys.add(bucket.bucket_key)
+    ctx.global_used_movie_ids.update(bucket.movie_ids)
+    for movie_id in bucket.movie_ids:
+        for actor_id in bucket.actors_by_movie_id.get(movie_id, []):
+            ctx.global_actress_counts[actor_id] += 1
 
 
-def _hydrate_shelves(built_shelves: Sequence[_BuiltShelf]) -> list[RoamShelfResource]:
-    all_movie_ids = [movie_id for shelf in built_shelves for movie_id in shelf.movie_ids]
-    cards_by_id = load_movie_cards_by_ids(all_movie_ids, exclude_blacklisted=True)
-    resources: list[RoamShelfResource] = []
-    for shelf in built_shelves:
-        items = [cards_by_id[mid] for mid in shelf.movie_ids if mid in cards_by_id]
-        if not items:
+def _collect_pass(
+    ctx: _RoamContext,
+    buckets: list[_RoamBucket],
+    *,
+    target_total: int,
+    dusty_min_items: int,
+) -> int:
+    total = sum(len(bucket.movie_ids) for bucket in buckets)
+    for source_type in _plan_source_order(ctx.scope, ctx.rng):
+        if total >= target_total:
+            return total
+        bucket = _SOURCE_BUILDERS[source_type](ctx, dusty_min_items)
+        if bucket is None or not bucket.movie_ids:
             continue
-        resources.append(
-            RoamShelfResource(
-                shelf_key=shelf.shelf_key,
-                shelf_type=shelf.shelf_type,
-                title=shelf.title,
-                subtitle=shelf.subtitle,
-                anchor_type=shelf.anchor_type,
-                anchor_id=shelf.anchor_id,
-                anchor_label=shelf.anchor_label,
-                items=items,
-            )
-        )
-    return resources
+        _commit_bucket(ctx, bucket)
+        buckets.append(bucket)
+        total += len(bucket.movie_ids)
 
-
-def build_roam(request: RoamRequest) -> RoamResponseResource:
-    resolved_seed, ctx = _create_roam_context(
-        scope=request.scope,
-        exclude_watched=request.exclude_watched,
-        prefer_new_faces=request.prefer_new_faces,
-        items_per_shelf=request.items_per_shelf,
-        seed=request.seed,
-        exclude_movie_ids=request.exclude_movie_ids,
-        excluded_shelf_keys=set(request.exclude_shelf_keys),
-        track_global_actresses=True,
-    )
-
-    built_shelves: list[_BuiltShelf] = []
-    dusty_min_items = (
-        1
-        if request.scope == "playable"
-        else min(DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE, request.items_per_shelf)
-    )
-
-    for shelf_type in _plan_shelf_order(request.scope, ctx.rng):
-        if len(built_shelves) >= request.shelf_count:
-            break
-        shelf = _build_shelf_by_type(shelf_type, ctx, dusty_min_items=dusty_min_items)
-        if shelf is None or not shelf.movie_ids:
-            continue
-        _commit_shelf(ctx, shelf)
-        built_shelves.append(shelf)
-
-    # 第一轮未能凑满目标货架数时，尝试用不同锚点补充可锚定货架。
-    if len(built_shelves) < request.shelf_count:
-        extra_types = list(ANCHORED_SHELF_TYPES)
-        ctx.rng.shuffle(extra_types)
-        while len(built_shelves) < request.shelf_count:
+    if total < target_total:
+        extra_sources = list(ANCHORED_SOURCES)
+        ctx.rng.shuffle(extra_sources)
+        while total < target_total:
             added_in_round = False
-            for shelf_type in extra_types:
-                if len(built_shelves) >= request.shelf_count:
+            for source_type in extra_sources:
+                if total >= target_total:
                     break
-                shelf = _build_shelf_by_type(shelf_type, ctx)
-                if shelf is None or not shelf.movie_ids:
+                bucket = _SOURCE_BUILDERS[source_type](ctx, dusty_min_items)
+                if bucket is None or not bucket.movie_ids:
                     continue
-                _commit_shelf(ctx, shelf)
-                built_shelves.append(shelf)
+                _commit_bucket(ctx, bucket)
+                buckets.append(bucket)
+                total += len(bucket.movie_ids)
                 added_in_round = True
             if not added_in_round:
                 break
 
+    if total < target_total:
+        ctx.used_bucket_keys.discard(SOURCE_BLIND_BOX)
+        fallback = _build_blind_box_bucket(ctx, limit=target_total - total)
+        if fallback is not None and fallback.movie_ids:
+            _commit_bucket(ctx, fallback)
+            buckets.append(fallback)
+            total += len(fallback.movie_ids)
+    return total
+
+
+def _interleave_buckets(
+    buckets: Sequence[_RoamBucket],
+    *,
+    limit: int,
+) -> list[tuple[int, str]]:
+    """轮询交错各维度候选，让单向网格流里相邻卡片自然呈现不同来源惊喜。"""
+    entries: list[tuple[int, str]] = []
+    if not buckets or limit <= 0:
+        return entries
+    max_len = max(len(bucket.movie_ids) for bucket in buckets)
+    for index in range(max_len):
+        for bucket in buckets:
+            if index < len(bucket.movie_ids):
+                entries.append((bucket.movie_ids[index], bucket.source_type))
+                if len(entries) >= limit:
+                    return entries
+    return entries
+
+
+def build_roam(request: RoamRequest) -> RoamResponseResource:
+    resolved_seed = _resolve_seed(request.seed)
+    bucket_limit = max(4, min(8, (request.limit + 3) // 4))
+    ctx = _RoamContext(
+        scope=request.scope,
+        exclude_watched=True,
+        prefer_new_faces=True,
+        bucket_limit=bucket_limit,
+        rng=random.Random(resolved_seed),
+        taste=load_taste_signals(),
+        session_excluded_movie_ids={int(movie_id) for movie_id in request.exclude_movie_ids},
+        global_used_movie_ids=set(),
+        global_actress_counts=defaultdict(int),
+        used_bucket_keys=set(),
+    )
+
+    dusty_min_items = (
+        1
+        if request.scope == "playable"
+        else min(DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE, bucket_limit)
+    )
+    buckets: list[_RoamBucket] = []
+    collected = _collect_pass(
+        ctx,
+        buckets,
+        target_total=request.limit,
+        dusty_min_items=dusty_min_items,
+    )
+
+    # 未看且新面孔候选不足一整页时自动放宽到已看/常看演员，免去前端暴露算法开关。
+    if collected < request.limit:
+        ctx.exclude_watched = False
+        ctx.prefer_new_faces = False
+        ctx.used_bucket_keys.clear()
+        _collect_pass(
+            ctx,
+            buckets,
+            target_total=request.limit,
+            dusty_min_items=1,
+        )
+
+    ordered_entries = _interleave_buckets(buckets, limit=request.limit)
+    cards_by_id = load_movie_cards_by_ids(
+        [movie_id for movie_id, _ in ordered_entries],
+        exclude_blacklisted=True,
+    )
+    items = [
+        RoamMovieItemResource(
+            **cards_by_id[movie_id].model_dump(),
+            source_type=source_type,
+        )
+        for movie_id, source_type in ordered_entries
+        if movie_id in cards_by_id
+    ]
     return RoamResponseResource(
         seed=resolved_seed,
         scope=request.scope,
-        exclude_watched=request.exclude_watched,
-        prefer_new_faces=request.prefer_new_faces,
-        shelves=_hydrate_shelves(built_shelves),
+        items=items,
+        has_more=len(items) >= request.limit,
     )
-
-
-def refresh_shelf(request: RoamShelfRefreshRequest) -> RoamShelfResource:
-    _require_valid_shelf_type(request.shelf_type)
-
-    excluded_shelf_keys: set[str] = set()
-    preferred_shelf_key: str | None = None
-    if request.change_anchor and request.shelf_key and request.shelf_type in ANCHORED_SHELF_TYPES:
-        excluded_shelf_keys.add(request.shelf_key)
-    elif not request.change_anchor and request.shelf_key:
-        preferred_shelf_key = request.shelf_key
-
-    _, ctx = _create_roam_context(
-        scope=request.scope,
-        exclude_watched=request.exclude_watched,
-        prefer_new_faces=request.prefer_new_faces,
-        items_per_shelf=request.items_per_shelf,
-        seed=request.seed,
-        exclude_movie_ids=request.exclude_movie_ids,
-        excluded_shelf_keys=excluded_shelf_keys,
-        track_global_actresses=False,
-    )
-
-    built = _build_shelf_by_type(
-        request.shelf_type,
-        ctx,
-        preferred_shelf_key=preferred_shelf_key,
-        dusty_min_items=1,
-    )
-    if built is None or not built.movie_ids:
-        return _empty_shelf_resource(request.shelf_type, request.shelf_key)
-
-    hydrated = _hydrate_shelves([built])
-    return hydrated[0] if hydrated else _empty_shelf_resource(request.shelf_type, built.shelf_key)
