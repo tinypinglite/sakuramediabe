@@ -182,8 +182,8 @@ def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     assert 'cli.py" plugins validate-installation' in su_lines[5]
     app_root = tmp_path / "app"
     assert (
-        "setpriv:--reuid=1000 --regid=1000 --clear-groups python -m uvicorn "
-        "src.api.app:app --workers 1 --host 0.0.0.0 --port 8000 "
+        f"setpriv:--reuid=1000 --regid=1000 --clear-groups python {app_root}/cli.py serve "
+        "--host 0.0.0.0 --port 8000 "
         "--timeout-graceful-shutdown 5 "
         f"--log-config {app_root}/src/api/uvicorn_config.json"
     ) in lines

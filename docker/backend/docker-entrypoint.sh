@@ -144,8 +144,7 @@ start_server() {
         --reuid="${PUID:-1000}" \
         --regid="${PGID:-1000}" \
         --clear-groups \
-        "${PYTHON_BIN}" -m uvicorn src.api.app:app \
-        --workers 1 \
+        "${PYTHON_BIN}" "${APP_ROOT}/cli.py" serve \
         --host 0.0.0.0 \
         --port 8000 \
         --timeout-graceful-shutdown "${GRACEFUL_SHUTDOWN_TIMEOUT}" \

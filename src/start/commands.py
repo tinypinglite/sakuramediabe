@@ -1,4 +1,6 @@
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +55,43 @@ def _merge_migration_summaries(*summaries):
             if previous is None or (execution.applied and not previous.applied):
                 merged[execution.name] = execution
     return MigrationRunSummary(executed=list(merged.values()))
+
+
+@main.command(name="serve")
+@click.option("--host", default="0.0.0.0", show_default=True, type=str)
+@click.option("--port", default=8000, show_default=True, type=int)
+@click.option(
+    "--timeout-graceful-shutdown",
+    "timeout_graceful_shutdown",
+    default=5,
+    show_default=True,
+    type=int,
+)
+@click.option("--log-config", "log_config", default=None, type=str)
+def serve(
+    host: str,
+    port: int,
+    timeout_graceful_shutdown: int,
+    log_config: str | None,
+) -> None:
+    """启动单进程 API 服务（含内嵌调度器）。"""
+    import uvicorn
+
+    run_kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "workers": 1,
+        "timeout_graceful_shutdown": timeout_graceful_shutdown,
+    }
+    if log_config is not None:
+        run_kwargs["log_config"] = log_config
+    uvicorn.run("src.api.app:app", **run_kwargs)
+    # uvicorn 完成优雅停机后直接退出进程，跳过 CPython atexit 中
+    # concurrent.futures.thread._python_exit 对在途线程池任务的无超时 join；
+    # 残留的 running 任务行与业务状态由新进程启动时统一回收。
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 @main.command()
