@@ -76,7 +76,6 @@ class TasteSignals:
     low_rated_ids: set[int]
     watched_at_by_movie_id: dict[int, datetime | None]
     seed_actress_weights: dict[int, float]
-    seed_actress_counts: dict[int, int]
     seed_movie_actresses: dict[int, list[int]]
     subscribed_actor_ids: set[int]
     known_actress_ids: set[int]
@@ -130,14 +129,12 @@ def viewed_movie_exists_expression():
     )
 
 
-def _load_playlist_signals(
-    candidate_ids: set[int] | None,
-) -> tuple[list[tuple[int, datetime | None, bool]], set[int], set[int]]:
-    """一次查询读取最近播放、收藏与用户自定义片单条目。"""
-    recent_entries: list[tuple[int, datetime | None, bool]] = []
-    favorite_ids: set[int] = set()
-    custom_ids: set[int] = set()
-    rows = (
+def load_playlist_movie_rows(
+    *,
+    eligible_only: bool = False,
+) -> list[tuple[int, str, str | None, datetime | None, bool, bool]]:
+    """一次查询读取最近播放、收藏与自定义片单条目，供口味画像与推荐信号共用。"""
+    query = (
         PlaylistMovie.select(
             PlaylistMovie.movie,
             Playlist.kind,
@@ -158,12 +155,34 @@ def _load_playlist_signals(
                 ]
             )
         )
-        .order_by(PlaylistMovie.updated_at.desc(), PlaylistMovie.id.desc())
-        .tuples()
     )
-    for movie_id, kind, owner_plugin_id, updated_at, is_collection, is_blacklisted in rows:
-        mid = int(movie_id)
-        eligible = not bool(is_collection) and not bool(is_blacklisted)
+    if eligible_only:
+        query = query.where(Movie.is_blacklisted == False, Movie.is_collection == False)
+    rows = query.order_by(PlaylistMovie.updated_at.desc(), PlaylistMovie.id.desc()).tuples()
+    return [
+        (
+            int(movie_id),
+            kind,
+            owner_plugin_id,
+            updated_at,
+            bool(is_collection),
+            bool(is_blacklisted),
+        )
+        for movie_id, kind, owner_plugin_id, updated_at, is_collection, is_blacklisted in rows
+    ]
+
+
+def _load_playlist_signals(
+    candidate_ids: set[int] | None,
+) -> tuple[list[tuple[int, datetime | None, bool]], set[int], set[int]]:
+    """读取最近播放、收藏与用户自定义片单条目。"""
+    recent_entries: list[tuple[int, datetime | None, bool]] = []
+    favorite_ids: set[int] = set()
+    custom_ids: set[int] = set()
+    for mid, kind, owner_plugin_id, updated_at, is_collection, is_blacklisted in (
+        load_playlist_movie_rows()
+    ):
+        eligible = not is_collection and not is_blacklisted
         if kind == PLAYLIST_KIND_RECENTLY_PLAYED:
             recent_entries.append((mid, updated_at, eligible))
             continue
@@ -356,14 +375,19 @@ def _load_moment_and_clip_movies(
 
 def load_taste_signals(
     candidate_ids: set[int] | None = None,
+    *,
+    include_watched_map: bool = True,
 ) -> TasteSignals:
     """汇总观看记录、多源口味种子、可选个人评分与女优压缩权重。"""
     recent_entries, favorite_ids, custom_ids = _load_playlist_signals(candidate_ids)
-    progress_entries = _load_progress_watched_entries()
-    watched_at_by_movie_id = _build_watched_map(
-        recent_entries,
-        progress_entries,
-        candidate_ids=candidate_ids,
+    watched_at_by_movie_id = (
+        _build_watched_map(
+            recent_entries,
+            _load_progress_watched_entries(),
+            candidate_ids=candidate_ids,
+        )
+        if include_watched_map
+        else {}
     )
 
     recent_seed_ids: list[int] = []
@@ -489,7 +513,6 @@ def load_taste_signals(
         low_rated_ids=low_rated_ids,
         watched_at_by_movie_id=watched_at_by_movie_id,
         seed_actress_weights=dict(seed_actress_weights),
-        seed_actress_counts=dict(actress_seed_counts),
         seed_movie_actresses=seed_movie_actresses,
         subscribed_actor_ids=subscribed_actor_ids,
         known_actress_ids=known_actress_ids,

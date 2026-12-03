@@ -217,7 +217,7 @@ def _fetch_bounded_movie_ids(
             if len(candidates) >= pool_limit:
                 break
             mid = int(movie_id)
-            if mid not in excluded_ids and mid not in seen:
+            if mid not in seen:
                 seen.add(mid)
                 candidates.append((mid, int(heat or 0)))
 
@@ -271,9 +271,6 @@ def _select_diverse_movies(
     soft_avoid_actress_ids: set[int] | None = None,
 ) -> tuple[list[int], dict[int, list[int]]]:
     """从有序候选中挑选满足单桶女优唯一与全局上限的影片 ID。"""
-    if limit <= 0:
-        return [], {}
-
     filtered_ids: list[int] = []
     seen: set[int] = set()
     for raw_id in candidate_movie_ids:
@@ -672,13 +669,14 @@ def _build_era_gems_bucket(ctx: _RoamContext) -> _RoamBucket | None:
     return None
 
 
-def _build_dusty_library_bucket(
-    ctx: _RoamContext,
-    *,
-    min_items: int = 1,
-) -> _RoamBucket | None:
+def _build_dusty_library_bucket(ctx: _RoamContext) -> _RoamBucket | None:
     if SOURCE_DUSTY_LIBRARY in ctx.used_bucket_keys or not ctx.exclude_watched:
         return None
+    min_items = (
+        1
+        if ctx.scope == "playable"
+        else min(DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE, ctx.bucket_limit)
+    )
     pool_limit = max(ctx.bucket_limit * 16, 160)
     query = _apply_sql_exclusions(
         Movie.select(
@@ -703,9 +701,7 @@ def _build_dusty_library_bucket(
         .tuples()
     )
     ordered_rows = [
-        (int(movie_id), int(heat or 0))
-        for movie_id, heat, _oldest_at in rows
-        if int(movie_id) not in ctx.excluded_movie_ids
+        (int(movie_id), int(heat or 0)) for movie_id, heat, _oldest_at in rows
     ]
     if not ordered_rows:
         return None
@@ -818,9 +814,7 @@ def _build_niche_actress_bucket(ctx: _RoamContext) -> _RoamBucket | None:
     )
     movies_by_actor: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for actor_id, movie_id, heat in movie_query.tuples():
-        mid = int(movie_id)
-        if mid not in ctx.excluded_movie_ids:
-            movies_by_actor[int(actor_id)].append((mid, int(heat or 0)))
+        movies_by_actor[int(actor_id)].append((int(movie_id), int(heat or 0)))
 
     picked_candidates: list[tuple[int, int]] = []
     for actor_id in sampled_actor_ids:
@@ -882,7 +876,7 @@ def _build_blind_box_bucket(
         )
         for movie_id, cover_image_id, heat in rows:
             mid = int(movie_id)
-            if mid not in ctx.excluded_movie_ids and mid not in probed:
+            if mid not in probed:
                 probed[mid] = (cover_image_id is not None, int(heat or 0))
 
     if max_id - min_id <= BLIND_BOX_SMALL_RANGE_THRESHOLD:
@@ -968,9 +962,6 @@ def _build_visual_crossover_bucket(ctx: _RoamContext) -> _RoamBucket | None:
         selected_plot_ids.append(plot_id)
         plot_to_seed_movie[plot_id] = movie_id
 
-    if not selected_plot_ids:
-        return None
-
     hit_scores: dict[int, float] = {}
     matched_seed_movie_ids: set[int] = set()
     try:
@@ -1053,15 +1044,15 @@ def _build_visual_crossover_bucket(ctx: _RoamContext) -> _RoamBucket | None:
     )
 
 
-_SOURCE_BUILDERS: dict[str, Callable[[_RoamContext, int], _RoamBucket | None]] = {
-    SOURCE_TAG_NEW_FACES: lambda ctx, _dmin: _build_tag_new_faces_bucket(ctx),
-    SOURCE_SERIES_DEEP_DIVE: lambda ctx, _dmin: _build_series_deep_dive_bucket(ctx),
-    SOURCE_CREATOR_EXPLORE: lambda ctx, _dmin: _build_creator_explore_bucket(ctx),
-    SOURCE_ERA_GEMS: lambda ctx, _dmin: _build_era_gems_bucket(ctx),
-    SOURCE_DUSTY_LIBRARY: lambda ctx, dmin: _build_dusty_library_bucket(ctx, min_items=dmin),
-    SOURCE_NICHE_ACTRESS: lambda ctx, _dmin: _build_niche_actress_bucket(ctx),
-    SOURCE_BLIND_BOX: lambda ctx, _dmin: _build_blind_box_bucket(ctx),
-    SOURCE_VISUAL_CROSSOVER: lambda ctx, _dmin: _build_visual_crossover_bucket(ctx),
+_SOURCE_BUILDERS: dict[str, Callable[[_RoamContext], _RoamBucket | None]] = {
+    SOURCE_TAG_NEW_FACES: _build_tag_new_faces_bucket,
+    SOURCE_SERIES_DEEP_DIVE: _build_series_deep_dive_bucket,
+    SOURCE_CREATOR_EXPLORE: _build_creator_explore_bucket,
+    SOURCE_ERA_GEMS: _build_era_gems_bucket,
+    SOURCE_DUSTY_LIBRARY: _build_dusty_library_bucket,
+    SOURCE_NICHE_ACTRESS: _build_niche_actress_bucket,
+    SOURCE_BLIND_BOX: _build_blind_box_bucket,
+    SOURCE_VISUAL_CROSSOVER: _build_visual_crossover_bucket,
 }
 
 
@@ -1110,13 +1101,12 @@ def _collect_pass(
     buckets: list[_RoamBucket],
     *,
     target_total: int,
-    dusty_min_items: int,
 ) -> int:
     total = sum(len(bucket.movie_ids) for bucket in buckets)
     for source_type in _plan_source_order(ctx.scope, ctx.rng):
         if total >= target_total:
             return total
-        bucket = _SOURCE_BUILDERS[source_type](ctx, dusty_min_items)
+        bucket = _SOURCE_BUILDERS[source_type](ctx)
         if bucket is None or not bucket.movie_ids:
             continue
         _commit_bucket(ctx, bucket)
@@ -1131,7 +1121,7 @@ def _collect_pass(
             for source_type in extra_sources:
                 if total >= target_total:
                     break
-                bucket = _SOURCE_BUILDERS[source_type](ctx, dusty_min_items)
+                bucket = _SOURCE_BUILDERS[source_type](ctx)
                 if bucket is None or not bucket.movie_ids:
                     continue
                 _commit_bucket(ctx, bucket)
@@ -1158,7 +1148,7 @@ def _interleave_buckets(
 ) -> list[tuple[int, str]]:
     """轮询交错各维度候选，让单向网格流里相邻卡片自然呈现不同来源惊喜。"""
     entries: list[tuple[int, str]] = []
-    if not buckets or limit <= 0:
+    if not buckets:
         return entries
     max_len = max(len(bucket.movie_ids) for bucket in buckets)
     for index in range(max_len):
@@ -1179,24 +1169,18 @@ def build_roam(request: RoamRequest) -> RoamResponseResource:
         prefer_new_faces=True,
         bucket_limit=bucket_limit,
         rng=random.Random(resolved_seed),
-        taste=load_taste_signals(),
+        taste=load_taste_signals(include_watched_map=False),
         session_excluded_movie_ids={int(movie_id) for movie_id in request.exclude_movie_ids},
         global_used_movie_ids=set(),
         global_actress_counts=defaultdict(int),
         used_bucket_keys=set(),
     )
 
-    dusty_min_items = (
-        1
-        if request.scope == "playable"
-        else min(DUSTY_LIBRARY_MIN_ITEMS_FOR_ALL_SCOPE, bucket_limit)
-    )
     buckets: list[_RoamBucket] = []
     collected = _collect_pass(
         ctx,
         buckets,
         target_total=request.limit,
-        dusty_min_items=dusty_min_items,
     )
 
     # 未看且新面孔候选不足一整页时自动放宽到已看/常看演员，免去前端暴露算法开关。
@@ -1208,7 +1192,6 @@ def build_roam(request: RoamRequest) -> RoamResponseResource:
             ctx,
             buckets,
             target_total=request.limit,
-            dusty_min_items=1,
         )
 
     ordered_entries = _interleave_buckets(buckets, limit=request.limit)

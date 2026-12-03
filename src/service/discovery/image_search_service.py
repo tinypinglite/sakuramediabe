@@ -23,7 +23,6 @@ from src.config.config import settings
 from src.model import (
     Image,
     ImageSearchSession,
-    Media,
     MediaThumbnail,
     Movie,
     MoviePlotImage,
@@ -54,6 +53,7 @@ from src.service.discovery.qdrant_thumbnail_store import (
     ThumbnailVectorSearchHit,
     get_qdrant_thumbnail_store,
 )
+from src.service.helpers import load_valid_thumbnails_by_ids
 
 # 让 Pillow 直接解码 iOS 相册上传的 HEIC/HEIF。
 pillow_heif.register_heif_opener()
@@ -85,26 +85,6 @@ class _SearchTargetSpec:
     hit_record_id: Callable[[Any], int]
     load_records: Callable[[Sequence[int]], dict[int, Any]]
     build_item: Callable[[Any, Any, float | None], Any]
-
-
-def _get_thumbnails_by_ids(thumbnail_ids: Sequence[int]) -> dict[int, MediaThumbnail]:
-    if not thumbnail_ids:
-        return {}
-    unique_ids = [int(item) for item in dict.fromkeys(thumbnail_ids)]
-    query = (
-        MediaThumbnail.select(MediaThumbnail, Image, Media, Movie)
-        .join(Image)
-        .switch(MediaThumbnail)
-        .join(Media)
-        .join(Movie, JOIN.INNER, on=(Media.movie == Movie.movie_number))
-        # 对齐 moment 版：只检索有效 media，避免失效影片缩略图命中图搜
-        .where(
-            MediaThumbnail.id.in_(unique_ids),
-            Media.valid == True,
-            Movie.is_blacklisted == False,
-        )
-    )
-    return {int(thumbnail.id): thumbnail for thumbnail in query}
 
 
 def _build_thumbnail_item(
@@ -169,7 +149,7 @@ _THUMBNAIL_SPEC = _SearchTargetSpec(
     session_not_found_message="image search session not found or expired",
     page_resource_cls=ImageSearchSessionPageResource,
     hit_record_id=lambda hit: hit.thumbnail_id,
-    load_records=_get_thumbnails_by_ids,
+    load_records=load_valid_thumbnails_by_ids,
     build_item=_build_thumbnail_item,
 )
 

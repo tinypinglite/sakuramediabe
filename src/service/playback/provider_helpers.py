@@ -1,7 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from fastapi import Response
 
 from src.common.errors import ApiError
 from src.model import Media, MediaLibrary
@@ -10,6 +12,8 @@ from src.plugins.provider_protocol import (
     ConfigField,
     LibraryHandle,
     MediaHandle,
+    PlaybackContext,
+    PlaybackDelivery,
     ProviderOperationError,
     ProviderUnavailableError,
 )
@@ -172,16 +176,51 @@ def merge_preserved_provider_config(
     return merged
 
 
+async def dispatch_provider_playback(
+    *,
+    library: MediaLibrary,
+    media: Media,
+    delivery: PlaybackDelivery | None,
+    build_context: Callable[[PlaybackDelivery], PlaybackContext],
+) -> tuple[PlaybackDelivery, Response]:
+    """统一解析媒体提供方、校验播放投递方式并调度 handle_playback。"""
+    library_handle = library_handle_for(library)
+    media_handle = media_handle_for(media)
+    try:
+        bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
+        effective_delivery: PlaybackDelivery = delivery or bundle.playback_deliveries[0]
+        if effective_delivery not in bundle.playback_deliveries:
+            raise ApiError(
+                422,
+                "provider_playback_delivery_unsupported",
+                "媒体提供方不支持该播放方式",
+            )
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
+    except ProviderUnavailableError as exc:
+        raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+
+    context = build_context(effective_delivery)
+    try:
+        response = await storage.handle_playback(media=media_handle, context=context)
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=False) from exc
+    return effective_delivery, response
+
+
 def safe_relative_subpath(root: Path, relative_path: str) -> Path | None:
     """将外部提供的相对路径安全解析到 ``root`` 目录内，越界或非法则返回 ``None``。"""
     normalized = (relative_path or "").strip().replace("\\", "/")
-    if not normalized or normalized.startswith("/"):
+    if not normalized or normalized.startswith("/") or "\x00" in normalized:
         return None
     parts = normalized.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return None
     resolved_root = root.resolve()
     candidate = (resolved_root / PurePosixPath(*parts)).resolve()
+    if candidate == resolved_root:
+        return None
     try:
         candidate.relative_to(resolved_root)
     except ValueError:

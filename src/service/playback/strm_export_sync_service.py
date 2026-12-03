@@ -27,6 +27,7 @@ from src.common.media_formats import (
 from src.common.media_paths import normalize_asset_dir_name
 from src.common.strm_signatures import build_strm_actor_url, build_strm_media_url
 from src.common.subtitle_paths import ensure_movie_subtitle_path
+from src.common.utils import atomic_write_bytes
 from src.i18n import translate
 from src.model import (
     Actor,
@@ -252,26 +253,6 @@ def _disambiguate_dir_names(base_names: dict[int, str]) -> dict[int, str]:
             return resolved
         for item_id in colliding_ids:
             resolved[item_id] = f"{resolved[item_id]}_{item_id}"
-
-
-def _resolve_library_dir_names(
-    libraries: dict[int, MediaLibrary],
-) -> dict[int, str]:
-    base_names = {
-        library_id: _sanitize_name(library.name, fallback=f"library-{library_id}")
-        for library_id, library in libraries.items()
-    }
-    return _disambiguate_dir_names(base_names)
-
-
-def _resolve_movie_dir_names(
-    movies_by_id: dict[int, Movie],
-) -> dict[int, str]:
-    base_names = {
-        movie_id: normalize_asset_dir_name(movie.movie_number)
-        for movie_id, movie in movies_by_id.items()
-    }
-    return _disambiguate_dir_names(base_names)
 
 
 def _preload_export_data(
@@ -545,9 +526,19 @@ def _build_export_plans(
         libraries_by_id[library_id] = library
         movies_per_library[library_id][movie_id] = movie
 
-    library_dir_names = _resolve_library_dir_names(libraries_by_id)
+    library_dir_names = _disambiguate_dir_names(
+        {
+            library_id: _sanitize_name(library.name, fallback=f"library-{library_id}")
+            for library_id, library in libraries_by_id.items()
+        }
+    )
     movie_dir_names_by_library = {
-        library_id: _resolve_movie_dir_names(movies_by_id)
+        library_id: _disambiguate_dir_names(
+            {
+                movie_id: normalize_asset_dir_name(movie.movie_number)
+                for movie_id, movie in movies_by_id.items()
+            }
+        )
         for library_id, movies_by_id in movies_per_library.items()
     }
 
@@ -728,20 +719,6 @@ def _load_state_manifest(export_root: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def _atomic_write_bytes(target_path: Path, data: bytes, *, sync: bool = False) -> None:
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f".{target_path.name}.tmp-{uuid.uuid4().hex}")
-    try:
-        with tmp_path.open("wb") as file_obj:
-            file_obj.write(data)
-            if sync:
-                file_obj.flush()
-                os.fsync(file_obj.fileno())
-        os.replace(tmp_path, target_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
 def _atomic_link_or_copy(source_path: Path, target_path: Path) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if target_path.exists():
@@ -771,22 +748,11 @@ def _save_state_manifest(
     encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode(
         "utf-8"
     )
-    _atomic_write_bytes(
+    atomic_write_bytes(
         export_root / STATE_MANIFEST_FILENAME,
         encoded,
         sync=True,
     )
-
-
-def _safe_path_under_root(root_resolved: Path, *relative_parts: str) -> Path | None:
-    if not relative_parts or any(
-        not part or "\x00" in part for part in relative_parts
-    ):
-        return None
-    candidate = safe_relative_subpath(root_resolved, "/".join(relative_parts))
-    if candidate is None or candidate == root_resolved:
-        return None
-    return candidate
 
 
 def _prune_empty_dirs(start_dir: Path, *, stop_at: Path) -> None:
@@ -809,7 +775,9 @@ def _remove_registered_files(
 ) -> None:
     parent_dirs: set[Path] = set()
     for rel_file in rel_files:
-        target = _safe_path_under_root(export_root_resolved, relative_dir, rel_file)
+        target = safe_relative_subpath(
+            export_root_resolved, f"{relative_dir}/{rel_file}"
+        )
         if target is None:
             continue
         if protected_paths is not None and target in protected_paths:
@@ -825,7 +793,7 @@ def _remove_registered_files(
             continue
         parent_dirs.add(target.parent)
 
-    entry_dir = _safe_path_under_root(export_root_resolved, relative_dir)
+    entry_dir = safe_relative_subpath(export_root_resolved, relative_dir)
     if entry_dir is not None:
         parent_dirs.add(entry_dir)
 
@@ -855,7 +823,9 @@ def _collect_protected_paths(
         if not isinstance(relative_dir, str):
             continue
         for rel_file in _entry_all_files(entry):
-            target = _safe_path_under_root(export_root_resolved, relative_dir, rel_file)
+            target = safe_relative_subpath(
+                export_root_resolved, f"{relative_dir}/{rel_file}"
+            )
             if target is not None:
                 protected.add(target)
     return protected
@@ -870,12 +840,12 @@ def _write_category(
     if category == "strm":
         written: list[str] = []
         for filename, url in plan.strm_files:
-            _atomic_write_bytes(target_dir / filename, url.encode("utf-8"))
+            atomic_write_bytes(target_dir / filename, url.encode("utf-8"))
             written.append(filename)
         return written
 
     if category == "nfo":
-        _atomic_write_bytes(target_dir / "movie.nfo", plan.nfo_bytes)
+        atomic_write_bytes(target_dir / "movie.nfo", plan.nfo_bytes)
         return ["movie.nfo"]
 
     if category == "artwork":
@@ -895,7 +865,7 @@ def _write_category(
             image_bytes = bytes_cache[origin]
             if image_bytes is None:
                 continue
-            _atomic_write_bytes(target_dir / rel_file, image_bytes)
+            atomic_write_bytes(target_dir / rel_file, image_bytes)
             written.append(rel_file)
         return written
 
@@ -916,7 +886,7 @@ def _sync_single_plan(
     old_entry: dict[str, Any] | None,
 ) -> tuple[dict[str, Any], str, tuple[str, list[str]] | None]:
     """同步单部影片目录，返回 (新清单项, 'created'|'updated'|'unchanged', 待延迟清理旧目录信息)。"""
-    target_dir = _safe_path_under_root(export_root_resolved, plan.relative_dir)
+    target_dir = safe_relative_subpath(export_root_resolved, plan.relative_dir)
     if target_dir is None:
         raise ValueError(f"Invalid STRM target directory: {plan.relative_dir}")
 

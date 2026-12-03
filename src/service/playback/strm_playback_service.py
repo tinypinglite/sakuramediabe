@@ -19,18 +19,9 @@ from src.common.strm_signatures import (
 )
 from src.i18n import translate
 from src.model import Actor, Media, MediaLibrary, Movie
-from src.plugins.provider_protocol import (
-    MEDIA_PROVIDER_REGISTRY,
-    PlaybackContext,
-    ProviderOperationError,
-    ProviderUnavailableError,
-)
+from src.plugins.provider_protocol import PlaybackContext
 from src.service.playback import strm_export_settings_service
-from src.service.playback.provider_helpers import (
-    library_handle_for,
-    media_handle_for,
-    provider_error,
-)
+from src.service.playback.provider_helpers import dispatch_provider_playback
 
 # 演员头像 URL 绑定 actor_id，换头像后路径不变，不能标记 immutable 避免代理长期锁死旧图。
 ACTOR_AVATAR_CACHE_CONTROL = "public, max-age=86400"
@@ -155,37 +146,22 @@ async def play_strm_media(
     ):
         raise ApiError(404, "media_not_found", "媒体不存在")
 
-    library_handle = library_handle_for(media.library)
-    media_handle = media_handle_for(media)
-    try:
-        bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
-        if "proxy" not in bundle.playback_deliveries:
-            raise ApiError(
-                422,
-                "provider_playback_delivery_unsupported",
-                "媒体提供方不支持该播放方式",
-            )
-        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
-    except ProviderUnavailableError as exc:
-        raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-    except ProviderOperationError as exc:
-        raise provider_error(exc, include_details=False) from exc
-
     strm_path = (
         f"{STRM_MEDIA_ROUTE_PREFIX}/{media.id}/{signature}/"
         f"{quote(validated_display_name, safe='')}"
     )
     # 现有 local / 115 provider 均拒绝非空 resource_path，必须固定传 "" 与 delivery="proxy"。
-    context = PlaybackContext(
-        request=request,
-        resource_path="",
+    _, response = await dispatch_provider_playback(
+        library=media.library,
+        media=media,
         delivery="proxy",
-        url_for=lambda _path: strm_path,
+        build_context=lambda _delivery: PlaybackContext(
+            request=request,
+            resource_path="",
+            delivery="proxy",
+            url_for=lambda _path: strm_path,
+        ),
     )
-    try:
-        response = await storage.handle_playback(media=media_handle, context=context)
-    except ProviderOperationError as exc:
-        raise provider_error(exc, include_details=False) from exc
 
     return _apply_playback_header_fallbacks(
         response,

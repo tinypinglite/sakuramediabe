@@ -8,13 +8,13 @@
 from __future__ import annotations
 
 import os
-import uuid
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 from src.common.file_signatures import resolve_image_file_path
 from src.common.media_paths import image_pack_relative_path, media_image_root_path
+from src.common.utils import atomic_write_bytes
 
 
 def image_pack_path(relative_path: str) -> Path | None:
@@ -41,15 +41,7 @@ def read_image_bytes(relative_path: str) -> bytes:
 
 def write_image_file(relative_path: str, data: bytes) -> None:
     """写松散图片文件：先写临时文件再原子替换，避免半成品被读取。"""
-    target_path = resolve_image_file_path(relative_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f"{target_path.name}.tmp-{uuid.uuid4().hex}")
-    try:
-        tmp_path.write_bytes(data)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(resolve_image_file_path(relative_path), data)
 
 
 def delete_image_file(relative_path: str) -> None:

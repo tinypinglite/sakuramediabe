@@ -147,21 +147,23 @@ def _bootstrap_movie_similarity_index(scheduler: BaseScheduler) -> None:
     )
 
 
-def build_scheduler(
+def _build_scheduler_with_crons(
     scheduler_cls: type[BaseScheduler] = BlockingScheduler,
-) -> BaseScheduler:
+) -> tuple[BaseScheduler, list[str]]:
     timezone = get_runtime_timezone()
     scheduler = scheduler_cls(
         executors={"default": ThreadPoolExecutor(4)},
         job_defaults={"coalesce": True, "max_instances": 1},
         timezone=timezone,
     )
+    cron_parts: list[str] = []
     for job_def in JOB_REGISTRY:
         if job_def.manual_only or job_disabled_reason(job_def.task_key):
             continue
         try:
             cron_expr = resolve_job_cron_expr(job_def)
             trigger = CronTrigger.from_crontab(cron_expr, timezone=timezone)
+            cron_setting = get_job_cron_setting(job_def)
         except (ValueError, TypeError, RuntimeError) as exc:
             # 单个任务 cron 配置非法只跳过该任务并记录错误，不阻断单进程 API 启动。
             logger.error(
@@ -177,6 +179,7 @@ def build_scheduler(
             id=job_def.task_key,
             replace_existing=True,
         )
+        cron_parts.append(f"{cron_setting}={cron_expr}")
     if telemetry_service.is_enabled():
         scheduler.add_job(
             telemetry_service.report,
@@ -187,6 +190,13 @@ def build_scheduler(
             misfire_grace_time=None,
             replace_existing=True,
         )
+    return scheduler, cron_parts
+
+
+def build_scheduler(
+    scheduler_cls: type[BaseScheduler] = BlockingScheduler,
+) -> BaseScheduler:
+    scheduler, _ = _build_scheduler_with_crons(scheduler_cls=scheduler_cls)
     return scheduler
 
 
@@ -195,20 +205,11 @@ def prepare_scheduler_runtime(
 ) -> tuple[BaseScheduler, TaskWorker]:
     # 先装配调度器（此时尚未 start），再启动 worker 同步回收历史 running 行，
     # 既避免装配异常泄漏存活 worker 线程，也确保引导任务触发前残留锁已释放。
-    scheduler = build_scheduler(scheduler_cls=scheduler_cls)
+    scheduler, cron_parts = _build_scheduler_with_crons(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
     worker = TaskWorker()
     worker.start()
-    cron_parts: list[str] = []
-    for job_def in JOB_REGISTRY:
-        if job_def.manual_only:
-            continue
-        try:
-            cron_expr = resolve_job_cron_expr(job_def)
-        except RuntimeError:
-            cron_expr = "<invalid>"
-        cron_parts.append(f"{get_job_cron_setting(job_def)}={cron_expr}")
     logger.info(
         "Starting scheduler runtime_timezone={} {}",
         get_runtime_timezone_name(),

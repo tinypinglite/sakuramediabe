@@ -10,7 +10,7 @@ from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
 from src.common.movie_numbers import movie_number_lookup_values
 from src.common.utils import backoff_delay, safe_int
 from src.i18n import translate
-from src.model import DownloadTask, Image, Media, Movie, MovieSeries
+from src.model import DownloadTask, Image, Media, MediaThumbnail, Movie, MovieSeries
 
 __all__ = [
     "active_download_task_exists_expression",
@@ -21,6 +21,7 @@ __all__ = [
     "emit_progress",
     "ensure_unique_name",
     "find_movie_by_number",
+    "load_valid_thumbnails_by_ids",
     "media_exists_expression",
     "paginate",
     "playable_exists_expression",
@@ -30,6 +31,7 @@ __all__ = [
     "resolve_sort_expression",
     "safe_int",
     "unfinished_import_download_task_exists_expression",
+    "valid_thumbnail_query",
     "validate_page",
     "with_movie_card_relations",
 ]
@@ -299,4 +301,27 @@ def ensure_unique_name(
         query = query.where(model_class.id != exclude_id)
     if query.exists():
         raise ApiError(409, error_code, error_message, {"name": name})
+
+
+def valid_thumbnail_query():
+    """返回预载 Image / Media / Movie 且过滤黑名单与失效媒体的缩略图查询。"""
+    return (
+        MediaThumbnail.select(MediaThumbnail, Image, Media, Movie)
+        .join(Image)
+        .switch(MediaThumbnail)
+        .join(Media)
+        .join(Movie, JOIN.INNER, on=(Media.movie == Movie.movie_number))
+        .where(Media.valid == True, Movie.is_blacklisted == False)
+    )
+
+
+def load_valid_thumbnails_by_ids(
+    thumbnail_ids: Sequence[int],
+) -> dict[int, MediaThumbnail]:
+    """按 ID 批量加载有效媒体且未拉黑影片的缩略图（预载 Image / Media / Movie）。"""
+    if not thumbnail_ids:
+        return {}
+    unique_ids = [int(item) for item in dict.fromkeys(thumbnail_ids)]
+    rows = valid_thumbnail_query().where(MediaThumbnail.id.in_(unique_ids))
+    return {int(row.id): row for row in rows}
 

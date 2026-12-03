@@ -487,14 +487,14 @@ def test_strm_sync_incremental_diffing_cleanup_safety_and_failure_isolation(
     # 触发 INC-001 重新写入（改 base_url）并在写入 INC-001 时注入 IOError
     cfg.base_url = "https://broken-once.example.com"
     cfg.save(only=[StrmExportSettings.base_url])
-    real_write = strm_export_sync_service._atomic_write_bytes
+    real_write = strm_export_sync_service.atomic_write_bytes
 
     def failing_write(target_path: Path, data: bytes, *, sync: bool = False):
         if target_path.name == "INC-001.strm":
             raise OSError("simulated disk error")
         return real_write(target_path, data, sync=sync)
 
-    monkeypatch.setattr(strm_export_sync_service, "_atomic_write_bytes", failing_write)
+    monkeypatch.setattr(strm_export_sync_service, "atomic_write_bytes", failing_write)
     sixth = strm_export_sync_service.run()
     assert sixth == {
         "total": 2,
@@ -514,7 +514,7 @@ def test_strm_sync_incremental_diffing_cleanup_safety_and_failure_isolation(
     assert f"{lib_a.id}:{movie_c.id}" in manifest["entries"]
 
     # 7) 媒体失效后，关联已登记文件被清理且空目录回收
-    monkeypatch.setattr(strm_export_sync_service, "_atomic_write_bytes", real_write)
+    monkeypatch.setattr(strm_export_sync_service, "atomic_write_bytes", real_write)
     media_a.valid = False
     media_a.save(only=[Media.valid])
     seventh = strm_export_sync_service.run()

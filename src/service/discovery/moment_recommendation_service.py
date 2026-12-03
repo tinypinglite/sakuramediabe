@@ -38,7 +38,12 @@ from src.service.discovery.qdrant_thumbnail_store import (
     QdrantThumbnailStore,
     get_qdrant_thumbnail_store,
 )
-from src.service.helpers import emit_progress, validate_page
+from src.service.helpers import (
+    emit_progress,
+    load_valid_thumbnails_by_ids,
+    valid_thumbnail_query,
+    validate_page,
+)
 
 MOMENT_RECOMMENDATION_LIMIT = 300
 MOMENT_RECOMMENDATION_SEED_LIMIT = 30
@@ -94,27 +99,6 @@ def _safe_ratio(offset_seconds: int, duration_seconds: int | None) -> float | No
     if duration <= 0:
         return None
     return max(0.0, min(1.0, float(offset_seconds) / float(duration)))
-
-
-def _thumbnail_query():
-    return (
-        MediaThumbnail.select(MediaThumbnail, Image, Media, Movie)
-        .join(Image)
-        .switch(MediaThumbnail)
-        .join(Media)
-        .join(Movie, on=(Media.movie == Movie.movie_number))
-        .where(Movie.is_blacklisted == False)
-    )
-
-
-def _get_thumbnails_by_ids(thumbnail_ids: Sequence[int]) -> dict[int, MediaThumbnail]:
-    if not thumbnail_ids:
-        return {}
-    unique_ids = [int(item) for item in dict.fromkeys(thumbnail_ids)]
-    rows = _thumbnail_query().where(
-        MediaThumbnail.id.in_(unique_ids), Media.valid == True
-    )
-    return {int(row.id): row for row in rows}
 
 
 def _load_seeds(limit: int = MOMENT_RECOMMENDATION_SEED_LIMIT) -> list[_MomentSeed]:
@@ -214,7 +198,9 @@ def _collect_visual_candidates(
                 exc,
             )
             continue
-        thumbnails_by_id = _get_thumbnails_by_ids([hit.thumbnail_id for hit in hits])
+        thumbnails_by_id = load_valid_thumbnails_by_ids(
+            [hit.thumbnail_id for hit in hits]
+        )
         for hit in hits:
             if hit.thumbnail_id == seed.thumbnail.id:
                 continue
@@ -257,8 +243,8 @@ def _load_thumbnails_by_movie_ids(
     if not unique_ids:
         return {}
     rows = (
-        _thumbnail_query()
-        .where(Movie.id.in_(unique_ids), Media.valid == True)
+        valid_thumbnail_query()
+        .where(Movie.id.in_(unique_ids))
         .order_by(Media.id.asc(), MediaThumbnail.offset.asc(), MediaThumbnail.id.asc())
     )
     grouped: dict[int, dict[int, list[MediaThumbnail]]] = {}
@@ -575,7 +561,7 @@ def list_items(
             generated_at=generated_row.generated_at if generated_row is not None else None,
         )
 
-    thumbnail_by_id = _get_thumbnails_by_ids([row.thumbnail_id for row in rows])
+    thumbnail_by_id = load_valid_thumbnails_by_ids([row.thumbnail_id for row in rows])
     movies_by_id = load_movie_cards_by_ids([row.movie_id for row in rows])
 
     items: list[MomentRecommendationItemResource] = []

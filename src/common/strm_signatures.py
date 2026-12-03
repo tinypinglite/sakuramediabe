@@ -7,6 +7,7 @@ import hmac
 from urllib.parse import quote
 
 from src.common.errors import ApiError
+from src.common.utils import is_safe_file_name
 
 STRM_MEDIA_ROUTE_PREFIX = "/strm/media"
 STRM_ACTOR_ROUTE_PREFIX = "/strm/actors"
@@ -33,11 +34,7 @@ def _verify(secret: str, payload: str, signature: str) -> None:
 def validate_strm_display_name(display_name: str) -> str:
     """校验 STRM 路径末尾展示名：非空、单路径段、不含控制字符或路径分隔符。"""
     normalized = (display_name or "").strip()
-    if (
-        not normalized
-        or normalized in {".", ".."}
-        or any(char in normalized for char in ("/", "\\", "\x00", "\r", "\n"))
-    ):
+    if not is_safe_file_name(normalized):
         raise ApiError(400, "file_path_invalid", "文件路径非法")
     return normalized
 

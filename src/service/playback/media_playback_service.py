@@ -30,6 +30,7 @@ from src.schema.catalog.movies import (
     MovieMergePlaybackCandidateResource,
 )
 from src.service.playback.provider_helpers import (
+    dispatch_provider_playback,
     library_handle_for,
     media_handle_for,
     provider_error,
@@ -246,35 +247,19 @@ async def play_media(
     library = media.library
     if library is None:
         raise ApiError(404, "media_library_not_found", "媒体库不存在")
-    library_handle = library_handle_for(library)
-    media_handle = media_handle_for(media)
-    try:
-        bundle = MEDIA_PROVIDER_REGISTRY.require(library_handle.provider_key)
-        effective_delivery: PlaybackDelivery = delivery or bundle.playback_deliveries[0]
-        if effective_delivery not in bundle.playback_deliveries:
-            raise ApiError(
-                422,
-                "provider_playback_delivery_unsupported",
-                "媒体提供方不支持该播放方式",
-            )
-        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
-    except ProviderUnavailableError as exc:
-        raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
-    except ProviderOperationError as exc:
-        raise provider_error(exc, include_details=False) from exc
-
-    context = PlaybackContext(
-        request=request,
-        resource_path=normalized_path,
-        delivery=effective_delivery,
-        url_for=lambda path: build_signed_media_url(
-            media.id, path, delivery=effective_delivery
+    effective_delivery, response = await dispatch_provider_playback(
+        library=library,
+        media=media,
+        delivery=delivery,
+        build_context=lambda resolved_delivery: PlaybackContext(
+            request=request,
+            resource_path=normalized_path,
+            delivery=resolved_delivery,
+            url_for=lambda path: build_signed_media_url(
+                media.id, path, delivery=resolved_delivery
+            ),
         ),
     )
-    try:
-        response = await storage.handle_playback(media=media_handle, context=context)
-    except ProviderOperationError as exc:
-        raise provider_error(exc, include_details=False) from exc
     if playback_attempt_id is not None and not normalized_path:
         _PLAYBACK_MODE_RESULTS.record(
             attempt_id=playback_attempt_id,

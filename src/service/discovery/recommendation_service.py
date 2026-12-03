@@ -6,7 +6,6 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
 
 from loguru import logger
 from peewee import fn
@@ -14,8 +13,7 @@ from peewee import fn
 from src.common.errors import ApiError
 from src.config.optional_services import movie_similarity_enabled
 from src.model import Movie, MovieActor, MovieTag
-from src.schema.catalog.movies import MovieListItemResource
-from src.service.catalog.movie_query_service import attach_movie_list_media
+from src.service.catalog.movie_query_service import load_movie_cards_by_ids
 from src.service.discovery.qdrant_movie_similarity_store import (
     MovieSimilarityIndexError,
     MovieSimilarityIndexNotReadyError,
@@ -27,7 +25,6 @@ from src.service.discovery.qdrant_movie_similarity_store import (
 from src.service.helpers import (
     emit_progress,
     find_movie_by_number,
-    with_movie_card_relations,
 )
 
 SIM_WEIGHT_ACTOR = 0.6
@@ -36,15 +33,6 @@ SIM_TOP_N = 50
 INDEX_BATCH_SIZE = 1000
 # 每轮取多少部影片的特征；分段读取避免全量结果集常驻内存，也不需要长事务。
 FEATURE_PAGE_SIZE = 2000
-
-
-@dataclass(frozen=True, slots=True)
-class SimilarMovieItem:
-    """承载相似影片的中间结果，供 schema 层组装响应。"""
-
-    movie: Movie
-    can_play: bool
-    similarity_score: float
 
 
 def _load_feature_document_frequencies(link_model, feature_field) -> dict[int, int]:
@@ -299,12 +287,14 @@ def search_similar_movies(
     return resolved_store.search_many(source_movie_ids, limit=limit)
 
 
-def list_similar(
+def list_similar_resources(
     movie_number: str,
     limit: int = 20,
     *,
     store: QdrantMovieSimilarityStore | None = None,
-) -> list[SimilarMovieItem]:
+):
+    from src.schema.catalog.movies import SimilarMovieListItemResource
+
     source_movie = find_movie_by_number(movie_number)
     if source_movie is None:
         raise ApiError(
@@ -342,49 +332,12 @@ def list_similar(
 
     target_ids = [hit.movie_id for hit in hits]
     score_by_target_id = {hit.movie_id: hit.score for hit in hits}
-    movie_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-    movies_by_id = {
-        movie.id: movie
-        for movie in movie_query.where(
-            Movie.id.in_(target_ids), Movie.is_blacklisted == False
+    cards_by_id = load_movie_cards_by_ids(target_ids, exclude_blacklisted=True)
+    return [
+        SimilarMovieListItemResource(
+            **cards_by_id[target_id].model_dump(),
+            similarity_score=score_by_target_id[target_id],
         )
-    }
-    attach_movie_list_media(list(movies_by_id.values()))
-
-    items: list[SimilarMovieItem] = []
-    for target_id in target_ids:
-        movie = movies_by_id.get(target_id)
-        if movie is None:
-            continue
-        items.append(
-            SimilarMovieItem(
-                movie=movie,
-                can_play=bool(movie.can_play),
-                similarity_score=score_by_target_id[target_id],
-            )
-        )
-    return items
-
-
-def list_similar_resources(
-    movie_number: str,
-    limit: int = 20,
-    *,
-    store: QdrantMovieSimilarityStore | None = None,
-):
-    from src.schema.catalog.movies import SimilarMovieListItemResource
-
-    items = list_similar(movie_number=movie_number, limit=limit, store=store)
-    resources: list[SimilarMovieListItemResource] = []
-    for item in items:
-        base_resource = MovieListItemResource.from_attributes_model(item.movie)
-        base_resource.can_play = item.can_play
-        resources.append(
-            SimilarMovieListItemResource.model_validate(
-                {
-                    **base_resource.model_dump(),
-                    "similarity_score": item.similarity_score,
-                }
-            )
-        )
-    return resources
+        for target_id in target_ids
+        if target_id in cards_by_id
+    ]

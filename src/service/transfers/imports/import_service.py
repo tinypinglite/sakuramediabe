@@ -37,6 +37,7 @@ from src.common.movie_numbers import (
     parse_movie_number_from_text,
     subtitle_matches_movie_number,
 )
+from src.common.utils import is_safe_file_name
 from src.metadata.errors import MetadataProviderError
 from src.model import (
     DownloadSubmissionRecord,
@@ -210,13 +211,8 @@ def validate_import_source(
 def _validate_import_file(source: object) -> None:
     if not isinstance(source, ImportFile):
         raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效文件")
-    name = source.name
     # 文件名会拼进 ImportPlacement，防路径穿越。
-    if (
-        not name.strip()
-        or name in {".", ".."}
-        or any(marker in name for marker in ("/", "\\", "\x00"))
-    ):
+    if not is_safe_file_name(source.name):
         raise ApiError(502, "provider_invalid_response", "媒体提供方返回了不安全文件名")
     if (
         isinstance(source.size_bytes, bool)

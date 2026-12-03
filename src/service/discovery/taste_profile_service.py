@@ -14,14 +14,11 @@ from src.common.runtime_time import utc_now_for_db
 from src.model import (
     PLAYLIST_KIND_CUSTOM,
     PLAYLIST_KIND_FAVORITES,
-    PLAYLIST_KIND_RECENTLY_PLAYED,
     Actor,
     MediaPoint,
     MomentCollectionItem,
     Movie,
     MovieActor,
-    Playlist,
-    PlaylistMovie,
 )
 from src.schema.catalog.actors import ActorResource
 from src.schema.discovery import (
@@ -32,6 +29,7 @@ from src.schema.discovery import (
 from src.service.catalog import actor_service
 from src.service.discovery._taste_signals import (
     TASTE_TAG_EXCLUDE_NAMES,
+    load_playlist_movie_rows,
     rank_seed_tags,
 )
 
@@ -73,27 +71,9 @@ def _add_moment_weights(weights: dict[int, float]) -> None:
 
 def _movie_weights() -> dict[int, float]:
     weights: dict[int, float] = defaultdict(float)
-    rows = (
-        PlaylistMovie.select(
-            PlaylistMovie.movie, Playlist.kind, Playlist.owner_plugin_id
-        )
-        .join(Playlist, JOIN.INNER, on=(PlaylistMovie.playlist == Playlist.id))
-        .switch(PlaylistMovie)
-        .join(Movie, JOIN.INNER, on=(PlaylistMovie.movie == Movie.id))
-        .where(
-            Playlist.kind.in_(
-                [
-                    PLAYLIST_KIND_RECENTLY_PLAYED,
-                    PLAYLIST_KIND_CUSTOM,
-                    PLAYLIST_KIND_FAVORITES,
-                ]
-            ),
-            Movie.is_blacklisted == False,
-            Movie.is_collection == False,
-        )
-        .tuples()
-    )
-    for movie_id, kind, owner_plugin_id in rows:
+    for movie_id, kind, owner_plugin_id, _updated_at, _is_col, _is_blk in (
+        load_playlist_movie_rows(eligible_only=True)
+    ):
         if kind == PLAYLIST_KIND_CUSTOM:
             if owner_plugin_id is not None:
                 continue

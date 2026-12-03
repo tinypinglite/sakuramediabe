@@ -12,6 +12,7 @@ from peewee import DatabaseError
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
+from src.common.utils import is_safe_file_name
 from src.config.config import settings
 from src.model import BackgroundTaskRun, Media, MediaLibrary, get_database
 from src.plugins.operation_lock import plugin_operation_lock
@@ -112,17 +113,8 @@ def _validated_request(
     return medias, source_library, target_library
 
 
-def _is_safe_file_name(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and value not in {".", ".."}
-        and not any(marker in value for marker in ("/", "\\", "\x00"))
-    )
-
-
 def _placement_for(media: Media) -> str:
-    if not _is_safe_file_name(media.file_name):
+    if not is_safe_file_name(media.file_name):
         raise RuntimeError("media_transfer_source_file_name_invalid")
     if media.movie_number is not None:
         return f"jav/{media.movie_number}/{media.file_name}"
@@ -185,7 +177,7 @@ def _validate_staged(
         raise RuntimeError("media_transfer_provider_missing_storage_ref")
     if not isinstance(staged.receipt, dict) or not staged.receipt:
         raise RuntimeError("media_transfer_provider_missing_receipt")
-    if not _is_safe_file_name(staged.file_name) or staged.file_name != expected_file_name:
+    if not is_safe_file_name(staged.file_name) or staged.file_name != expected_file_name:
         raise RuntimeError("media_transfer_provider_invalid_file_name")
     if staged.size_bytes != source_size_bytes:
         raise RuntimeError("media_transfer_provider_invalid_size")

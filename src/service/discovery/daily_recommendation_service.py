@@ -638,13 +638,13 @@ def _score_movies(
     progress_stride = max(1, len(movies) // 10)
 
     for index, movie in enumerate(movies, start=1):
-        tag_affinity = _normalize(tag_scores.get(movie.id, 0.0))
-        context_affinity = _normalize(context_scores.get(movie.id, 0.0))
-        actor_affinity = _normalize(actor_scores.get(movie.id, 0.0))
-        similarity = _normalize(similarity_scores.get(movie.id, 0.0))
-        heat = _normalize(heat_scores.get(movie.id, 0.0))
-        ranking = _normalize(ranking_scores.get(movie.id, 0.0))
-        freshness = _normalize(freshness_scores.get(movie.id, 0.0))
+        tag_affinity = tag_scores.get(movie.id, 0.0)
+        context_affinity = context_scores.get(movie.id, 0.0)
+        actor_affinity = actor_scores.get(movie.id, 0.0)
+        similarity = similarity_scores.get(movie.id, 0.0)
+        heat = heat_scores.get(movie.id, 0.0)
+        ranking = ranking_scores.get(movie.id, 0.0)
+        freshness = freshness_scores.get(movie.id, 0.0)
 
         if has_interest_signal:
             base_score = (
@@ -701,13 +701,13 @@ def _score_movies(
         watched_multiplier, rating_multiplier, fatigue_multiplier = multipliers
 
         signal_scores = {
-            "tag_affinity": _normalize(tag_scores.get(movie.id, 0.0)),
-            "context_affinity": _normalize(context_scores.get(movie.id, 0.0)),
-            "actor_affinity": _normalize(actor_scores.get(movie.id, 0.0)),
-            "similarity": _normalize(similarity_scores.get(movie.id, 0.0)),
-            "heat": _normalize(heat_scores.get(movie.id, 0.0)),
-            "ranking": _normalize(ranking_scores.get(movie.id, 0.0)),
-            "freshness": _normalize(freshness_scores.get(movie.id, 0.0)),
+            "tag_affinity": tag_scores.get(movie.id, 0.0),
+            "context_affinity": context_scores.get(movie.id, 0.0),
+            "actor_affinity": actor_scores.get(movie.id, 0.0),
+            "similarity": similarity_scores.get(movie.id, 0.0),
+            "heat": heat_scores.get(movie.id, 0.0),
+            "ranking": ranking_scores.get(movie.id, 0.0),
+            "freshness": freshness_scores.get(movie.id, 0.0),
             "watched_multiplier": watched_multiplier,
             "rating_multiplier": rating_multiplier,
             "fatigue_multiplier": fatigue_multiplier,

@@ -167,20 +167,8 @@ def validate_library_ids(
     *,
     ignore_missing_ids: set[int] | None = None,
 ) -> list[int]:
-    """校验导出媒体库 ID 列表为正整数、保序去重且全部存在。"""
-    normalized: list[int] = []
-    seen: set[int] = set()
-    for item in library_ids:
-        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
-            raise ApiError(
-                422,
-                "strm_export_invalid_library_ids",
-                translate("errors.strm_export_invalid_library_ids"),
-                {"library_ids": library_ids},
-            )
-        if item not in seen:
-            seen.add(item)
-            normalized.append(item)
+    """校验导出媒体库 ID 列表全部存在并保序去重（正整数与类型校验已在 Schema 边界完成）。"""
+    normalized = list(dict.fromkeys(library_ids))
     ids_to_check = (
         [item for item in normalized if item not in ignore_missing_ids]
         if ignore_missing_ids
