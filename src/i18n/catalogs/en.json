@@ -445,5 +445,19 @@
   "discovery.roam.shelf.blind_box.title": "Surprise blind box",
   "discovery.roam.shelf.blind_box.subtitle": "Step outside your usual taste with random catalog picks",
   "discovery.roam.shelf.visual_crossover.title": "Visual vibe crossover",
-  "discovery.roam.shelf.visual_crossover.subtitle": "Cross-actress picks matching the visual atmosphere you like"
+  "discovery.roam.shelf.visual_crossover.subtitle": "Cross-actress picks matching the visual atmosphere you like",
+  "errors.strm_export_disabled": "STRM export is not enabled",
+  "errors.strm_signature_invalid": "Invalid STRM signature",
+  "errors.actor_image_not_found": "Actor profile image not found",
+  "errors.strm_export_root_required": "Export root path is required when STRM export is enabled",
+  "errors.strm_export_base_url_required": "Base URL is required when STRM export is enabled",
+  "errors.strm_export_invalid_root_path": "Export root path must be a valid absolute path and cannot be the root directory",
+  "errors.strm_export_root_overlaps_managed_path": "Export root path must not overlap with managed asset or media library directories",
+  "errors.strm_export_invalid_base_url": "Base URL must be a valid HTTP or HTTPS URL without query parameters or fragments",
+  "errors.strm_export_library_not_found": "Specified media library was not found",
+  "errors.strm_export_invalid_library_ids": "Library IDs must all be positive integers",
+  "tasks.strm_export_sync.name": "STRM export sync",
+  "tasks.strm_export_sync.progress.starting": "STRM export sync · Scanning movies to export",
+  "tasks.strm_export_sync.progress.running": "STRM export sync · Processed {current}/{total} · Created {created} · Updated {updated} · Unchanged {unchanged} · Removed {removed} · Failed {failed}",
+  "tasks.strm_export_sync.progress.completed": "STRM export sync completed · Total {total} · Created {created} · Updated {updated} · Unchanged {unchanged} · Removed {removed} · Failed {failed}"
 }

@@ -20,6 +20,10 @@ _SUBMODULES = frozenset(
         "operation_locks",
         "provider_helpers",
         "search_filters",
+        "strm_export_nfo",
+        "strm_export_settings_service",
+        "strm_export_sync_service",
+        "strm_playback_service",
     }
 )
 
@@ -37,6 +41,10 @@ __all__ = [
     "media_tag_service",
     "media_thumbnail_service",
     "media_thumbnail_storage",
+    "strm_export_nfo",
+    "strm_export_settings_service",
+    "strm_export_sync_service",
+    "strm_playback_service",
 ]
 
 

@@ -49,6 +49,7 @@ from src.model import (
     RankingItem,
     RatingDimension,
     SchemaMigration,
+    StrmExportSettings,
     Subtitle,
     SystemNotification,
     Tag,
@@ -110,6 +111,7 @@ ALL_MODELS = [
     DownloadTask,
     DownloadSubmissionRecord,
     DownloadResourceBlacklist,
+    StrmExportSettings,
     ViewHistory,
 ]
 
@@ -119,11 +121,15 @@ def create_tables():
     fresh_install = "movie" not in database.get_tables()
     # 新版只以当前 Peewee 模型为准，不再尝试修复旧库结构或迁移历史字段。
     database.create_tables(ALL_MODELS, safe=True)
+    from src.service.playback.strm_export_settings_service import (
+        seed_default_strm_export_settings,
+    )
     from src.service.transfers.downloads.selection_policy_service import (
         seed_default_selection_policy,
     )
 
     seed_default_selection_policy(database, fresh_install=fresh_install)
+    seed_default_strm_export_settings(database)
     return database
 
 

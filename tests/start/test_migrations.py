@@ -1013,3 +1013,25 @@ def test_discovery_exposure_and_creator_indexes_migration_is_idempotent(clean_db
     } <= exposure_indexes
     movie_indexes = {index.name for index in clean_db.get_indexes("movie")}
     assert {"movie_director_name", "movie_maker_name"} <= movie_indexes
+
+
+def test_strm_export_settings_migration_seeds_singleton_idempotently(clean_db):
+    from src.model import StrmExportSettings
+
+    migration = _load_migration_module("20261204_02_add_strm_export_settings")
+    migration.migrate(clean_db)
+    clean_db.bind([StrmExportSettings], bind_refs=False, bind_backrefs=False)
+
+    first_row = StrmExportSettings.get_by_id(1)
+    assert first_row.enabled is False
+    assert first_row.export_root_path == ""
+    assert first_row.base_url == ""
+    assert first_row.library_ids == []
+    assert first_row.export_extrafanart is False
+    assert len(first_row.signing_secret) >= 32
+    assert first_row.secret_rotated_at is None
+
+    # 幂等重跑不得覆盖已生成的 signing_secret 或配置值。
+    first_secret = first_row.signing_secret
+    migration.migrate(clean_db)
+    assert StrmExportSettings.get_by_id(1).signing_secret == first_secret

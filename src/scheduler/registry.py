@@ -42,6 +42,7 @@ from src.service.playback import (
     media_maintenance_service,
     media_tag_service,
     media_thumbnail_service,
+    strm_export_sync_service,
 )
 from src.service.system import activity_cleanup_service
 from src.service.system.plugin_test_service import PluginTestService
@@ -343,6 +344,16 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="执行一次活动中心记录清理（任务运行 / 已读通知）",
         cron_setting="activity_cleanup_cron",
         handler=lambda _reporter, _params: activity_cleanup_service.cleanup(),
+    ),
+    JobDefinition(
+        task_key=strm_export_sync_service.STRM_EXPORT_SYNC_TASK_KEY,
+        log_name="strm-export-sync",
+        cli_name="sync-strm-export",
+        cli_help="执行一次 STRM 导出增量同步",
+        cron_setting="strm_export_sync_cron",
+        handler=lambda reporter, _params: strm_export_sync_service.run(
+            reporter=reporter,
+        ),
     ),
 ]
 

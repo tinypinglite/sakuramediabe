@@ -26,6 +26,10 @@ from .media_tags import (
     MediaTagResource,
     MediaTagUpsertRequest,
 )
+from .strm_export import (
+    StrmExportSettingsResource,
+    StrmExportSettingsUpdateRequest,
+)
 
 __all__ = [
     "MediaClipCreateRequest",
@@ -48,4 +52,6 @@ __all__ = [
     "MediaTagPreviewResponse",
     "MediaTagResource",
     "MediaTagUpsertRequest",
+    "StrmExportSettingsResource",
+    "StrmExportSettingsUpdateRequest",
 ]

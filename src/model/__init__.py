@@ -58,6 +58,7 @@ from .playback import (
     MediaTag,
     MediaThumbnail,
     MediaThumbnailArchive,
+    StrmExportSettings,
 )
 from .system import (
     ApiKey,
@@ -136,6 +137,7 @@ __all__ = [
     "RankingItem",
     "RatingDimension",
     "SchemaMigration",
+    "StrmExportSettings",
     "Subtitle",
     "SystemNotification",
     "Tag",

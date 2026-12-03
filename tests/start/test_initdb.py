@@ -23,6 +23,7 @@ from src.model import (
     MovieSeries,
     Playlist,
     SchemaMigration,
+    StrmExportSettings,
     SystemNotification,
     User,
     VideoCollection,
@@ -88,7 +89,8 @@ def test_create_tables_initializes_schema_defaults_indexes_and_constraints(clean
 
     for model in (
         User, MovieSeries, DailyRecommendationItem, DailyRecommendationExposure, Playlist,
-        BackgroundTaskRun, SchemaMigration, SystemNotification, DownloadSelectionPolicy,
+        BackgroundTaskRun, SchemaMigration, StrmExportSettings, SystemNotification,
+        DownloadSelectionPolicy,
         MediaTag, MediaMediaTag, VideoItem, VideoCollection, VideoCollectionItem,
         IndexerDownloadClient,
     ):
@@ -99,6 +101,13 @@ def test_create_tables_initializes_schema_defaults_indexes_and_constraints(clean
     policy = DownloadSelectionPolicy.get_by_id(1)
     assert policy.version == 1
     assert policy.rules["ranking"] == ["size_desc", "seeders_desc", "published_at_desc"]
+
+    strm_settings = StrmExportSettings.get_by_id(1)
+    assert strm_settings.enabled is False
+    assert strm_settings.library_ids == []
+    assert len(strm_settings.signing_secret) >= 32
+    with pytest.raises(IntegrityError):
+        StrmExportSettings.create(id=2)
 
     # Movie 字段主权 JSONB / BIGINT 服务端默认值、解耦 Media 与 provider-neutral 列
     movie_cols = {c.name: c for c in database.get_columns("movie")}

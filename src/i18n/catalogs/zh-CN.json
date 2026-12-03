@@ -212,5 +212,19 @@
   "discovery.roam.shelf.blind_box.title": "随机盲盒",
   "discovery.roam.shelf.blind_box.subtitle": "跳出惯性口味，从片库角落随机抽选",
   "discovery.roam.shelf.visual_crossover.title": "画面氛围跨界",
-  "discovery.roam.shelf.visual_crossover.subtitle": "根据你偏爱画面的视觉氛围，跨演员发掘相似风格"
+  "discovery.roam.shelf.visual_crossover.subtitle": "根据你偏爱画面的视觉氛围，跨演员发掘相似风格",
+  "errors.strm_export_disabled": "STRM 导出未启用",
+  "errors.strm_signature_invalid": "STRM 签名无效",
+  "errors.actor_image_not_found": "演员头像不存在",
+  "errors.strm_export_root_required": "启用 STRM 导出前必须配置导出根目录",
+  "errors.strm_export_base_url_required": "启用 STRM 导出前必须配置外部访问地址",
+  "errors.strm_export_invalid_root_path": "导出根目录必须是合法的绝对路径且不能为系统根目录",
+  "errors.strm_export_root_overlaps_managed_path": "导出根目录不能与系统资产目录或媒体库目录重叠",
+  "errors.strm_export_invalid_base_url": "外部访问地址必须是合法的 HTTP 或 HTTPS 地址且不含查询参数",
+  "errors.strm_export_library_not_found": "指定的媒体库不存在",
+  "errors.strm_export_invalid_library_ids": "媒体库 ID 列表必须全部为正整数",
+  "tasks.strm_export_sync.name": "STRM 导出同步",
+  "tasks.strm_export_sync.progress.starting": "STRM 导出同步 · 正在扫描待导出影片",
+  "tasks.strm_export_sync.progress.running": "STRM 导出同步 · 已处理 {current}/{total} · 新建 {created} · 更新 {updated} · 未变 {unchanged} · 移除 {removed} · 失败 {failed}",
+  "tasks.strm_export_sync.progress.completed": "STRM 导出同步完成 · 共 {total} 部 · 新建 {created} · 更新 {updated} · 未变 {unchanged} · 移除 {removed} · 失败 {failed}"
 }

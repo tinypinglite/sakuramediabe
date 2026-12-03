@@ -8,6 +8,7 @@ from .media import (
     MediaThumbnailArchive,
 )
 from .media_tags import MediaMediaTag, MediaTag
+from .strm_export import StrmExportSettings, generate_strm_signing_secret
 
 __all__ = [
     "Media",
@@ -19,4 +20,6 @@ __all__ = [
     "MediaTag",
     "MediaThumbnail",
     "MediaThumbnailArchive",
+    "StrmExportSettings",
+    "generate_strm_signing_secret",
 ]
