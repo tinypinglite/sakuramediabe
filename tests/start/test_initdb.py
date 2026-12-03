@@ -236,4 +236,4 @@ def test_init_system_playlists_creates_and_handles_legacy_and_collisions(test_db
     favorites = Playlist.get(Playlist.kind == PLAYLIST_KIND_FAVORITES)
     assert Playlist.get_by_id(user_playlist.id).name == "收藏"
     assert favorites.name == "收藏 2"
-    assert favorites.description == "手动收藏的影片列表"
+    assert favorites.description == "手动收藏的片单"

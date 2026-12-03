@@ -108,17 +108,17 @@ def _build_playlist_sort(sort: str | None):
 def _normalize_name(name: str) -> str:
     normalized = name.strip()
     if not normalized:
-        raise ApiError(422, "validation_error", "Playlist name cannot be empty")
+        raise ApiError(422, "validation_error", "List name cannot be empty")
     return normalized
 
 
 def _ensure_name_available(name: str, exclude_playlist_id: int | None = None) -> None:
-    """校验播放列表名唯一；更新时允许排除当前列表自己。"""
+    """校验片单名唯一；更新时允许排除当前片单自己。"""
     if name in RESERVED_NAMES:
         raise ApiError(
             409,
             "playlist_reserved_name",
-            "Playlist name is reserved",
+            "List name is reserved",
             {"name": name},
         )
     ensure_unique_name(
@@ -126,42 +126,42 @@ def _ensure_name_available(name: str, exclude_playlist_id: int | None = None) ->
         name,
         exclude_id=exclude_playlist_id,
         error_code="playlist_name_conflict",
-        error_message="Playlist name already exists",
+        error_message="List name already exists",
     )
 
 
 def _require_playlist(playlist_id: int) -> Playlist:
-    return require_by_id(Playlist, playlist_id, "playlist", error_message="Playlist not found")
+    return require_by_id(Playlist, playlist_id, "playlist", error_message="List not found")
 
 
 def _require_custom_playlist(playlist_id: int) -> Playlist:
-    """确保调用方操作的是自定义列表，而不是系统维护的列表。"""
+    """确保调用方操作的是自定义片单，而不是系统维护的片单。"""
     playlist = _require_playlist(playlist_id)
     if playlist.kind in SYSTEM_KINDS:
         raise ApiError(
             409,
             "playlist_managed_by_system",
-            "Playlist is managed by system",
+            "List is managed by the system",
             {"playlist_id": playlist.id},
         )
     return playlist
 
 
 def _require_member_mutable_playlist(playlist_id: int) -> Playlist:
-    """允许自定义列表和收藏增删影片；最近播放和智能列表不接受手工增删。"""
+    """允许自定义片单和收藏增删影片；最近播放和智能片单不接受手工增删。"""
     playlist = _require_playlist(playlist_id)
     if playlist.kind == PLAYLIST_KIND_SMART:
         raise ApiError(
             409,
             "smart_playlist_membership_read_only",
-            "智能列表的影片由筛选条件自动维护",
+            "智能片单的影片由筛选条件自动维护",
             {"playlist_id": playlist.id},
         )
     if playlist.kind not in MEMBER_MUTABLE_KINDS:
         raise ApiError(
             409,
             "playlist_managed_by_system",
-            "Playlist is managed by system",
+            "List is managed by the system",
             {"playlist_id": playlist.id},
         )
     return playlist
@@ -246,13 +246,13 @@ def create_playlist(payload: PlaylistCreateRequest) -> PlaylistResource:
         raise ApiError(
             422,
             "smart_playlist_filter_required",
-            "智能列表必须提供筛选条件",
+            "智能片单必须提供筛选条件",
         )
     if not is_smart and payload.filter is not None:
         raise ApiError(
             422,
             "smart_playlist_filter_not_supported",
-            "普通播放列表不支持筛选条件",
+            "普通片单不支持筛选条件",
         )
     if payload.filter is not None:
         # 分辨率档位是静态枚举，写入时就校验，避免坏值让列表读取整体 422。
@@ -302,13 +302,13 @@ def update_playlist(playlist_id: int, payload: PlaylistUpdateRequest) -> Playlis
             raise ApiError(
                 422,
                 "smart_playlist_filter_not_supported",
-                "普通播放列表不支持筛选条件",
+                "普通片单不支持筛选条件",
             )
         if payload.filter is None:
             raise ApiError(
                 422,
                 "smart_playlist_filter_required",
-                "智能列表必须提供筛选条件",
+                "智能片单必须提供筛选条件",
             )
         for resolution in payload.filter.resolutions:
             resolution_interval(resolution)
