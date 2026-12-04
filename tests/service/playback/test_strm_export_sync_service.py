@@ -699,3 +699,170 @@ def test_strm_sync_heals_restored_artwork_and_protects_swapped_directories(
     fifth = strm_export_sync_service.run()
     assert fifth["removed"] == 1
     assert outside_file.read_text(encoding="utf-8") == "must survive"
+
+
+def test_strm_sync_scheduled_skips_target_existence_and_unchanged_manifest_rewrite(
+    test_db, monkeypatch, tmp_path
+):
+    from src.config.config import Scheduler
+
+    assert Scheduler().strm_export_sync_cron == "0 6 * * *"
+
+    export_root, image_root, _cfg = _setup_export_env(
+        tmp_path, monkeypatch, export_extrafanart=True
+    )
+    library = MediaLibrary.create(name="SchedLib", provider_key="local", provider_config={})
+    rel_dir = _write_movie_pack(
+        image_root,
+        "SCH-001",
+        {
+            "cover.jpg": b"cover-bytes",
+            "plot-1.jpg": b"plot-1-bytes",
+        },
+    )
+    cover = Image.create(origin=f"{rel_dir}/cover.jpg")
+    plot1 = Image.create(origin=f"{rel_dir}/plot-1.jpg")
+    movie = Movie.create(
+        movie_number="SCH-001",
+        title="Scheduled Movie",
+        duration_minutes=100,
+        cover_image=cover,
+    )
+    MoviePlotImage.create(movie=movie, image=plot1)
+    Media.create(movie=movie, library=library, file_name="SCH-001.mp4")
+
+    first = strm_export_sync_service.run()
+    assert first["created"] == 1
+
+    movie_dir = export_root / "SchedLib" / "SCH-001"
+    assert (movie_dir / "poster.jpg").is_file()
+    assert (movie_dir / "extrafanart" / "fanart1.jpg").is_file()
+
+    # 无变更二次同步：不重写 state manifest，也不构建 protected_paths。
+    manifest_writes = 0
+    protected_collects = 0
+    real_save_manifest = strm_export_sync_service._save_state_manifest
+    real_collect_protected = strm_export_sync_service._collect_protected_paths
+
+    def spy_save_manifest(root: Path, entries: dict):
+        nonlocal manifest_writes
+        manifest_writes += 1
+        return real_save_manifest(root, entries)
+
+    def spy_collect_protected(root_resolved: Path, entries: dict):
+        nonlocal protected_collects
+        protected_collects += 1
+        return real_collect_protected(root_resolved, entries)
+
+    monkeypatch.setattr(strm_export_sync_service, "_save_state_manifest", spy_save_manifest)
+    monkeypatch.setattr(
+        strm_export_sync_service, "_collect_protected_paths", spy_collect_protected
+    )
+
+    scheduled_run = BackgroundTaskRun.create(
+        task_key="strm_export_sync",
+        task_name="STRM 导出同步",
+        trigger_type="scheduled",
+        state="running",
+    )
+    second = strm_export_sync_service.run(
+        reporter=TaskRunReporter(task_run_id=scheduled_run.id)
+    )
+    assert second == {
+        "total": 1,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 1,
+        "removed": 0,
+        "failed": 0,
+    }
+    assert manifest_writes == 0
+    assert protected_collects == 0
+
+    # 手工删除导出目录图片后，scheduled 信任清单跳过逐文件检查；DB 变更仍正常更新 NFO。
+    (movie_dir / "poster.jpg").unlink()
+    (movie_dir / "extrafanart" / "fanart1.jpg").unlink()
+    third = strm_export_sync_service.run(trigger_type="scheduled")
+    assert third["unchanged"] == 1
+    assert not (movie_dir / "poster.jpg").exists()
+    assert not (movie_dir / "extrafanart" / "fanart1.jpg").exists()
+    assert manifest_writes == 0
+
+    movie.duration_minutes = 120
+    movie.save(only=[Movie.duration_minutes])
+    fourth = strm_export_sync_service.run(trigger_type="scheduled")
+    assert fourth["updated"] == 1
+    assert "<runtime>120</runtime>" in (movie_dir / "movie.nfo").read_text(encoding="utf-8")
+    assert not (movie_dir / "poster.jpg").exists()
+    assert manifest_writes == 1
+
+    # 手动触发同步：检查目标盘存在性并自动自愈补写删失图片。
+    fifth = strm_export_sync_service.run(trigger_type="manual")
+    assert fifth["updated"] == 1
+    assert (movie_dir / "poster.jpg").read_bytes() == b"cover-bytes"
+    assert (movie_dir / "extrafanart" / "fanart1.jpg").read_bytes() == b"plot-1-bytes"
+    assert manifest_writes == 2
+
+
+def test_strm_sync_packed_assets_and_symlink_escape_safety(
+    test_db, monkeypatch, tmp_path
+):
+    export_root, image_root, _cfg = _setup_export_env(
+        tmp_path, monkeypatch, export_extrafanart=True
+    )
+    library = MediaLibrary.create(name="PackLib", provider_key="local", provider_config={})
+
+    rel_dir = _write_movie_pack(
+        image_root,
+        "PACK-001",
+        {
+            "cover.jpg": b"cover-v1",
+            "plot-1.jpg": b"plot-v1",
+        },
+    )
+    cover = Image.create(origin=f"{rel_dir}/cover.jpg")
+    plot1 = Image.create(origin=f"{rel_dir}/plot-1.jpg")
+    movie = Movie.create(movie_number="PACK-001", title="Packed Movie", cover_image=cover)
+    MoviePlotImage.create(movie=movie, image=plot1)
+    Media.create(movie=movie, library=library, file_name="PACK-001.mp4")
+
+    # 另一部影片含指向 image_root 外的软链：只能触发单部隔离失败，不得读出外部字节也不得阻断 PACK-001。
+    outside_secret = tmp_path / "secret.jpg"
+    outside_secret.write_bytes(b"outside-bytes")
+    esc_rel_dir = "movies/00/ESC-001"
+    (image_root / esc_rel_dir).mkdir(parents=True, exist_ok=True)
+    symlink_origin = f"{esc_rel_dir}/cover.jpg"
+    (image_root / symlink_origin).symlink_to(outside_secret)
+    escaped_cover = Image.create(origin=symlink_origin)
+    escaped_movie = Movie.create(
+        movie_number="ESC-001", title="Escaped Movie", cover_image=escaped_cover
+    )
+    escaped_media = Media.create(
+        movie=escaped_movie, library=library, file_name="ESC-001.mp4"
+    )
+
+    first = strm_export_sync_service.run()
+    assert first["created"] == 1
+    assert first["failed"] == 1
+    movie_dir = export_root / "PackLib" / "PACK-001"
+    assert (movie_dir / "poster.jpg").read_bytes() == b"cover-v1"
+    assert (movie_dir / "extrafanart" / "fanart1.jpg").read_bytes() == b"plot-v1"
+    assert not (export_root / "PackLib" / "ESC-001" / "poster.jpg").exists()
+
+    # 使越界影片媒体失效后，重新打包 assets.zip（大小/mtime 变化）无需存在松散图也能触发更新。
+    escaped_media.valid = False
+    escaped_media.save(only=[Media.valid])
+
+    _write_movie_pack(
+        image_root,
+        "PACK-001",
+        {
+            "cover.jpg": b"cover-v2-longer",
+            "plot-1.jpg": b"plot-v2-longer",
+        },
+    )
+    second = strm_export_sync_service.run(trigger_type="scheduled")
+    assert second["updated"] == 1
+    assert second["failed"] == 0
+    assert (movie_dir / "poster.jpg").read_bytes() == b"cover-v2-longer"
+    assert (movie_dir / "extrafanart" / "fanart1.jpg").read_bytes() == b"plot-v2-longer"

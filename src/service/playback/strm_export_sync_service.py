@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import uuid
 from collections import defaultdict
@@ -18,13 +19,16 @@ from typing import Any
 from loguru import logger
 
 from src.common.errors import ApiError
-from src.common.file_signatures import resolve_image_file_path
-from src.common.image_store import image_pack_path, read_image_bytes
+from src.common.image_store import read_image_bytes
 from src.common.media_formats import (
     SUPPORTED_VIDEO_EXTENSIONS,
     normalize_media_resolution,
 )
-from src.common.media_paths import normalize_asset_dir_name
+from src.common.media_paths import (
+    image_pack_relative_path,
+    media_image_root_path,
+    normalize_asset_dir_name,
+)
 from src.common.strm_signatures import build_strm_actor_url, build_strm_media_url
 from src.common.subtitle_paths import ensure_movie_subtitle_path
 from src.common.utils import atomic_write_bytes
@@ -432,6 +436,31 @@ def _preload_export_data(
     )
 
 
+def _safe_relative_parts(relative_path: str) -> tuple[str, ...] | None:
+    """校验纯相对 POSIX 路径段，拒绝空串、绝对路径、空字节及 `.` / `..`。"""
+    normalized = (relative_path or "").strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/") or "\x00" in normalized:
+        return None
+    parts = tuple(normalized.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def _resolve_subpath_under_resolved_root(
+    root_resolved: Path,
+    relative_path: str,
+) -> Path | None:
+    """基于已规范化的根目录解析安全子路径，避免对 root 重复执行 resolve()。"""
+    parts = _safe_relative_parts(relative_path)
+    if parts is None:
+        return None
+    candidate = root_resolved.joinpath(*parts).resolve(strict=False)
+    if candidate == root_resolved or not candidate.is_relative_to(root_resolved):
+        return None
+    return candidate
+
+
 def _resolve_valid_subtitles(
     movie: Movie,
     subtitles: Sequence[Subtitle],
@@ -447,11 +476,11 @@ def _resolve_valid_subtitles(
                 subtitle.file_path,
             )
             continue
-        if not absolute_path.is_file():
-            continue
         try:
             stat_result = absolute_path.stat()
         except OSError:
+            continue
+        if not stat.S_ISREG(stat_result.st_mode):
             continue
         resolved.append(
             _ResolvedSubtitle(
@@ -490,22 +519,97 @@ def _stat_fingerprint(
     return fingerprint
 
 
+def _scan_dir_entries(
+    *,
+    root_resolved: Path,
+    parent_parts: tuple[str, ...],
+    dir_cache: dict[tuple[str, ...], tuple[Path, dict[str, bool]] | None],
+) -> tuple[Path, dict[str, bool]] | None:
+    """按相对父目录缓存一次 scandir 文件名表，避免同目录多图重复 resolve/stat。"""
+    if parent_parts in dir_cache:
+        return dir_cache[parent_parts]
+    candidate = root_resolved.joinpath(*parent_parts) if parent_parts else root_resolved
+    resolved_parent = candidate.resolve(strict=False)
+    if resolved_parent != root_resolved and not resolved_parent.is_relative_to(
+        root_resolved
+    ):
+        dir_cache[parent_parts] = None
+        return None
+    entries: dict[str, bool] = {}
+    try:
+        with os.scandir(resolved_parent) as scanner:
+            for entry in scanner:
+                try:
+                    entries[entry.name] = entry.is_symlink()
+                except OSError:
+                    entries[entry.name] = True
+    except OSError:
+        entries = {}
+    result = (resolved_parent, entries)
+    dir_cache[parent_parts] = result
+    return result
+
+
+def _lookup_image_file_fingerprint(
+    *,
+    root_resolved: Path,
+    relative_parts: tuple[str, ...],
+    dir_cache: dict[tuple[str, ...], tuple[Path, dict[str, bool]] | None],
+    stat_cache: dict[Path, tuple[bool, int, int]],
+    enforce_symlink_boundary: bool,
+) -> list[Any] | None:
+    scanned = _scan_dir_entries(
+        root_resolved=root_resolved,
+        parent_parts=relative_parts[:-1],
+        dir_cache=dir_cache,
+    )
+    if scanned is None:
+        return None if enforce_symlink_boundary else [False, 0, 0]
+    resolved_parent, entries = scanned
+    file_name = relative_parts[-1]
+    if file_name not in entries:
+        return [False, 0, 0]
+    file_path = resolved_parent / file_name
+    if enforce_symlink_boundary and entries[file_name]:
+        resolved_file = file_path.resolve(strict=False)
+        if not resolved_file.is_relative_to(root_resolved):
+            return None
+        return list(_stat_fingerprint(resolved_file, stat_cache))
+    return list(_stat_fingerprint(file_path, stat_cache))
+
+
 def _artwork_source_fingerprint(
     origin: str,
+    *,
+    image_root_resolved: Path,
+    dir_cache: dict[tuple[str, ...], tuple[Path, dict[str, bool]] | None],
     stat_cache: dict[Path, tuple[bool, int, int]],
 ) -> list[Any]:
-    pack_path = image_pack_path(origin)
-    pack_fp = (
-        list(_stat_fingerprint(pack_path, stat_cache))
-        if pack_path is not None
+    pack_relative = image_pack_relative_path(origin)
+    pack_fp: list[Any] | None = None
+    if pack_relative is not None:
+        pack_parts = _safe_relative_parts(pack_relative.as_posix())
+        if pack_parts is not None:
+            pack_fp = _lookup_image_file_fingerprint(
+                root_resolved=image_root_resolved,
+                relative_parts=pack_parts,
+                dir_cache=dir_cache,
+                stat_cache=stat_cache,
+                enforce_symlink_boundary=False,
+            )
+
+    loose_parts = _safe_relative_parts(origin)
+    loose_fp = (
+        _lookup_image_file_fingerprint(
+            root_resolved=image_root_resolved,
+            relative_parts=loose_parts,
+            dir_cache=dir_cache,
+            stat_cache=stat_cache,
+            enforce_symlink_boundary=True,
+        )
+        if loose_parts is not None
         else None
     )
-    try:
-        loose_path = resolve_image_file_path(origin)
-    except ApiError:
-        loose_fp = None
-    else:
-        loose_fp = list(_stat_fingerprint(loose_path, stat_cache))
     return [pack_fp, loose_fp]
 
 
@@ -519,6 +623,8 @@ def _build_export_plans(
     if not data.groups:
         return []
 
+    image_root_resolved = media_image_root_path().resolve()
+    dir_cache: dict[tuple[str, ...], tuple[Path, dict[str, bool]] | None] = {}
     stat_cache: dict[Path, tuple[bool, int, int]] = {}
     libraries_by_id: dict[int, MediaLibrary] = {}
     movies_per_library: dict[int, dict[int, Movie]] = defaultdict(dict)
@@ -643,7 +749,16 @@ def _build_export_plans(
         # 又避免长期缺图或开关 extrafanart 时无谓重解包。
         artwork_hash = _sha256_json(
             [
-                [rel, origin, _artwork_source_fingerprint(origin, stat_cache)]
+                [
+                    rel,
+                    origin,
+                    _artwork_source_fingerprint(
+                        origin,
+                        image_root_resolved=image_root_resolved,
+                        dir_cache=dir_cache,
+                        stat_cache=stat_cache,
+                    ),
+                ]
                 for rel, origin in artwork_items
             ]
         )
@@ -694,10 +809,11 @@ def _build_export_plans(
     return plans
 
 
-def _load_state_manifest(export_root: Path) -> dict[str, dict[str, Any]]:
+def _load_state_manifest(export_root: Path) -> tuple[dict[str, dict[str, Any]], bool]:
+    """读取导出状态清单，返回 (有效条目字典, 清单是否完整加载无需修复)。"""
     manifest_path = export_root / STATE_MANIFEST_FILENAME
     if not manifest_path.is_file():
-        return {}
+        return {}, False
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -706,17 +822,18 @@ def _load_state_manifest(export_root: Path) -> dict[str, dict[str, Any]]:
             manifest_path,
             exc,
         )
-        return {}
+        return {}, False
     if not isinstance(payload, dict) or payload.get("version") != STATE_MANIFEST_VERSION:
-        return {}
+        return {}, False
     entries = payload.get("entries")
     if not isinstance(entries, dict):
-        return {}
-    return {
+        return {}, False
+    parsed = {
         str(key): value
         for key, value in entries.items()
         if isinstance(value, dict) and isinstance(value.get("relative_dir"), str)
     }
+    return parsed, len(parsed) == len(entries)
 
 
 def _atomic_link_or_copy(source_path: Path, target_path: Path) -> None:
@@ -822,12 +939,15 @@ def _collect_protected_paths(
         relative_dir = entry.get("relative_dir")
         if not isinstance(relative_dir, str):
             continue
+        entry_dir = _resolve_subpath_under_resolved_root(
+            export_root_resolved, relative_dir
+        )
+        if entry_dir is None:
+            continue
         for rel_file in _entry_all_files(entry):
-            target = safe_relative_subpath(
-                export_root_resolved, f"{relative_dir}/{rel_file}"
-            )
-            if target is not None:
-                protected.add(target)
+            file_parts = _safe_relative_parts(rel_file)
+            if file_parts is not None:
+                protected.add(entry_dir.joinpath(*file_parts))
     return protected
 
 
@@ -884,10 +1004,10 @@ def _sync_single_plan(
     export_root_resolved: Path,
     plan: _MovieExportPlan,
     old_entry: dict[str, Any] | None,
+    verify_existing_files: bool,
 ) -> tuple[dict[str, Any], str, tuple[str, list[str]] | None]:
     """同步单部影片目录，返回 (新清单项, 'created'|'updated'|'unchanged', 待延迟清理旧目录信息)。"""
-    target_dir = safe_relative_subpath(export_root_resolved, plan.relative_dir)
-    if target_dir is None:
+    if _safe_relative_parts(plan.relative_dir) is None:
         raise ValueError(f"Invalid STRM target directory: {plan.relative_dir}")
 
     new_hashes = {
@@ -897,13 +1017,27 @@ def _sync_single_plan(
         "subtitle": plan.subtitle_hash,
     }
 
+    target_dir: Path | None = None
+
+    def get_target_dir() -> Path:
+        nonlocal target_dir
+        if target_dir is None:
+            resolved = _resolve_subpath_under_resolved_root(
+                export_root_resolved, plan.relative_dir
+            )
+            if resolved is None:
+                raise ValueError(f"Invalid STRM target directory: {plan.relative_dir}")
+            target_dir = resolved
+        return target_dir
+
     if old_entry is None or old_entry.get("relative_dir") != plan.relative_dir:
+        resolved_target_dir = get_target_dir()
         written_files: dict[str, list[str]] = {}
         for category in _CATEGORY_NAMES:
             written_files[category] = _write_category(
                 category=category,
                 plan=plan,
-                target_dir=target_dir,
+                target_dir=resolved_target_dir,
             )
         new_entry = {
             "relative_dir": plan.relative_dir,
@@ -924,31 +1058,48 @@ def _sync_single_plan(
             deferred_old_dir_cleanup,
         )
 
-    old_files_map = old_entry.get("files") if isinstance(old_entry.get("files"), dict) else {}
+    old_files_map = (
+        old_entry.get("files") if isinstance(old_entry.get("files"), dict) else {}
+    )
     resulting_files: dict[str, list[str]] = {}
     any_changed = False
     for category in _CATEGORY_NAMES:
         old_hash = old_entry.get(f"{category}_hash")
-        old_cat_files = [
-            item
-            for item in (old_files_map.get(category) or [])
-            if isinstance(item, str)
-        ]
-        all_exist = all((target_dir / rel_file).is_file() for rel_file in old_cat_files)
-        if old_hash == new_hashes[category] and all_exist:
+        raw_cat_files = old_files_map.get(category)
+        old_cat_files = (
+            list(raw_cat_files)
+            if isinstance(raw_cat_files, list)
+            and all(
+                isinstance(item, str) and _safe_relative_parts(item) is not None
+                for item in raw_cat_files
+            )
+            else None
+        )
+        if (
+            old_hash == new_hashes[category]
+            and old_cat_files is not None
+            and (
+                not verify_existing_files
+                or all(
+                    (get_target_dir() / rel_file).is_file()
+                    for rel_file in old_cat_files
+                )
+            )
+        ):
             resulting_files[category] = old_cat_files
             continue
 
         any_changed = True
+        resolved_target_dir = get_target_dir()
         written_cat_files = _write_category(
             category=category,
             plan=plan,
-            target_dir=target_dir,
+            target_dir=resolved_target_dir,
         )
         resulting_files[category] = written_cat_files
         obsolete_files = [
             rel_file
-            for rel_file in old_cat_files
+            for rel_file in (old_cat_files or ())
             if rel_file not in set(written_cat_files)
         ]
         if obsolete_files:
@@ -1034,7 +1185,9 @@ def run(
         export_root.mkdir(parents=True, exist_ok=True)
         export_root_resolved = export_root.resolve()
 
-        old_entries = _load_state_manifest(export_root)
+        old_entries, manifest_loaded_cleanly = _load_state_manifest(export_root)
+        # 定时任务信任状态清单跳过目标盘逐文件存在性扫描，仅在手动触发时对外部删失文件做自愈补写。
+        verify_existing_files = resolved_trigger != "scheduled"
         if reporter is not None:
             reporter.emit(
                 current=0,
@@ -1074,6 +1227,7 @@ def run(
                     export_root_resolved=export_root_resolved,
                     plan=plan,
                     old_entry=old_entry,
+                    verify_existing_files=verify_existing_files,
                 )
                 new_entries[plan.entry_key] = updated_entry
                 stats[outcome] += 1
@@ -1105,28 +1259,36 @@ def run(
                 )
 
         # 所有新条目落盘后再清理旧目录与过期条目，保护改名互换场景下同路径新文件不被误删。
-        protected_paths = _collect_protected_paths(export_root_resolved, new_entries)
-
-        for old_rel_dir, old_files in deferred_old_dir_cleanups:
-            _remove_registered_files(
-                export_root_resolved=export_root_resolved,
-                relative_dir=old_rel_dir,
-                rel_files=old_files,
-                protected_paths=protected_paths,
-            )
-
         desired_keys = {plan.entry_key for plan in plans}
-        for stale_key in sorted(set(old_entries) - desired_keys):
-            stale_entry = old_entries[stale_key]
-            _remove_registered_files(
-                export_root_resolved=export_root_resolved,
-                relative_dir=stale_entry["relative_dir"],
-                rel_files=_entry_all_files(stale_entry),
-                protected_paths=protected_paths,
-            )
-            stats["removed"] += 1
+        stale_keys = sorted(set(old_entries) - desired_keys)
+        if deferred_old_dir_cleanups or stale_keys:
+            protected_paths = _collect_protected_paths(export_root_resolved, new_entries)
 
-        _save_state_manifest(export_root, new_entries)
+            for old_rel_dir, old_files in deferred_old_dir_cleanups:
+                _remove_registered_files(
+                    export_root_resolved=export_root_resolved,
+                    relative_dir=old_rel_dir,
+                    rel_files=old_files,
+                    protected_paths=protected_paths,
+                )
+
+            for stale_key in stale_keys:
+                stale_entry = old_entries[stale_key]
+                _remove_registered_files(
+                    export_root_resolved=export_root_resolved,
+                    relative_dir=stale_entry["relative_dir"],
+                    rel_files=_entry_all_files(stale_entry),
+                    protected_paths=protected_paths,
+                )
+                stats["removed"] += 1
+
+        if (
+            not manifest_loaded_cleanly
+            or stats["created"] > 0
+            or stats["updated"] > 0
+            or stats["removed"] > 0
+        ):
+            _save_state_manifest(export_root, new_entries)
         _emit_reporter(
             reporter,
             current=total,
