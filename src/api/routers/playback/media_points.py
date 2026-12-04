@@ -36,6 +36,8 @@ def list_media_points(
     keyword: str | None = Query(default=None),
     # 排除该时刻合集已有成员，用于「仅未加入」选择器。
     exclude_collection_id: int | None = Query(default=None, ge=1),
+    # 筛选是否已加入任意时刻合集：True=已加入，False=未加入，None=全部。
+    in_collection: bool | None = Query(default=None),
     current_user=Depends(get_current_user),
 ):
     return media_point_service.list_media_points(
@@ -45,6 +47,7 @@ def list_media_points(
         kind=kind,
         keyword=keyword,
         exclude_collection_id=exclude_collection_id,
+        in_collection=in_collection,
     )
 
 

@@ -68,6 +68,7 @@ def list_media_points(
     kind: MediaPointKind = MediaPointKind.JAV,
     keyword: str | None = None,
     exclude_collection_id: int | None = None,
+    in_collection: bool | None = None,
 ) -> PageResponse[MediaPointListItemResource]:
     validate_page(page, page_size, error_code="invalid_media_point_filter")
     order_by = resolve_sort(
@@ -104,6 +105,18 @@ def list_media_points(
                 MomentCollectionItem.select(MomentCollectionItem.point).where(
                     MomentCollectionItem.collection == exclude_collection_id
                 )
+            )
+        )
+    if in_collection is True:
+        points_query = points_query.where(
+            MediaPoint.id.in_(
+                MomentCollectionItem.select(MomentCollectionItem.point)
+            )
+        )
+    elif in_collection is False:
+        points_query = points_query.where(
+            MediaPoint.id.not_in(
+                MomentCollectionItem.select(MomentCollectionItem.point)
             )
         )
 

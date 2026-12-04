@@ -113,3 +113,24 @@ def test_list_media_clips_does_not_delete_completed_clips_missing_on_disk(
     assert page.total == 1
     assert MediaClip.get_or_none(MediaClip.id == clip.id) is not None
     assert MediaClip.get_or_none(MediaClip.id == placeholder.id) is not None
+
+
+def test_in_collection_filters_clips_without_duplicates(test_db, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings.media, "media_clip_root_path", str(tmp_path))
+    collected = _create_clip(tmp_path, 1, movie_number="CLIPFILTER-101", title="已入合集")
+    uncollected = _create_clip(tmp_path, 2, movie_number="CLIPFILTER-102", title="未入合集")
+    collection_a = ClipCollection.create(name="切片合集 A", description="")
+    collection_b = ClipCollection.create(name="切片合集 B", description="")
+    ClipCollectionItem.create(collection=collection_a, clip=collected, position=0)
+    ClipCollectionItem.create(collection=collection_b, clip=collected, position=0)
+
+    all_page = media_clip_service.list_media_clips()
+    in_page = media_clip_service.list_media_clips(in_collection=True)
+    out_page = media_clip_service.list_media_clips(in_collection=False)
+
+    assert {item.clip_id for item in all_page.items} == {collected.id, uncollected.id}
+    assert all_page.total == 2
+    assert [item.clip_id for item in in_page.items] == [collected.id]
+    assert in_page.total == 1
+    assert [item.clip_id for item in out_page.items] == [uncollected.id]
+    assert out_page.total == 1

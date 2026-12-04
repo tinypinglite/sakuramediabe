@@ -321,6 +321,7 @@ def list_media_clips(
     movie_number: str | None = None,
     keyword: str | None = None,
     exclude_collection_id: int | None = None,
+    in_collection: bool | None = None,
 ) -> PageResponse[MediaClipResource]:
     validate_page(page, page_size, error_code="invalid_media_clip_filter")
     order_by = resolve_sort(
@@ -347,6 +348,18 @@ def list_media_clips(
                 ClipCollectionItem.select(ClipCollectionItem.clip).where(
                     ClipCollectionItem.collection == exclude_collection_id
                 )
+            )
+        )
+    if in_collection is True:
+        query = query.where(
+            MediaClip.id.in_(
+                ClipCollectionItem.select(ClipCollectionItem.clip)
+            )
+        )
+    elif in_collection is False:
+        query = query.where(
+            MediaClip.id.not_in(
+                ClipCollectionItem.select(ClipCollectionItem.clip)
             )
         )
     total = query.count()

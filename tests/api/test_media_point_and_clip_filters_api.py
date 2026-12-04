@@ -52,6 +52,29 @@ def test_media_points_filter_and_validation(client, auth_headers, make_library):
     assert excluded.status_code == 200
     assert [item["point_id"] for item in excluded.json()["items"]] == [outsider.id]
 
+    collected = client.get(
+        "/media-points",
+        params={"kind": "jav", "in_collection": "true"},
+        headers=auth_headers,
+    )
+    assert collected.status_code == 200
+    assert [item["point_id"] for item in collected.json()["items"]] == [member.id]
+
+    uncollected = client.get(
+        "/media-points",
+        params={"kind": "jav", "in_collection": "false"},
+        headers=auth_headers,
+    )
+    assert uncollected.status_code == 200
+    assert [item["point_id"] for item in uncollected.json()["items"]] == [outsider.id]
+
+    invalid_in_collection = client.get(
+        "/media-points",
+        params={"in_collection": "invalid"},
+        headers=auth_headers,
+    )
+    assert invalid_in_collection.status_code == 422
+
     for params in ({"keyword": "x" * 200}, {"page_size": 101}):
         invalid = client.get("/media-points", params=params, headers=auth_headers)
         assert invalid.status_code == 422
@@ -98,6 +121,29 @@ def test_media_clips_filter_and_validation(
     )
     assert excluded.status_code == 200
     assert [item["clip_id"] for item in excluded.json()["items"]] == [outsider.id]
+
+    collected = client.get(
+        "/media-clips",
+        params={"in_collection": "true"},
+        headers=auth_headers,
+    )
+    assert collected.status_code == 200
+    assert [item["clip_id"] for item in collected.json()["items"]] == [member.id]
+
+    uncollected = client.get(
+        "/media-clips",
+        params={"in_collection": "false"},
+        headers=auth_headers,
+    )
+    assert uncollected.status_code == 200
+    assert [item["clip_id"] for item in uncollected.json()["items"]] == [outsider.id]
+
+    invalid_in_collection = client.get(
+        "/media-clips",
+        params={"in_collection": "invalid"},
+        headers=auth_headers,
+    )
+    assert invalid_in_collection.status_code == 422
 
     invalid = client.get("/media-clips", params={"page_size": 101}, headers=auth_headers)
     assert invalid.status_code == 422

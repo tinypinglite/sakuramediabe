@@ -150,3 +150,42 @@ def test_invalid_page_size_raises(test_db):
 
     assert error.value.status_code == 422
     assert error.value.code == "invalid_media_point_filter"
+
+
+def test_in_collection_filters_points_without_duplicates(test_db):
+    collected_jav = _create_jav_point(1, "POINTFILTER-101")
+    uncollected_jav = _create_jav_point(2, "POINTFILTER-102")
+    collected_video = _create_video_point(3, "已入合集视频时刻")
+    uncollected_video = _create_video_point(4, "未入合集视频时刻")
+    collection_a = MomentCollection.create(name="合集 A", description="")
+    collection_b = MomentCollection.create(name="合集 B", description="")
+    MomentCollectionItem.create(collection=collection_a, point=collected_jav, position=0)
+    MomentCollectionItem.create(collection=collection_b, point=collected_jav, position=0)
+    MomentCollectionItem.create(collection=collection_a, point=collected_video, position=1)
+
+    all_jav = media_point_service.list_media_points(kind=MediaPointKind.JAV)
+    in_jav = media_point_service.list_media_points(
+        kind=MediaPointKind.JAV, in_collection=True
+    )
+    out_jav = media_point_service.list_media_points(
+        kind=MediaPointKind.JAV, in_collection=False
+    )
+    in_video = media_point_service.list_media_points(
+        kind=MediaPointKind.VIDEO, in_collection=True
+    )
+    out_video = media_point_service.list_media_points(
+        kind=MediaPointKind.VIDEO, in_collection=False
+    )
+
+    assert {item.point_id for item in all_jav.items} == {
+        collected_jav.id,
+        uncollected_jav.id,
+    }
+    assert [item.point_id for item in in_jav.items] == [collected_jav.id]
+    assert in_jav.total == 1
+    assert [item.point_id for item in out_jav.items] == [uncollected_jav.id]
+    assert out_jav.total == 1
+    assert [item.point_id for item in in_video.items] == [collected_video.id]
+    assert in_video.total == 1
+    assert [item.point_id for item in out_video.items] == [uncollected_video.id]
+    assert out_video.total == 1
