@@ -3,8 +3,10 @@ from types import SimpleNamespace
 import pytest
 
 from src.model import (
+    Image,
     Media,
     MediaMediaTag,
+    MediaPoint,
     MediaTag,
     Movie,
     RankingItem,
@@ -80,6 +82,43 @@ def test_movie_detail_exposes_media_metadata_deliveries_and_validity(
     assert valid_item["info_hash"] == "0123456789abcdef0123456789abcdef01234567"
     assert valid_item["download_task_id"] == 77
     assert media_by_id[invalid_media.id]["play_url"] == ""
+
+
+def test_movie_detail_points_include_orphans_without_duplicate_offsets(
+    client, auth_headers, make_library, patch_provider
+):
+    library = make_library("points-library")
+    movie = Movie.create(movie_number="POINTS-001", title="points")
+    media = Media.create(
+        movie=movie, library=library, file_name="POINTS-001.mp4", duration_seconds=100
+    )
+    patch_provider()
+
+    def create_point(offset, *, media_id, movie_number="POINTS-001"):
+        return MediaPoint.create(
+            media=media_id,
+            image=Image.create(origin=f"points-{offset}-{media_id}.webp"),
+            movie_number=movie_number,
+            offset_seconds=offset,
+        )
+
+    kept = create_point(10, media_id=media.id)
+    orphan = create_point(500, media_id=None)
+    create_point(10, media_id=None)
+    create_point(20, media_id=None, movie_number="OTHER-001")
+
+    body = client.get(f"/movies/{movie.movie_number}", headers=auth_headers).json()
+
+    assert [(item["point_id"], item["media_id"]) for item in body["points"]] == [
+        (kept.id, media.id),
+        (orphan.id, None),
+    ]
+    assert [item["point_id"] for item in body["media_items"][0]["points"]] == [kept.id]
+
+    media.delete_instance()
+    body = client.get(f"/movies/{movie.movie_number}", headers=auth_headers).json()
+    assert body["media_items"] == []
+    assert {item["offset_seconds"] for item in body["points"]} == {10, 500}
 
 
 def test_movie_detail_exposes_ranking_placements(client, auth_headers, monkeypatch):

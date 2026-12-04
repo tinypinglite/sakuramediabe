@@ -57,7 +57,10 @@ from src.service.helpers import (
     with_movie_card_relations,
 )
 from src.service.playback import media_playback_service
-from src.service.playback.media_read_service import list_media_detail_items
+from src.service.playback.media_read_service import (
+    list_media_detail_items,
+    list_movie_points,
+)
 
 
 def _require_movie(movie_number: str) -> Movie:
@@ -160,6 +163,7 @@ def get_movie_detail(movie_number: str) -> MovieDetailResource:
     movie.plot_images = _plot_images(movie)
     movie.media_items = list_media_detail_items(movie=movie, include_tags=True)
     movie.media_count = len(movie.media_items)
+    movie.points = list_movie_points(movie.movie_number, movie.media_items)
     movie.merge_playback_candidates = (
         media_playback_service.merge_playback_candidates(movie)
     )

@@ -164,6 +164,8 @@ class MovieMediaProgressResource(SchemaModel):
 
 class MovieMediaPointResource(SchemaModel):
     point_id: int
+    # 孤儿时刻（来源媒体已删除且尚未被认领）为 None。
+    media_id: int | None = None
     thumbnail_id: int | None
     offset_seconds: int
     image: ImageResource
@@ -212,6 +214,8 @@ class MovieDetailResource(MovieListItemResource):
     director_name: str | None = None
     plot_images: list[ImageResource] = Field(default_factory=list)
     media_items: list[MovieMediaResource] = Field(default_factory=list)
+    # 影片级时刻：各媒体时刻 + 孤儿时刻，前端按它整体展示。
+    points: list[MovieMediaPointResource] = Field(default_factory=list)
     merge_playback_candidates: list[MovieMergePlaybackCandidateResource] = Field(
         default_factory=list
     )

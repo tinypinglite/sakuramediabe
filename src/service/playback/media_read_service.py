@@ -89,6 +89,39 @@ def list_movie_media_summaries(
     return summaries
 
 
+def _point_resource(point: MediaPoint) -> MovieMediaPointResource:
+    return MovieMediaPointResource(
+        point_id=point.id,
+        media_id=point.media_id,
+        thumbnail_id=point.thumbnail_id,
+        offset_seconds=point.offset_seconds,
+        image=ImageResource.from_attributes_model(point.image),
+    )
+
+
+def list_movie_points(
+    movie_number: str, media_items: Sequence[MovieMediaResource]
+) -> list[MovieMediaPointResource]:
+    """影片级时刻：各媒体时刻在前，孤儿时刻在后。
+
+    孤儿时刻与现有时刻位置相同时不返回，与孤儿认领的合并规则一致。
+    """
+    points = [point for media in media_items for point in media.points]
+    seen_offsets = {point.offset_seconds for point in points}
+    orphans = (
+        MediaPoint.select(MediaPoint, Image)
+        .join(Image)
+        .where(MediaPoint.media.is_null(True), MediaPoint.movie_number == movie_number)
+        .order_by(MediaPoint.id)
+    )
+    for orphan in orphans:
+        if orphan.offset_seconds in seen_offsets:
+            continue
+        seen_offsets.add(orphan.offset_seconds)
+        points.append(_point_resource(orphan))
+    return points
+
+
 def list_media_detail_items(
     *,
     movie: Movie | None = None,
@@ -127,14 +160,7 @@ def list_media_detail_items(
         .where(MediaPoint.media.in_(media_ids))
         .order_by(MediaPoint.media, MediaPoint.id)
     ):
-        points_by_media_id.setdefault(point.media_id, []).append(
-            MovieMediaPointResource(
-                point_id=point.id,
-                thumbnail_id=point.thumbnail_id,
-                offset_seconds=point.offset_seconds,
-                image=ImageResource.from_attributes_model(point.image),
-            )
-        )
+        points_by_media_id.setdefault(point.media_id, []).append(_point_resource(point))
 
     resources: list[MovieMediaResource] = []
     for media in media_items:
@@ -278,4 +304,5 @@ __all__ = [
     "get_watch_trend",
     "list_media_detail_items",
     "list_movie_media_summaries",
+    "list_movie_points",
 ]
