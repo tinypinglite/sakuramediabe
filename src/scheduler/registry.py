@@ -40,6 +40,7 @@ from src.service.discovery import (
 )
 from src.service.playback import (
     media_maintenance_service,
+    media_point_claim_service,
     media_tag_service,
     media_thumbnail_service,
     strm_export_sync_service,
@@ -245,6 +246,16 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="执行一次媒体文件巡检",
         cron_setting="media_file_scan_cron",
         handler=lambda reporter, _params: media_maintenance_service.scan_media_validity(
+            reporter=reporter,
+        ),
+    ),
+    JobDefinition(
+        task_key=media_point_claim_service.MEDIA_POINT_CLAIM_TASK_KEY,
+        log_name="media-point-claim",
+        cli_name="claim-media-points",
+        cli_help="执行一次孤儿时刻认领，把失去媒体的时刻挂回同番号的有效媒体",
+        cron_setting="media_point_claim_cron",
+        handler=lambda reporter, _params: media_point_claim_service.claim_orphan_points(
             reporter=reporter,
         ),
     ),

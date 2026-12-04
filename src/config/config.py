@@ -169,6 +169,8 @@ class Scheduler(BaseModel):
     media_file_hash_backfill_cron: str = "0 3 * * *"
     # 115 使用整库远端清单对账；每天一次且 Provider 内部限速，避免逐条探测触发风控。
     media_file_scan_cron: str = "0 4 * * *"
+    # 在文件巡检之后认领孤儿时刻：巡检可能刚把媒体恢复为有效。
+    media_point_claim_cron: str = "30 4 * * *"
     # 空跑只查 DB 不读盘，30 分钟一次足够；有新导入时缩略图会在同一活跃窗口内跟上。
     media_thumbnail_cron: str = "*/30 * * * *"
     strm_export_sync_cron: str = "0 6 * * *"

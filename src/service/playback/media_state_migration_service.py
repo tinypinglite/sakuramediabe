@@ -1,4 +1,4 @@
-"""Move user playback state when a JAV media version is deleted."""
+"""Move user playback state between JAV media versions."""
 
 from __future__ import annotations
 
@@ -106,6 +106,22 @@ def map_progress_position(
     return max(0, mapped)
 
 
+def resolve_best_media(
+    movie_number: str,
+    *,
+    excluded_media_ids: frozenset[int] = frozenset(),
+) -> Media | None:
+    query = (
+        Media.select(Media, MediaLibrary)
+        .join(MediaLibrary)
+        .where(Media.movie == movie_number, Media.valid == True)
+    )
+    if excluded_media_ids:
+        query = query.where(Media.id.not_in(list(excluded_media_ids)))
+    candidates = list(query)
+    return max(candidates, key=_target_sort_key) if candidates else None
+
+
 def resolve_target_media(
     source: Media,
     *,
@@ -113,19 +129,10 @@ def resolve_target_media(
 ) -> Media | None:
     if not source.movie_number:
         return None
-    query = (
-        Media.select(Media, MediaLibrary)
-        .join(MediaLibrary)
-        .where(
-            Media.movie == source.movie_number,
-            Media.valid == True,
-            Media.id != source.id,
-        )
+    return resolve_best_media(
+        source.movie_number,
+        excluded_media_ids=excluded_media_ids | {source.id},
     )
-    if excluded_media_ids:
-        query = query.where(Media.id.not_in(list(excluded_media_ids)))
-    candidates = list(query)
-    return max(candidates, key=_target_sort_key) if candidates else None
 
 
 def _migrate_progress(source: Media, target: Media) -> bool:
@@ -179,7 +186,18 @@ def _merge_point_collections(source_point: MediaPoint, target_point: MediaPoint)
             item.delete_instance()
 
 
-def _migrate_points(source: Media, target: Media) -> tuple[int, int, int, set[str]]:
+def _load_points(condition) -> list[MediaPoint]:
+    return list(
+        MediaPoint.select(MediaPoint, Image)
+        .join(Image)
+        .where(condition)
+        .order_by(MediaPoint.id)
+    )
+
+
+def _migrate_points(
+    source_points: list[MediaPoint], target: Media
+) -> tuple[int, int, int, set[str]]:
     target_thumbnails = {
         thumbnail.offset: thumbnail
         for thumbnail in MediaThumbnail.select().where(MediaThumbnail.media == target.id)
@@ -189,12 +207,6 @@ def _migrate_points(source: Media, target: Media) -> tuple[int, int, int, set[st
         MediaPoint.select().where(MediaPoint.media == target.id).order_by(MediaPoint.id)
     ):
         target_points.setdefault(point.offset_seconds, point)
-    source_points = list(
-        MediaPoint.select(MediaPoint, Image)
-        .join(Image)
-        .where(MediaPoint.media == source.id)
-        .order_by(MediaPoint.id)
-    )
 
     migrated = 0
     merged = 0
@@ -247,7 +259,25 @@ def migrate_media_state(source: Media, target: Media) -> MediaStateMigrationResu
         result.points_merged,
         result.points_skipped_out_of_range,
         result.obsolete_image_paths,
-    ) = _migrate_points(source, target)
+    ) = _migrate_points(_load_points(MediaPoint.media == source.id), target)
+    return result
+
+
+def migrate_orphan_points(target: Media) -> MediaStateMigrationResult:
+    """把同番号下失去 media 的孤儿时刻挂到 target，规则与删除媒体时的迁移一致。"""
+    if not target.movie_number or not target.valid:
+        raise ValueError("invalid orphan point migration target")
+
+    result = MediaStateMigrationResult(target_media_id=target.id)
+    orphan_points = _load_points(
+        MediaPoint.media.is_null(True) & (MediaPoint.movie_number == target.movie_number)
+    )
+    (
+        result.points_migrated,
+        result.points_merged,
+        result.points_skipped_out_of_range,
+        result.obsolete_image_paths,
+    ) = _migrate_points(orphan_points, target)
     return result
 
 
@@ -255,5 +285,7 @@ __all__ = [
     "MediaStateMigrationResult",
     "map_progress_position",
     "migrate_media_state",
+    "migrate_orphan_points",
+    "resolve_best_media",
     "resolve_target_media",
 ]
