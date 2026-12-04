@@ -307,8 +307,6 @@ class MovieListFilter:
     heat_max: int | None = None
     cover_appeal_min: float | None = None
     cover_appeal_max: float | None = None
-    media_appeal_min: float | None = None
-    media_appeal_max: float | None = None
     resolution: str | None = None
     resolutions: list[str] | None = None
     blacklisted: bool = False
@@ -332,7 +330,6 @@ MOVIE_LIST_NULLABLE_SORT_FIELDS = {
     "subscribed_at",
     "my_score",
     "cover_appeal_score",
-    "media_appeal_score",
 }
 MOVIE_LIST_SORT_FIELD_MAP = {
     "release_date": Movie.release_date,
@@ -341,7 +338,6 @@ MOVIE_LIST_SORT_FIELD_MAP = {
     "heat": Movie.heat,
     "my_score": MovieRating.total_score,
     "cover_appeal_score": Movie.cover_appeal_score,
-    "media_appeal_score": Movie.media_appeal_score,
 }
 
 
@@ -537,12 +533,6 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
                 Movie.cover_appeal_score,
                 f.cover_appeal_min,
                 f.cover_appeal_max,
-            ),
-            (
-                "media_appeal",
-                Movie.media_appeal_score,
-                f.media_appeal_min,
-                f.media_appeal_max,
             ),
         ),
         error_code="invalid_movie_filter",

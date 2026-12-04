@@ -407,7 +407,6 @@ def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str,
         )
         Movie.update(
             cover_appeal_version=None,
-            media_appeal_version=None,
         ).execute()
         set_indexed_space(space.space_id)
     return {
@@ -579,7 +578,7 @@ def index_pending_images(
 
             if thumbnails:
                 ensure_store_ready(thumbnail_store, vector_size)
-                successful, failed, successful_ids = _index_image_batch(
+                successful, failed, _ = _index_image_batch(
                     thumbnails,
                     inference_batch_size,
                     embedder=resolved_embedder,
@@ -601,19 +600,6 @@ def index_pending_images(
                 stats["processed_thumbnails"] += len(thumbnails)
                 stats["successful_thumbnails"] += successful
                 stats["failed_thumbnails"] += failed
-                if successful_ids:
-                    succeeded_set = set(successful_ids)
-                    thumb_movie_ids = list(
-                        {
-                            item.media.movie.id
-                            for item in thumbnails
-                            if item.id in succeeded_set
-                        }
-                    )
-                    if thumb_movie_ids:
-                        Movie.update(media_appeal_version=None).where(
-                            Movie.id.in_(thumb_movie_ids)
-                        ).execute()
 
             if plot_images:
                 ensure_store_ready(resolved_plot_store, vector_size)

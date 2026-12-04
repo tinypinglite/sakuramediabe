@@ -1,14 +1,15 @@
 """基于纯 NumPy 的影片视觉吸引力打分引擎（零 PyTorch/ONNX 依赖）。
 
 负责加载内置 FP16 `.npz` 打分头权重，对 SigLIP2（`siglip2-base-patch16-224-v3`）向量
-执行与训练期严格一致的 Gated Attention MIL 前向推理，并通过全局分位表校准为 0.0~100.0 分。
+执行与训练期严格一致的 Gated Attention MIL 前向推理，商业片封面模型按发售年代路由
+时代微调头并用分年代分位表校准为 0.0~100.0 分。
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -16,20 +17,24 @@ from typing import Literal
 import numpy as np
 
 AppealDomain = Literal["commercial", "fc2"]
-AppealKind = Literal["cover", "media"]
+CoverEra = Literal["le2015", "2016_2020", "ge2021"]
+ReleaseDateLike = date | datetime | int | None
 
 EXPECTED_EMBEDDING_SPACE_ID = "siglip2-base-patch16-224-v3"
 VECTOR_DIM = 768
 MAX_PLOT_FRAMES = 32
+DEFAULT_COMMERCIAL_COVER_ERA: CoverEra = "ge2021"
+COMMERCIAL_COVER_ERAS: tuple[CoverEra, ...] = ("le2015", "2016_2020", "ge2021")
 
 _DATA_DIR = Path(__file__).with_name("data")
 _CALIBRATION_GRID = np.linspace(0.0, 100.0, 101, dtype=np.float32)
-_BUNDLE_FILENAMES: dict[tuple[AppealDomain, AppealKind], str] = {
-    ("commercial", "cover"): "commercial_cover_appeal_v1.npz",
-    ("commercial", "media"): "commercial_media_appeal_v1.npz",
-    ("fc2", "cover"): "fc2_cover_appeal_v1.npz",
-    ("fc2", "media"): "fc2_media_appeal_v1.npz",
+_CALIBRATION_PREFIX = "calibration_knots_"
+_COMMERCIAL_COVER_FILENAMES: dict[CoverEra, str] = {
+    "le2015": "commercial_cover_appeal_le2015_v1.npz",
+    "2016_2020": "commercial_cover_appeal_2016_2020_v1.npz",
+    "ge2021": "commercial_cover_appeal_ge2021_v1.npz",
 }
+_FC2_COVER_FILENAME = "fc2_cover_appeal_v1.npz"
 
 
 class VisualAppealModelError(RuntimeError):
@@ -39,15 +44,13 @@ class VisualAppealModelError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class VisualAppealModelBundle:
     domain: AppealDomain
-    kind: AppealKind
     arch: str
     pool_mode: str
-    topk_ratio: float
-    topk_min_k: int
     num_heads: int
     embedding_space_id: str
     model_version: str
     calibration_knots: np.ndarray
+    era_calibration_knots: dict[str, np.ndarray]
     weights: dict[str, np.ndarray]
 
 
@@ -57,6 +60,42 @@ def is_fc2_movie_number(movie_number: str) -> bool:
 
 def movie_appeal_domain(movie_number: str) -> AppealDomain:
     return "fc2" if is_fc2_movie_number(movie_number) else "commercial"
+
+
+def _extract_release_year(release_date: ReleaseDateLike) -> int | None:
+    if release_date is None or isinstance(release_date, bool):
+        return None
+    if isinstance(release_date, int):
+        return release_date if release_date > 0 else None
+    return release_date.year
+
+
+def resolve_commercial_cover_era(release_date: ReleaseDateLike) -> CoverEra:
+    """商业片封面模型按发售年代路由至对应时代微调头；缺日期回退近年头。"""
+    year = _extract_release_year(release_date)
+    if year is None or year >= 2021:
+        return DEFAULT_COMMERCIAL_COVER_ERA
+    if year <= 2015:
+        return "le2015"
+    return "2016_2020"
+
+
+def _resolve_calibration_knots(
+    bundle: VisualAppealModelBundle,
+    release_date: ReleaseDateLike,
+) -> np.ndarray:
+    year = _extract_release_year(release_date)
+    if year is None or not bundle.era_calibration_knots:
+        return bundle.calibration_knots
+    if year <= 2014:
+        bucket = "le2014"
+    elif year <= 2017:
+        bucket = "2015_2017"
+    elif year <= 2020:
+        bucket = "2018_2020"
+    else:
+        bucket = "ge2021"
+    return bundle.era_calibration_knots.get(bucket, bundle.calibration_knots)
 
 
 def _layer_norm(x: np.ndarray, weight: np.ndarray, bias: np.ndarray, eps: float = 1e-5) -> np.ndarray:
@@ -111,25 +150,39 @@ def _as_single_vector(vector: Sequence[float] | np.ndarray) -> np.ndarray:
     return arr
 
 
-@lru_cache(maxsize=4)
-def load_model_bundle(domain: AppealDomain, kind: AppealKind) -> VisualAppealModelBundle:
-    """加载并缓存单套视觉吸引力打分权重；矩阵加载期即转为 float32 避免每次推理重复转换。"""
-    path = _DATA_DIR / _BUNDLE_FILENAMES[(domain, kind)]
+@lru_cache(maxsize=8)
+def load_model_bundle(
+    domain: AppealDomain,
+    era: CoverEra | None = None,
+) -> VisualAppealModelBundle:
+    """加载并缓存单套封面剧照视觉吸引力打分权重；矩阵加载期即转为 float32 避免每次推理重复转换。"""
+    if domain == "commercial":
+        resolved_era = era or DEFAULT_COMMERCIAL_COVER_ERA
+        path = _DATA_DIR / _COMMERCIAL_COVER_FILENAMES[resolved_era]
+    else:
+        path = _DATA_DIR / _FC2_COVER_FILENAME
     if not path.is_file():
         raise VisualAppealModelError(f"视觉打分模型文件缺失: {path}")
 
     with np.load(path, allow_pickle=False) as archive:
         weights: dict[str, np.ndarray] = {}
+        era_calibration_knots: dict[str, np.ndarray] = {}
         for key in archive.files:
             if key.startswith("meta_") or key == "calibration_knots":
+                continue
+            if key.startswith(_CALIBRATION_PREFIX):
+                knots = archive[key].astype(np.float32)
+                if knots.shape != (101,):
+                    raise VisualAppealModelError(
+                        f"分年代校准分位表长度非法 path={path} key={key} shape={knots.shape}"
+                    )
+                era_calibration_knots[key[len(_CALIBRATION_PREFIX) :]] = knots
                 continue
             weights[key] = archive[key].astype(np.float32)
         embedding_space_id = str(archive["meta_embedding_space_id"].item())
         model_version = str(archive["meta_model_version"].item())
         arch = str(archive["meta_arch"].item())
         pool_mode = str(archive["meta_pool_mode"].item())
-        topk_ratio = float(archive["meta_topk_ratio"].item())
-        topk_min_k = int(archive["meta_topk_min_k"].item()) if "meta_topk_min_k" in archive.files else 4
         num_heads = int(archive["meta_num_heads"].item())
         calibration_knots = archive["calibration_knots"].astype(np.float32)
 
@@ -139,25 +192,23 @@ def load_model_bundle(domain: AppealDomain, kind: AppealKind) -> VisualAppealMod
         )
     return VisualAppealModelBundle(
         domain=domain,
-        kind=kind,
         arch=arch,
         pool_mode=pool_mode,
-        topk_ratio=topk_ratio,
-        topk_min_k=topk_min_k,
         num_heads=num_heads,
         embedding_space_id=embedding_space_id,
         model_version=model_version,
         calibration_knots=calibration_knots,
+        era_calibration_knots=era_calibration_knots,
         weights=weights,
     )
 
 
-def target_model_version(domain: AppealDomain, kind: AppealKind) -> str:
-    return load_model_bundle(domain, kind).model_version
+def target_model_version(domain: AppealDomain) -> str:
+    return load_model_bundle(domain).model_version
 
 
 def expected_embedding_space_id() -> str:
-    return load_model_bundle("commercial", "cover").embedding_space_id
+    return load_model_bundle("commercial").embedding_space_id
 
 
 def _encode_frames(x: np.ndarray, w: dict[str, np.ndarray]) -> np.ndarray:
@@ -187,9 +238,12 @@ def score_cover_appeal_raw(
     *,
     cover_vector: Sequence[float] | np.ndarray | None,
     plot_vectors: Sequence[Sequence[float]] | np.ndarray = (),
+    release_date: ReleaseDateLike = None,
 ) -> tuple[float, VisualAppealModelBundle]:
     """返回封面+剧照模型的未校准原始分及所用模型包。"""
-    bundle = load_model_bundle(movie_appeal_domain(movie_number), "cover")
+    domain = movie_appeal_domain(movie_number)
+    era = resolve_commercial_cover_era(release_date) if domain == "commercial" else None
+    bundle = load_model_bundle(domain, era=era)
     w = bundle.weights
     plots = _as_vector_matrix(plot_vectors)
     if len(plots) > MAX_PLOT_FRAMES:
@@ -231,47 +285,14 @@ def score_cover_appeal(
     *,
     cover_vector: Sequence[float] | np.ndarray | None,
     plot_vectors: Sequence[Sequence[float]] | np.ndarray = (),
+    release_date: ReleaseDateLike = None,
 ) -> tuple[float, str]:
     """计算封面剧照分（0.0~100.0，1 位小数）并返回对应模型版本号。"""
     raw, bundle = score_cover_appeal_raw(
         movie_number,
         cover_vector=cover_vector,
         plot_vectors=plot_vectors,
+        release_date=release_date,
     )
-    return _calibrate_to_100(raw, bundle.calibration_knots), bundle.model_version
-
-
-def score_media_appeal_raw(
-    movie_number: str,
-    *,
-    thumbnail_vectors: Sequence[Sequence[float]] | np.ndarray,
-) -> tuple[float, VisualAppealModelBundle]:
-    """返回正片缩略图模型的未校准原始分及所用模型包。"""
-    bundle = load_model_bundle(movie_appeal_domain(movie_number), "media")
-    w = bundle.weights
-    thumbs = _as_vector_matrix(thumbnail_vectors)
-    if len(thumbs) == 0:
-        raise VisualAppealModelError("正片缩略图向量不能为空")
-
-    h = _encode_frames(thumbs, w)
-    attn_pool = _gated_attention_pool(h, w)
-
-    n_frames = h.shape[0]
-    k = min(n_frames, max(bundle.topk_min_k, math.ceil(n_frames * bundle.topk_ratio)))
-    if k >= n_frames:
-        topk_pool = h.mean(axis=0)
-    else:
-        topk_pool = np.partition(h, n_frames - k, axis=0)[n_frames - k :].mean(axis=0)
-
-    feat = np.concatenate([attn_pool, topk_pool], axis=0)
-    return _predict_head(feat, w), bundle
-
-
-def score_media_appeal(
-    movie_number: str,
-    *,
-    thumbnail_vectors: Sequence[Sequence[float]] | np.ndarray,
-) -> tuple[float, str]:
-    """计算正片画面分（0.0~100.0，1 位小数）并返回对应模型版本号。"""
-    raw, bundle = score_media_appeal_raw(movie_number, thumbnail_vectors=thumbnail_vectors)
-    return _calibrate_to_100(raw, bundle.calibration_knots), bundle.model_version
+    knots = _resolve_calibration_knots(bundle, release_date)
+    return _calibrate_to_100(raw, knots), bundle.model_version

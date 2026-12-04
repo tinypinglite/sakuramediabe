@@ -1,4 +1,4 @@
-"""影片视觉吸引力分（cover_appeal_score / media_appeal_score）列表筛选、排序与智能列表回归。"""
+"""影片封面视觉吸引力分（cover_appeal_score）列表筛选、排序与智能列表回归。"""
 
 from __future__ import annotations
 
@@ -16,48 +16,40 @@ def test_movies_visual_appeal_filter_sort_and_serialization(client, auth_headers
         movie_number="APP-HIGH",
         title="high",
         cover_appeal_score=91.5,
-        media_appeal_score=84.2,
     )
     mid = Movie.create(
         movie_number="APP-MID",
         title="mid",
         cover_appeal_score=65.0,
-        media_appeal_score=93.8,
     )
     low = Movie.create(
         movie_number="APP-LOW",
         title="low",
         cover_appeal_score=22.4,
-        media_appeal_score=None,
     )
     unscored = Movie.create(
         movie_number="APP-NONE",
         title="none",
         cover_appeal_score=None,
-        media_appeal_score=None,
     )
     MovieTag.create(movie=high, tag=tag)
     MovieTag.create(movie=mid, tag=tag)
     MovieTag.create(movie=low, tag=tag)
     MovieTag.create(movie=unscored, tag=tag)
 
-    # 降序与升序均保持 NULLS LAST，且卡片正确序列化两个浮点字段。
+    # 降序与升序均保持 NULLS LAST，且卡片正确序列化封面吸引力分。
     desc_resp = client.get(
         "/movies", headers=auth_headers, params={"sort": "cover_appeal_score:desc"}
     )
     assert _numbers(desc_resp) == ["APP-HIGH", "APP-MID", "APP-LOW", "APP-NONE"]
     items_by_num = {item["movie_number"]: item for item in desc_resp.json()["items"]}
     assert items_by_num["APP-HIGH"]["cover_appeal_score"] == 91.5
-    assert items_by_num["APP-HIGH"]["media_appeal_score"] == 84.2
     assert items_by_num["APP-NONE"]["cover_appeal_score"] is None
-    assert items_by_num["APP-NONE"]["media_appeal_score"] is None
+    assert "media_appeal_score" not in items_by_num["APP-HIGH"]
 
     assert _numbers(
         client.get("/movies", headers=auth_headers, params={"sort": "cover_appeal_score:asc"})
     ) == ["APP-LOW", "APP-MID", "APP-HIGH", "APP-NONE"]
-    assert _numbers(
-        client.get("/movies", headers=auth_headers, params={"sort": "media_appeal_score:desc"})
-    ) == ["APP-MID", "APP-HIGH", "APP-NONE", "APP-LOW"]
 
     # 区间筛选自然排除 NULL。
     assert _numbers(
@@ -71,20 +63,13 @@ def test_movies_visual_appeal_filter_sort_and_serialization(client, auth_headers
             },
         )
     ) == ["APP-HIGH", "APP-MID"]
-    assert _numbers(
-        client.get(
-            "/movies",
-            headers=auth_headers,
-            params={"media_appeal_min": 90, "sort": "media_appeal_score:desc"},
-        )
-    ) == ["APP-MID"]
 
-    # 标签影片列表同样支持两个区间筛选与排序。
+    # 标签影片列表同样支持封面区间筛选与排序。
     assert _numbers(
         client.get(
             f"/tags/{tag.id}/movies",
             headers=auth_headers,
-            params={"cover_appeal_min": 60, "sort": "media_appeal_score:desc"},
+            params={"cover_appeal_min": 60, "sort": "cover_appeal_score:asc"},
         )
     ) == ["APP-MID", "APP-HIGH"]
 
@@ -102,31 +87,27 @@ def test_smart_playlist_supports_visual_appeal_filters_and_sort(client, auth_hea
         movie_number="SP-001",
         title="sp1",
         cover_appeal_score=88.0,
-        media_appeal_score=72.5,
     )
     Movie.create(
         movie_number="SP-002",
         title="sp2",
         cover_appeal_score=81.0,
-        media_appeal_score=95.0,
     )
     Movie.create(
         movie_number="SP-003",
         title="sp3",
         cover_appeal_score=40.0,
-        media_appeal_score=99.0,
     )
 
     create_resp = client.post(
         "/playlists",
         headers=auth_headers,
         json={
-            "name": "高颜值正片精选",
+            "name": "高颜值封面精选",
             "kind": "smart",
             "filter": {
                 "cover_appeal_min": 80.0,
-                "media_appeal_min": 70.0,
-                "sort": "media_appeal_score:desc",
+                "sort": "cover_appeal_score:asc",
             },
         },
     )

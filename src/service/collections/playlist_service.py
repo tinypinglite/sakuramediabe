@@ -196,8 +196,6 @@ def _smart_movie_filters(saved: SmartPlaylistFilterResource) -> dict:
         "heat_max": saved.heat_max,
         "cover_appeal_min": saved.cover_appeal_min,
         "cover_appeal_max": saved.cover_appeal_max,
-        "media_appeal_min": saved.media_appeal_min,
-        "media_appeal_max": saved.media_appeal_max,
         "actor_ids": saved.actor_ids or None,
         "actor_match": saved.actor_match,
     }
