@@ -37,7 +37,6 @@ from src.service.discovery import (
     image_search_index_service,
     moment_recommendation_service,
     recommendation_service,
-    visual_appeal_sync_service,
 )
 from src.service.playback import (
     media_maintenance_service,
@@ -298,17 +297,6 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         handler=lambda reporter, params: image_search_index_service.index_pending_images(
             progress_callback=reporter.progress_callback,
             reset=params.get("reset") is True,
-        ),
-    ),
-    JobDefinition(
-        task_key=visual_appeal_sync_service.MOVIE_VISUAL_APPEAL_SYNC_TASK_KEY,
-        log_name="movie-visual-appeal-sync",
-        cli_name="sync-movie-visual-appeal",
-        cli_help="增量计算影片的封面剧照视觉吸引力分",
-        cron_setting="movie_visual_appeal_sync_cron",
-        handler=lambda reporter, params: visual_appeal_sync_service.sync_visual_appeal_scores(
-            progress_callback=reporter.progress_callback,
-            force=params.get("force") is True,
         ),
     ),
     JobDefinition(

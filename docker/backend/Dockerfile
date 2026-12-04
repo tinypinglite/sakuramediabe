@@ -130,7 +130,6 @@ COPY --from=bundled /bundled /app/bundled-plugins
 COPY --from=nuitka /build/nuitka-out/src.cpython-310-*.so /app/
 COPY --from=nuitka /build/src/i18n/catalogs/*.json /app/src/i18n/catalogs/
 COPY --from=nuitka /build/src/service/catalog/data/tag_names.csv /app/src/service/catalog/data/tag_names.csv
-COPY --from=nuitka /build/src/service/discovery/data/*.npz /app/src/service/discovery/data/
 COPY --from=nuitka /build/src/api/uvicorn_config.json /app/src/api/uvicorn_config.json
 COPY --from=nuitka /build/src/start/migrations/versions.json /app/src/start/migrations/versions.json
 COPY docker/backend/cli.py /app/cli.py

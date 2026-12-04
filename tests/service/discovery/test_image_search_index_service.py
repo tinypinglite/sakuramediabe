@@ -133,7 +133,6 @@ def _prepare_images(
                 movie_number=f"COVER-{index:03d}",
                 title=f"cover-{index}",
                 cover_image=Image.create(origin=origin),
-                cover_appeal_version="commercial_cover_v1",
                 **kwargs,
             )
         )
@@ -225,7 +224,6 @@ def test_index_task_drains_all_three_queues_in_bounded_round_robin_batches(
     )
     assert all(
         Movie.get_by_id(m.id).cover_image_search_index_status == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS
-        and Movie.get_by_id(m.id).cover_appeal_version is None
         for m in cover_movies
     )
 

@@ -139,8 +139,6 @@ def list_tag_movies(
     maker_name: str | None = None,
     heat_min: int | None = None,
     heat_max: int | None = None,
-    cover_appeal_min: float | None = None,
-    cover_appeal_max: float | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PageResponse[MovieListItemResource]:
@@ -155,8 +153,6 @@ def list_tag_movies(
             maker_name=maker_name,
             heat_min=heat_min,
             heat_max=heat_max,
-            cover_appeal_min=cover_appeal_min,
-            cover_appeal_max=cover_appeal_max,
         ),
         sort=sort,
         page=page,

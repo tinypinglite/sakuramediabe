@@ -477,12 +477,10 @@ def _refresh_movie_records(
                     locked.cover_image_search_index_status = (
                         Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING
                     )
-                    locked.cover_appeal_version = None
                     locked.save(
                         only=[
                             Movie.cover_image,
                             Movie.cover_image_search_index_status,
-                            Movie.cover_appeal_version,
                         ]
                     )
                     images_changed = True

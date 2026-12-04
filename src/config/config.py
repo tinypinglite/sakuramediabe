@@ -173,7 +173,6 @@ class Scheduler(BaseModel):
     media_thumbnail_cron: str = "*/30 * * * *"
     strm_export_sync_cron: str = "0 6 * * *"
     image_search_index_cron: str = "*/5 * * * *"
-    movie_visual_appeal_sync_cron: str = "*/30 * * * *"
     movie_similarity_recompute_cron: str = "30 3 * * *"
     moment_recommendation_generate_cron: str = "0 4 * * *"
     daily_recommendation_generate_cron: str = "0 5 * * *"

@@ -82,7 +82,6 @@ def test_effective_capabilities(monkeypatch, qdrant, image, expected):
 
     assert capabilities() == {"movie_similarity": qdrant, "image_search": expected}
     assert bool(job_disabled_reason("image_search_index")) is not expected
-    assert bool(job_disabled_reason("movie_visual_appeal_sync")) is not expected
     assert bool(job_disabled_reason("movie_similarity_recompute")) is not qdrant
     assert job_disabled_reason("media_thumbnail") is None
     if not expected:

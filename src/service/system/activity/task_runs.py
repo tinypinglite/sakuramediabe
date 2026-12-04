@@ -38,7 +38,6 @@ LATEST_SUCCESS_ONLY_TASK_KEYS = frozenset(
         "download_task_auto_import",
         "media_thumbnail_generation",
         "image_search_index",
-        "movie_visual_appeal_sync",
     }
 )
 TASK_RUN_SORT_FIELDS = {

@@ -102,7 +102,6 @@ class MovieListItemResource(SchemaModel):
     stats_source: str | None = None
     stats_updated_at: datetime | None = None
     heat: int = 0
-    cover_appeal_score: float | None = None
     is_collection: bool
     is_subscribed: bool
     is_blacklisted: bool = False

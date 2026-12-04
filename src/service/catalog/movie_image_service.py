@@ -839,7 +839,6 @@ def set_movie_cover_image(
                         raise _ImageWriteConflict()
                     Movie.update(
                         cover_image_search_index_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
-                        cover_appeal_version=None,
                     ).where(Movie.id == movie_id).execute()
             except _ImageWriteConflict:
                 return False

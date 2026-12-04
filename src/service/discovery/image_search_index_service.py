@@ -332,7 +332,7 @@ def _index_image_batch(
     origin_getter: Callable[[object], str] = lambda item: item.image.origin,
     status_field=None,
     read_executor: ThreadPoolExecutor | None = None,
-) -> tuple[int, int, list[int]]:
+) -> tuple[int, int]:
     loaded = _load_batch_payloads(
         items,
         origin_getter=origin_getter,
@@ -369,7 +369,7 @@ def _index_image_batch(
     if records:
         store.upsert_records(records)
     successful_ids = [record_id_getter(record) for record in records]
-    successful_count, failed_count = _commit_statuses(
+    return _commit_statuses(
         model,
         successful_ids,
         failed_ids,
@@ -377,7 +377,6 @@ def _index_image_batch(
         failed_status=failed_status,
         status_field=status_field,
     )
-    return successful_count, failed_count, successful_ids
 
 
 def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str, int]:
@@ -405,9 +404,6 @@ def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str,
             .where(Movie.cover_image.is_null(False))
             .execute()
         )
-        Movie.update(
-            cover_appeal_version=None,
-        ).execute()
         set_indexed_space(space.space_id)
     return {
         "sessions_deleted": int(sessions_deleted),
@@ -578,7 +574,7 @@ def index_pending_images(
 
             if thumbnails:
                 ensure_store_ready(thumbnail_store, vector_size)
-                successful, failed, _ = _index_image_batch(
+                successful, failed = _index_image_batch(
                     thumbnails,
                     inference_batch_size,
                     embedder=resolved_embedder,
@@ -603,7 +599,7 @@ def index_pending_images(
 
             if plot_images:
                 ensure_store_ready(resolved_plot_store, vector_size)
-                successful, failed, successful_ids = _index_image_batch(
+                successful, failed = _index_image_batch(
                     plot_images,
                     inference_batch_size,
                     embedder=resolved_embedder,
@@ -623,23 +619,10 @@ def index_pending_images(
                 stats["processed_plot_images"] += len(plot_images)
                 stats["successful_plot_images"] += successful
                 stats["failed_plot_images"] += failed
-                if successful_ids:
-                    succeeded_set = set(successful_ids)
-                    plot_movie_ids = list(
-                        {
-                            item.movie_id
-                            for item in plot_images
-                            if item.id in succeeded_set
-                        }
-                    )
-                    if plot_movie_ids:
-                        Movie.update(cover_appeal_version=None).where(
-                            Movie.id.in_(plot_movie_ids)
-                        ).execute()
 
             if cover_images:
                 ensure_store_ready(resolved_cover_store, vector_size)
-                successful, failed, successful_ids = _index_image_batch(
+                successful, failed = _index_image_batch(
                     cover_images,
                     inference_batch_size,
                     embedder=resolved_embedder,
@@ -660,10 +643,6 @@ def index_pending_images(
                 stats["processed_cover_images"] += len(cover_images)
                 stats["successful_cover_images"] += successful
                 stats["failed_cover_images"] += failed
-                if successful_ids:
-                    Movie.update(cover_appeal_version=None).where(
-                        Movie.id.in_(successful_ids)
-                    ).execute()
 
             if progress_callback is not None and time.monotonic() >= next_progress_at:
                 progress_summary = emit_index_progress(_pending_image_count())
