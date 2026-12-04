@@ -1068,3 +1068,23 @@ def test_visual_appeal_scores_migration_is_idempotent(clean_db):
         "movie_cover_appeal_score_sort",
         "movie_media_appeal_score_sort",
     } <= indexes
+
+
+def test_movie_cover_image_search_index_status_migration_is_idempotent(clean_db):
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+    clean_db.execute_sql("DROP INDEX IF EXISTS movie_cover_image_search_index_status_id")
+    clean_db.execute_sql(
+        "ALTER TABLE movie DROP COLUMN IF EXISTS cover_image_search_index_status"
+    )
+
+    migration = _load_migration_module(
+        "20261205_01_add_movie_cover_image_search_index_status"
+    )
+    migration.migrate(clean_db)
+    migration.migrate(clean_db)
+
+    columns = {col.name for col in clean_db.get_columns("movie")}
+    assert "cover_image_search_index_status" in columns
+    indexes = {index.name for index in clean_db.get_indexes("movie")}
+    assert "movie_cover_image_search_index_status_id" in indexes

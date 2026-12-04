@@ -1,4 +1,4 @@
-"""影片视觉吸引力增量打分任务：同步计算 cover_appeal_score 与 media_appeal_score。"""
+"""影片视觉吸引力增量打分任务：纯消费 Qdrant 已索引向量同步计算正片与封面剧照分。"""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from loguru import logger
-from peewee import JOIN, fn
+from peewee import fn
 
-from src.common.image_store import read_image_bytes
 from src.config.optional_services import image_search_enabled
 from src.model import (
-    Image,
     ImageSearchIndexState,
     Media,
     MediaThumbnail,
@@ -20,11 +18,7 @@ from src.model import (
     MoviePlotImage,
 )
 from src.model.base import get_database
-from src.service.discovery.embedding_client import (
-    EmbeddingClientError,
-    get_embedding_client,
-)
-from src.service.discovery.image_search_service import normalize_image_search_query
+from src.service.discovery.qdrant_cover_image_store import get_qdrant_cover_image_store
 from src.service.discovery.qdrant_plot_image_store import get_qdrant_plot_image_store
 from src.service.discovery.qdrant_thumbnail_store import get_qdrant_thumbnail_store
 from src.service.discovery.visual_appeal_scorer import (
@@ -38,7 +32,7 @@ from src.service.helpers import emit_progress
 
 MOVIE_VISUAL_APPEAL_SYNC_TASK_KEY = "movie_visual_appeal_sync"
 
-COVER_BATCH_SIZE = 32
+COVER_BATCH_SIZE = 64
 MEDIA_BATCH_SIZE = 32
 QDRANT_RETRIEVE_BATCH_SIZE = 512
 TRIM_EDGE_SECONDS = 180
@@ -64,39 +58,6 @@ def select_middle_thumbnail_ids(
         high = int(max_offset * 0.90)
         kept = [thumb_id for thumb_id, offset in items if low <= offset <= high]
     return kept if kept else [thumb_id for thumb_id, _ in items]
-
-
-def _normalize_cover_payload(payload: bytes) -> bytes:
-    if payload.startswith(b"\xff\xd8\xff") or (
-        payload.startswith(b"RIFF") and payload[8:12] == b"WEBP"
-    ):
-        return payload
-    return normalize_image_search_query(payload)
-
-
-def _embed_cover_payloads(
-    embedder,
-    payloads: list[bytes],
-) -> list[Sequence[float] | None]:
-    if not payloads:
-        return []
-    try:
-        return list(embedder.embed_images(payloads))
-    except EmbeddingClientError as exc:
-        if exc.status_code not in (413, 422):
-            raise
-        if len(payloads) == 1:
-            return [None]
-        vectors: list[Sequence[float] | None] = []
-        for payload in payloads:
-            try:
-                vectors.append(embedder.embed_images([payload])[0])
-            except EmbeddingClientError as item_exc:
-                if item_exc.status_code in (413, 422):
-                    vectors.append(None)
-                    continue
-                raise
-        return vectors
 
 
 def _retrieve_vectors_chunked(store, record_ids: Sequence[int]) -> dict[int, list[float]]:
@@ -127,11 +88,32 @@ def _version_mismatch_condition(version_field, commercial_version: str, fc2_vers
 
 
 def _cover_candidate_query(*, force: bool, commercial_version: str, fc2_version: str):
-    query = (
-        Movie.select(Movie.id, Movie.movie_number, Image.origin.alias("cover_origin"))
-        .join(Image, JOIN.LEFT_OUTER, on=(Movie.cover_image == Image.id))
-        .where(Movie.cover_image.is_null(False))
+    indexed_plot_exists = fn.EXISTS(
+        MoviePlotImage.select(MoviePlotImage.id).where(
+            MoviePlotImage.movie_id == Movie.id,
+            MoviePlotImage.image_search_index_status
+            == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+        )
     )
+    cover_indexed = Movie.cover_image.is_null(False) & (
+        Movie.cover_image_search_index_status
+        == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    )
+    # 封面待索引时先等待封面入库，避免误用无封面降级分支打出偏差分；
+    # 仅在影片无封面或封面索引失败时，才用已索引剧照降级打分。
+    plot_fallback_ready = (
+        Movie.cover_image.is_null(True)
+        | (
+            Movie.cover_image_search_index_status
+            == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED
+        )
+    ) & indexed_plot_exists
+    query = Movie.select(
+        Movie.id,
+        Movie.movie_number,
+        Movie.cover_image,
+        Movie.cover_image_search_index_status,
+    ).where(cover_indexed | plot_fallback_ready)
     if not force:
         query = query.where(
             _version_mismatch_condition(
@@ -169,37 +151,20 @@ def _media_candidate_query(*, force: bool, commercial_version: str, fc2_version:
 def _score_cover_batch(
     batch_rows: Sequence[dict[str, Any]],
     *,
-    embedder,
+    cover_store,
     plot_store,
 ) -> tuple[int, int, int]:
     movie_ids = [int(row["id"]) for row in batch_rows]
 
-    # 1. 拉取本批影片的封面字节并批量提向量；单张读图失败跳过封面降级走剧照。
-    cover_vectors: dict[int, Sequence[float]] = {}
-    valid_cover_ids: list[int] = []
-    cover_payloads: list[bytes] = []
-    for row in batch_rows:
-        movie_id = int(row["id"])
-        origin = row.get("cover_origin")
-        if not origin:
-            continue
-        try:
-            cover_payloads.append(_normalize_cover_payload(read_image_bytes(origin)))
-        except Exception as exc:
-            logger.warning(
-                "Visual appeal cover read skipped movie_id={} origin={} detail={}",
-                movie_id,
-                origin,
-                exc,
-            )
-            continue
-        valid_cover_ids.append(movie_id)
-
-    for movie_id, vector in zip(
-        valid_cover_ids, _embed_cover_payloads(embedder, cover_payloads)
-    ):
-        if vector is not None:
-            cover_vectors[movie_id] = vector
+    # 1. 批量拉取本批影片已入 Qdrant 的封面向量。
+    indexed_cover_movie_ids = [
+        int(row["id"])
+        for row in batch_rows
+        if row.get("cover_image") is not None
+        and int(row["cover_image_search_index_status"])
+        == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    ]
+    cover_vectors = _retrieve_vectors_chunked(cover_store, indexed_cover_movie_ids)
 
     # 2. 批量拉取本批影片已入 Qdrant 的剧照向量。
     plot_ids_by_movie: dict[int, list[int]] = {}
@@ -403,12 +368,16 @@ def sync_visual_appeal_scores(
     progress_callback=None,
     *,
     force: bool = False,
+    cover_store=None,
     plot_store=None,
     thumbnail_store=None,
-    embedder=None,
 ) -> dict[str, Any]:
-    """增量同步全库影片的封面剧照分与正片画面分。"""
-    injected = plot_store is not None or thumbnail_store is not None or embedder is not None
+    """增量同步全库影片的正片画面分与封面剧照分（纯 Qdrant 向量消费，零磁盘读图/GPU 推理）。"""
+    injected = (
+        cover_store is not None
+        or plot_store is not None
+        or thumbnail_store is not None
+    )
     if not injected and not image_search_enabled():
         return {
             "status": "skipped",
@@ -437,7 +406,7 @@ def sync_visual_appeal_scores(
             "media_scored": 0,
         }
 
-    resolved_embedder = embedder or get_embedding_client()
+    resolved_cover_store = cover_store or get_qdrant_cover_image_store()
     resolved_plot_store = plot_store or get_qdrant_plot_image_store()
     resolved_thumbnail_store = thumbnail_store or get_qdrant_thumbnail_store()
 
@@ -446,15 +415,15 @@ def sync_visual_appeal_scores(
     comm_media_ver = target_model_version("commercial", "media")
     fc2_media_ver = target_model_version("fc2", "media")
 
-    cover_total = _cover_candidate_query(
-        force=force,
-        commercial_version=comm_cover_ver,
-        fc2_version=fc2_cover_ver,
-    ).count()
     media_total = _media_candidate_query(
         force=force,
         commercial_version=comm_media_ver,
         fc2_version=fc2_media_ver,
+    ).count()
+    cover_total = _cover_candidate_query(
+        force=force,
+        commercial_version=comm_cover_ver,
+        fc2_version=fc2_cover_ver,
     ).count()
 
     stats: dict[str, Any] = {
@@ -471,7 +440,7 @@ def sync_visual_appeal_scores(
         "media_failed": 0,
     }
 
-    if cover_total == 0 and media_total == 0:
+    if media_total == 0 and cover_total == 0:
         emit_progress(
             progress_callback,
             stage="completed",
@@ -485,67 +454,7 @@ def sync_visual_appeal_scores(
         )
         return stats
 
-    if cover_total > 0:
-        live_space = resolved_embedder.describe()
-        if live_space.space_id != expected_space:
-            logger.warning(
-                "Visual appeal sync skipped due to live embedder space mismatch expected={} actual={}",
-                expected_space,
-                live_space.space_id,
-            )
-            return {
-                "status": "skipped",
-                "reason": "embedding_space_mismatch",
-                "expected_space_id": expected_space,
-                "actual_space_id": live_space.space_id,
-                "cover_scored": 0,
-                "media_scored": 0,
-            }
-
-    next_progress_at = 0.0
-    last_cover_id = 0
-    while True:
-        batch_rows = list(
-            _cover_candidate_query(
-                force=force,
-                commercial_version=comm_cover_ver,
-                fc2_version=fc2_cover_ver,
-            )
-            .where(Movie.id > last_cover_id)
-            .limit(COVER_BATCH_SIZE)
-            .dicts()
-        )
-        if not batch_rows:
-            break
-        last_cover_id = int(batch_rows[-1]["id"])
-        scored, skipped, failed = _score_cover_batch(
-            batch_rows,
-            embedder=resolved_embedder,
-            plot_store=resolved_plot_store,
-        )
-        stats["cover_processed"] += len(batch_rows)
-        stats["cover_scored"] += scored
-        stats["cover_skipped"] += skipped
-        stats["cover_failed"] += failed
-
-        if progress_callback is not None and time.monotonic() >= next_progress_at:
-            emit_progress(
-                progress_callback,
-                stage="scoring_covers",
-                stage_index=1,
-                stage_count=2,
-                current=stats["cover_processed"],
-                total=cover_total,
-                text_key="tasks.movie_visual_appeal_sync.progress.covers",
-                text_params={
-                    "current": stats["cover_processed"],
-                    "total": cover_total,
-                    "scored": stats["cover_scored"],
-                },
-                summary_patch=stats,
-            )
-            next_progress_at = time.monotonic() + 2.0
-
+    # 阶段 1/2：优先计算正片画面分（体量小、立即可见结果）。
     next_progress_at = 0.0
     last_media_id = 0
     while True:
@@ -575,7 +484,7 @@ def sync_visual_appeal_scores(
             emit_progress(
                 progress_callback,
                 stage="scoring_media",
-                stage_index=2,
+                stage_index=1,
                 stage_count=2,
                 current=stats["media_processed"],
                 total=media_total,
@@ -589,13 +498,58 @@ def sync_visual_appeal_scores(
             )
             next_progress_at = time.monotonic() + 2.0
 
+    # 阶段 2/2：消费 Qdrant 已索引的封面与剧照向量计算封面剧照分。
+    next_progress_at = 0.0
+    last_cover_id = 0
+    while True:
+        batch_rows = list(
+            _cover_candidate_query(
+                force=force,
+                commercial_version=comm_cover_ver,
+                fc2_version=fc2_cover_ver,
+            )
+            .where(Movie.id > last_cover_id)
+            .limit(COVER_BATCH_SIZE)
+            .dicts()
+        )
+        if not batch_rows:
+            break
+        last_cover_id = int(batch_rows[-1]["id"])
+        scored, skipped, failed = _score_cover_batch(
+            batch_rows,
+            cover_store=resolved_cover_store,
+            plot_store=resolved_plot_store,
+        )
+        stats["cover_processed"] += len(batch_rows)
+        stats["cover_scored"] += scored
+        stats["cover_skipped"] += skipped
+        stats["cover_failed"] += failed
+
+        if progress_callback is not None and time.monotonic() >= next_progress_at:
+            emit_progress(
+                progress_callback,
+                stage="scoring_covers",
+                stage_index=2,
+                stage_count=2,
+                current=stats["cover_processed"],
+                total=cover_total,
+                text_key="tasks.movie_visual_appeal_sync.progress.covers",
+                text_params={
+                    "current": stats["cover_processed"],
+                    "total": cover_total,
+                    "scored": stats["cover_scored"],
+                },
+                summary_patch=stats,
+            )
+            next_progress_at = time.monotonic() + 2.0
+
     emit_progress(
         progress_callback,
         stage="completed",
         stage_index=2,
         stage_count=2,
-        current=media_total,
-        total=media_total,
+        current=cover_total,
+        total=cover_total,
         text_key="tasks.movie_visual_appeal_sync.progress.completed",
         text_params={
             "cover_scored": stats["cover_scored"],

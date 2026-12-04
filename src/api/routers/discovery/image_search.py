@@ -16,10 +16,12 @@ from src.api.routers.deps import db_deps, get_current_user
 from src.config.optional_services import require_image_search
 from src.schema.discovery import (
     ImageSearchSessionPageResource,
+    MovieCoverImageSearchSessionPageResource,
     MoviePlotImageSearchSessionPageResource,
 )
 from src.service.discovery import (
     get_image_search_service,
+    get_movie_cover_image_search_service,
     get_movie_plot_image_search_service,
     normalize_image_search_query,
 )
@@ -161,5 +163,44 @@ def create_plot_text_search_session(
 ):
     return _run_text_session(
         get_movie_plot_image_search_service(),
+        text, page_size, movie_ids, exclude_movie_ids, score_threshold,
+    )
+
+
+@router.post("/cover-sessions", response_model=MovieCoverImageSearchSessionPageResource)
+async def create_cover_image_search_session(
+    file: Annotated[UploadFile, File(...)],
+    page_size: Annotated[int | None, Form()] = None,
+    movie_ids: Annotated[str | None, Form()] = None,
+    exclude_movie_ids: Annotated[str | None, Form()] = None,
+    score_threshold: Annotated[float | None, Form()] = None,
+):
+    return await _run_image_session(
+        get_movie_cover_image_search_service(),
+        file, page_size, movie_ids, exclude_movie_ids, score_threshold,
+    )
+
+
+@router.get(
+    "/cover-sessions/{session_id}/results",
+    response_model=MovieCoverImageSearchSessionPageResource,
+)
+def get_cover_image_search_results(
+    session_id: Annotated[str, Path(min_length=1)],
+    cursor: Annotated[str | None, Query(min_length=1)] = None,
+):
+    return _list_session_results(get_movie_cover_image_search_service(), session_id, cursor)
+
+
+@router.post("/cover-text-sessions", response_model=MovieCoverImageSearchSessionPageResource)
+def create_cover_text_search_session(
+    text: Annotated[str, Form(min_length=1)],
+    page_size: Annotated[int | None, Form()] = None,
+    movie_ids: Annotated[str | None, Form()] = None,
+    exclude_movie_ids: Annotated[str | None, Form()] = None,
+    score_threshold: Annotated[float | None, Form()] = None,
+):
+    return _run_text_session(
+        get_movie_cover_image_search_service(),
         text, page_size, movie_ids, exclude_movie_ids, score_threshold,
     )

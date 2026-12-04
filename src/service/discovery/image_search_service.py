@@ -1,4 +1,4 @@
-"""以图搜图与以文搜图服务（媒体缩略图与影片剧情图共用会话翻页逻辑）。"""
+"""以图搜图与以文搜图服务（媒体缩略图、剧情图与封面图共用会话翻页逻辑）。"""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ from src.schema.discovery import (
     ImageSearchSessionPageResource,
 )
 from src.schema.discovery.image_search import (
+    MovieCoverImageSearchResultItemResource,
+    MovieCoverImageSearchSessionPageResource,
     MoviePlotImageSearchResultItemResource,
     MoviePlotImageSearchSessionPageResource,
 )
@@ -44,6 +46,10 @@ from src.service.discovery.image_search_index_service import (
     IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE,
     ImageSearchIndexRebuildRequiredError,
     ensure_search_ready,
+)
+from src.service.discovery.qdrant_cover_image_store import (
+    CoverImageVectorSearchHit,
+    get_qdrant_cover_image_store,
 )
 from src.service.discovery.qdrant_plot_image_store import (
     PlotImageVectorSearchHit,
@@ -145,6 +151,39 @@ def _build_plot_image_item(
     )
 
 
+def _get_cover_movies(movie_ids: Sequence[int]) -> dict[int, Movie]:
+    if not movie_ids:
+        return {}
+    query = (
+        Movie.select(Movie, Image)
+        .join(Image, JOIN.INNER, on=(Movie.cover_image == Image.id))
+        .where(
+            Movie.id.in_([int(item) for item in dict.fromkeys(movie_ids)]),
+            Movie.cover_image.is_null(False),
+            Movie.is_blacklisted == False,
+        )
+    )
+    return {movie.id: movie for movie in query}
+
+
+def _build_cover_image_item(
+    hit: CoverImageVectorSearchHit,
+    movie: Movie | None,
+    score_threshold: float | None,
+) -> MovieCoverImageSearchResultItemResource | None:
+    if score_threshold is not None and hit.score < float(score_threshold):
+        return None
+    if movie is None or movie.cover_image is None:
+        logger.warning("Cover image search hit not found movie_id={}", hit.movie_id)
+        return None
+    return MovieCoverImageSearchResultItemResource(
+        movie_id=movie.id,
+        movie_number=movie.movie_number,
+        score=hit.score,
+        image=ImageResource.from_attributes_model(movie.cover_image),
+    )
+
+
 _THUMBNAIL_SPEC = _SearchTargetSpec(
     session_not_found_message="image search session not found or expired",
     page_resource_cls=ImageSearchSessionPageResource,
@@ -159,6 +198,14 @@ _PLOT_IMAGE_SPEC = _SearchTargetSpec(
     hit_record_id=lambda hit: hit.plot_image_id,
     load_records=_get_plot_image_links,
     build_item=_build_plot_image_item,
+)
+
+_COVER_IMAGE_SPEC = _SearchTargetSpec(
+    session_not_found_message="cover image search session not found or expired",
+    page_resource_cls=MovieCoverImageSearchSessionPageResource,
+    hit_record_id=lambda hit: hit.movie_id,
+    load_records=_get_cover_movies,
+    build_item=_build_cover_image_item,
 )
 
 
@@ -387,5 +434,15 @@ def get_movie_plot_image_search_service(
     return ImageSearchService(
         _PLOT_IMAGE_SPEC,
         store=store or get_qdrant_plot_image_store(),
+        embedder=embedder,
+    )
+
+
+def get_movie_cover_image_search_service(
+    *, store=None, embedder=None
+) -> ImageSearchService:
+    return ImageSearchService(
+        _COVER_IMAGE_SPEC,
+        store=store or get_qdrant_cover_image_store(),
         embedder=embedder,
     )

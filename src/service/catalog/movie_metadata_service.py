@@ -474,7 +474,17 @@ def _refresh_movie_records(
                 new_cover = image_service.persist_prepared_image(cover_task)
                 if new_cover is not None:
                     locked.cover_image = new_cover
-                    locked.save(only=[Movie.cover_image])
+                    locked.cover_image_search_index_status = (
+                        Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING
+                    )
+                    locked.cover_appeal_version = None
+                    locked.save(
+                        only=[
+                            Movie.cover_image,
+                            Movie.cover_image_search_index_status,
+                            Movie.cover_appeal_version,
+                        ]
+                    )
                     images_changed = True
                     if old_cover is not None:
                         obsolete_images.append(old_cover)

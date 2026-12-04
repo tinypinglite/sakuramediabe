@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from loguru import logger
@@ -35,6 +36,10 @@ from src.service.discovery.embedding_client import (
     EmbeddingClientError,
     get_embedding_client,
 )
+from src.service.discovery.qdrant_cover_image_store import (
+    CoverImageVectorRecord,
+    get_qdrant_cover_image_store,
+)
 from src.service.discovery.qdrant_plot_image_store import (
     PlotImageVectorRecord,
     get_qdrant_plot_image_store,
@@ -51,6 +56,8 @@ INDEX_SPACE_STATE_REBUILD_REQUIRED = "rebuild_required"
 INDEX_SPACE_STATE_UNINITIALIZED = "uninitialized"
 INDEX_SPACE_STATE_UNAVAILABLE = "unavailable"
 IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE = "image_search_index_rebuild_required"
+# 读图并发保持克制默认值，兼顾机械盘 NCQ 吞吐与宿主机 IO 余量，不向用户暴露额外调参。
+_IMAGE_READ_CONCURRENCY = 4
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,13 @@ def _has_completed_index_records() -> bool:
         .where(
             MoviePlotImage.image_search_index_status
             == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+        )
+        .exists()
+        or Movie.select()
+        .where(
+            Movie.cover_image.is_null(False),
+            Movie.cover_image_search_index_status
+            == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
         )
         .exists()
     )
@@ -182,8 +196,24 @@ def _pending_plot_image_query():
     )
 
 
+def _pending_cover_image_query():
+    return (
+        Movie.select(Movie, Image)
+        .join(Image, on=(Movie.cover_image == Image.id))
+        .where(
+            Movie.cover_image.is_null(False),
+            Movie.cover_image_search_index_status
+            == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
+        )
+    )
+
+
 def _pending_image_count() -> int:
-    return int(_pending_thumbnail_query().count() + _pending_plot_image_query().count())
+    return int(
+        _pending_thumbnail_query().count()
+        + _pending_plot_image_query().count()
+        + _pending_cover_image_query().count()
+    )
 
 
 def _normalize_image_payload(payload: bytes) -> bytes:
@@ -233,7 +263,9 @@ def _commit_statuses(
     *,
     success_status: int,
     failed_status: int,
+    status_field=None,
 ) -> tuple[int, int]:
+    target_field = status_field or model.image_search_index_status
     counts: list[int] = []
     with get_database().atomic():
         for record_ids, status in (
@@ -242,13 +274,47 @@ def _commit_statuses(
         ):
             unique_ids = list(dict.fromkeys(record_ids))
             counts.append(
-                model.update(image_search_index_status=status)
+                model.update({target_field: status})
                 .where(model.id.in_(unique_ids))
                 .execute()
                 if unique_ids
                 else 0
             )
     return counts[0], counts[1]
+
+
+def _read_and_normalize_image(origin: str) -> bytes:
+    return _normalize_image_payload(read_image_bytes(origin))
+
+
+def _load_batch_payloads(
+    items: Sequence,
+    *,
+    origin_getter: Callable[[object], str],
+    read_executor: ThreadPoolExecutor | None,
+) -> list[tuple[object, str, bytes | None, Exception | None]]:
+    # 先在主线程提取 origin，避免工作线程触发 Peewee 延迟查询。
+    item_origins = [(item, origin_getter(item)) for item in items]
+    if read_executor is None or len(item_origins) <= 1:
+        results: list[tuple[object, str, bytes | None, Exception | None]] = []
+        for item, origin in item_origins:
+            try:
+                results.append((item, origin, _read_and_normalize_image(origin), None))
+            except Exception as exc:
+                results.append((item, origin, None, exc))
+        return results
+
+    futures = [
+        (item, origin, read_executor.submit(_read_and_normalize_image, origin))
+        for item, origin in item_origins
+    ]
+    results = []
+    for item, origin, future in futures:
+        try:
+            results.append((item, origin, future.result(), None))
+        except Exception as exc:
+            results.append((item, origin, None, exc))
+    return results
 
 
 def _index_image_batch(
@@ -263,31 +329,36 @@ def _index_image_batch(
     record_id_getter,
     success_status: int,
     failed_status: int,
-) -> tuple[int, int]:
-    records = []
+    origin_getter: Callable[[object], str] = lambda item: item.image.origin,
+    status_field=None,
+    read_executor: ThreadPoolExecutor | None = None,
+) -> tuple[int, int, list[int]]:
+    loaded = _load_batch_payloads(
+        items,
+        origin_getter=origin_getter,
+        read_executor=read_executor,
+    )
+    valid_pairs: list[tuple[object, bytes]] = []
     failed_ids: list[int] = []
-    for start in range(0, len(items), inference_batch_size):
-        batch = items[start : start + inference_batch_size]
-        valid_items = []
-        payloads: list[bytes] = []
-        for item in batch:
-            try:
-                payloads.append(
-                    _normalize_image_payload(read_image_bytes(item.image.origin))
-                )
-            except Exception as exc:
-                # 单张图读取/解码失败只跳过该图，不能中断整批索引。
-                logger.warning(
-                    "{} is unavailable id={} origin={} detail={}",
-                    label,
-                    item.id,
-                    item.image.origin,
-                    exc,
-                )
-                failed_ids.append(item.id)
-                continue
-            valid_items.append(item)
+    for item, origin, payload, exc in loaded:
+        if exc is not None or payload is None:
+            # 单张图读取/解码失败只跳过该图，不能中断整批索引。
+            logger.warning(
+                "{} is unavailable id={} origin={} detail={}",
+                label,
+                item.id,
+                origin,
+                exc,
+            )
+            failed_ids.append(item.id)
+            continue
+        valid_pairs.append((item, payload))
 
+    records = []
+    for start in range(0, len(valid_pairs), inference_batch_size):
+        chunk = valid_pairs[start : start + inference_batch_size]
+        valid_items = [item for item, _ in chunk]
+        payloads = [payload for _, payload in chunk]
         for item, vector in zip(valid_items, _embed_image_payloads(embedder, payloads)):
             if vector is None:
                 logger.warning("Embedding service rejected {} id={}", label, item.id)
@@ -298,19 +369,22 @@ def _index_image_batch(
     if records:
         store.upsert_records(records)
     successful_ids = [record_id_getter(record) for record in records]
-    return _commit_statuses(
+    successful_count, failed_count = _commit_statuses(
         model,
         successful_ids,
         failed_ids,
         success_status=success_status,
         failed_status=failed_status,
+        status_field=status_field,
     )
+    return successful_count, failed_count, successful_ids
 
 
-def _reset_for_rebuild(*, store, plot_store, embedder) -> dict[str, int]:
+def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str, int]:
     space = embedder.describe()
     store.clear()
     plot_store.clear()
+    cover_store.clear()
     with get_database().atomic():
         sessions_deleted = ImageSearchSession.delete().execute()
         thumbnails_reset = (
@@ -324,6 +398,13 @@ def _reset_for_rebuild(*, store, plot_store, embedder) -> dict[str, int]:
         plot_images_reset = MoviePlotImage.update(
             image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
         ).execute()
+        cover_images_reset = (
+            Movie.update(
+                cover_image_search_index_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING
+            )
+            .where(Movie.cover_image.is_null(False))
+            .execute()
+        )
         Movie.update(
             cover_appeal_version=None,
             media_appeal_version=None,
@@ -333,6 +414,7 @@ def _reset_for_rebuild(*, store, plot_store, embedder) -> dict[str, int]:
         "sessions_deleted": int(sessions_deleted),
         "thumbnails_reset": int(thumbnails_reset),
         "plot_images_reset": int(plot_images_reset),
+        "cover_images_reset": int(cover_images_reset),
     }
 
 
@@ -342,12 +424,14 @@ def index_pending_images(
     reset: bool = False,
     store=None,
     plot_store=None,
+    cover_store=None,
     embedder=None,
 ) -> dict[str, int]:
     thumbnail_store = store or get_qdrant_thumbnail_store()
     resolved_plot_store = plot_store or get_qdrant_plot_image_store()
+    resolved_cover_store = cover_store or get_qdrant_cover_image_store()
     resolved_embedder = embedder or get_embedding_client()
-    stores_ready = False
+    ready_store_ids: set[int] = set()
 
     stats = {
         "processed_thumbnails": 0,
@@ -356,6 +440,9 @@ def index_pending_images(
         "processed_plot_images": 0,
         "successful_plot_images": 0,
         "failed_plot_images": 0,
+        "processed_cover_images": 0,
+        "successful_cover_images": 0,
+        "failed_cover_images": 0,
     }
     started_at = time.monotonic()
     work_batch_size = max(1, int(settings.image_search.index_upsert_batch_size))
@@ -363,10 +450,30 @@ def index_pending_images(
     stage_count = 2 if reset else 1
     reset_stats: dict[str, int] = {}
 
+    def ensure_store_ready(target_store, vector_size: int) -> None:
+        store_key = id(target_store)
+        if store_key in ready_store_ids:
+            return
+        target_store.ensure_table(vector_size)
+        target_store.ensure_scalar_indices()
+        ready_store_ids.add(store_key)
+
     def build_summary(pending: int) -> dict[str, int]:
-        processed = stats["processed_thumbnails"] + stats["processed_plot_images"]
-        succeeded = stats["successful_thumbnails"] + stats["successful_plot_images"]
-        failed = stats["failed_thumbnails"] + stats["failed_plot_images"]
+        processed = (
+            stats["processed_thumbnails"]
+            + stats["processed_plot_images"]
+            + stats["processed_cover_images"]
+        )
+        succeeded = (
+            stats["successful_thumbnails"]
+            + stats["successful_plot_images"]
+            + stats["successful_cover_images"]
+        )
+        failed = (
+            stats["failed_thumbnails"]
+            + stats["failed_plot_images"]
+            + stats["failed_cover_images"]
+        )
         return {
             **reset_stats,
             **stats,
@@ -412,6 +519,7 @@ def index_pending_images(
         reset_stats = _reset_for_rebuild(
             store=thumbnail_store,
             plot_store=resolved_plot_store,
+            cover_store=resolved_cover_store,
             embedder=resolved_embedder,
         )
         if progress_callback is not None:
@@ -423,6 +531,7 @@ def index_pending_images(
                 text_params={
                     "thumbnails": reset_stats["thumbnails_reset"],
                     "plot_images": reset_stats["plot_images_reset"],
+                    "cover_images": reset_stats["cover_images_reset"],
                 },
                 summary_patch=build_summary(_pending_image_count()),
             )
@@ -441,109 +550,163 @@ def index_pending_images(
         next_progress_at = time.monotonic() + 2
         next_log_at = time.monotonic() + 30
 
-    while True:
-        thumbnails = list(
-            _pending_thumbnail_query()
-            .order_by(MediaThumbnail.id.asc())
-            .limit(work_batch_size)
-        )
-        plot_images = list(
-            _pending_plot_image_query()
-            .order_by(MoviePlotImage.id.asc())
-            .limit(work_batch_size)
-        )
-        if not thumbnails and not plot_images:
-            break
+    with ThreadPoolExecutor(max_workers=_IMAGE_READ_CONCURRENCY) as read_executor:
+        while True:
+            thumbnails = list(
+                _pending_thumbnail_query()
+                .order_by(MediaThumbnail.id.asc())
+                .limit(work_batch_size)
+            )
+            plot_images = list(
+                _pending_plot_image_query()
+                .order_by(MoviePlotImage.id.asc())
+                .limit(work_batch_size)
+            )
+            cover_images = list(
+                _pending_cover_image_query()
+                .order_by(Movie.id.asc())
+                .limit(work_batch_size)
+            )
+            if not thumbnails and not plot_images and not cover_images:
+                break
 
-        # 长任务每批校验嵌入空间，防止中途切换同维模型后向旧集合静默混写向量。
-        space = resolved_embedder.describe()
-        prepare_for_indexing(space.space_id)
-        if not stores_ready:
+            # 长任务每批校验嵌入空间，防止中途切换同维模型后向旧集合静默混写向量。
+            space = resolved_embedder.describe()
+            prepare_for_indexing(space.space_id)
             vector_size = int(space.dimension)
             if vector_size <= 0:
                 raise RuntimeError("embedding service dimension is invalid")
-            for target_store in (thumbnail_store, resolved_plot_store):
-                target_store.ensure_table(vector_size)
-                target_store.ensure_scalar_indices()
-            stores_ready = True
 
-        if thumbnails:
-            successful, failed = _index_image_batch(
-                thumbnails,
-                inference_batch_size,
-                embedder=resolved_embedder,
-                label="Image search thumbnail",
-                store=thumbnail_store,
-                model=MediaThumbnail,
-                record_builder=lambda item, vector: ThumbnailVectorRecord(
-                    thumbnail_id=item.id,
-                    media_id=item.media_id,
-                    movie_id=item.media.movie.id,
-                    offset_seconds=item.offset,
-                    vector=vector,
-                ),
-                record_id_getter=lambda record: record.thumbnail_id,
-                success_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
-                failed_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
-            )
-            stats["processed_thumbnails"] += len(thumbnails)
-            stats["successful_thumbnails"] += successful
-            stats["failed_thumbnails"] += failed
-            if successful > 0:
-                thumb_movie_ids = list({item.media.movie.id for item in thumbnails})
-                Movie.update(media_appeal_version=None).where(
-                    Movie.id.in_(thumb_movie_ids)
-                ).execute()
-        if plot_images:
-            successful, failed = _index_image_batch(
-                plot_images,
-                inference_batch_size,
-                embedder=resolved_embedder,
-                label="Plot image",
-                store=resolved_plot_store,
-                model=MoviePlotImage,
-                record_builder=lambda item, vector: PlotImageVectorRecord(
-                    plot_image_id=item.id,
-                    movie_id=item.movie_id,
-                    vector=vector,
-                ),
-                record_id_getter=lambda record: record.plot_image_id,
-                success_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
-                failed_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
-            )
-            stats["processed_plot_images"] += len(plot_images)
-            stats["successful_plot_images"] += successful
-            stats["failed_plot_images"] += failed
-            if successful > 0:
-                plot_movie_ids = list({item.movie_id for item in plot_images})
-                Movie.update(cover_appeal_version=None).where(
-                    Movie.id.in_(plot_movie_ids)
-                ).execute()
-
-        if progress_callback is not None and time.monotonic() >= next_progress_at:
-            progress_summary = emit_index_progress(_pending_image_count())
-            next_progress_at = time.monotonic() + 2
-            if time.monotonic() >= next_log_at:
-                logger.info(
-                    "Image search index progress processed={} succeeded={} failed={} pending={}",
-                    progress_summary["processed"],
-                    progress_summary["succeeded"],
-                    progress_summary["failed"],
-                    progress_summary["pending"],
+            if thumbnails:
+                ensure_store_ready(thumbnail_store, vector_size)
+                successful, failed, successful_ids = _index_image_batch(
+                    thumbnails,
+                    inference_batch_size,
+                    embedder=resolved_embedder,
+                    label="Image search thumbnail",
+                    store=thumbnail_store,
+                    model=MediaThumbnail,
+                    record_builder=lambda item, vector: ThumbnailVectorRecord(
+                        thumbnail_id=item.id,
+                        media_id=item.media_id,
+                        movie_id=item.media.movie.id,
+                        offset_seconds=item.offset,
+                        vector=vector,
+                    ),
+                    record_id_getter=lambda record: record.thumbnail_id,
+                    success_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+                    failed_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+                    read_executor=read_executor,
                 )
-                next_log_at = time.monotonic() + 30
+                stats["processed_thumbnails"] += len(thumbnails)
+                stats["successful_thumbnails"] += successful
+                stats["failed_thumbnails"] += failed
+                if successful_ids:
+                    succeeded_set = set(successful_ids)
+                    thumb_movie_ids = list(
+                        {
+                            item.media.movie.id
+                            for item in thumbnails
+                            if item.id in succeeded_set
+                        }
+                    )
+                    if thumb_movie_ids:
+                        Movie.update(media_appeal_version=None).where(
+                            Movie.id.in_(thumb_movie_ids)
+                        ).execute()
+
+            if plot_images:
+                ensure_store_ready(resolved_plot_store, vector_size)
+                successful, failed, successful_ids = _index_image_batch(
+                    plot_images,
+                    inference_batch_size,
+                    embedder=resolved_embedder,
+                    label="Plot image",
+                    store=resolved_plot_store,
+                    model=MoviePlotImage,
+                    record_builder=lambda item, vector: PlotImageVectorRecord(
+                        plot_image_id=item.id,
+                        movie_id=item.movie_id,
+                        vector=vector,
+                    ),
+                    record_id_getter=lambda record: record.plot_image_id,
+                    success_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+                    failed_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+                    read_executor=read_executor,
+                )
+                stats["processed_plot_images"] += len(plot_images)
+                stats["successful_plot_images"] += successful
+                stats["failed_plot_images"] += failed
+                if successful_ids:
+                    succeeded_set = set(successful_ids)
+                    plot_movie_ids = list(
+                        {
+                            item.movie_id
+                            for item in plot_images
+                            if item.id in succeeded_set
+                        }
+                    )
+                    if plot_movie_ids:
+                        Movie.update(cover_appeal_version=None).where(
+                            Movie.id.in_(plot_movie_ids)
+                        ).execute()
+
+            if cover_images:
+                ensure_store_ready(resolved_cover_store, vector_size)
+                successful, failed, successful_ids = _index_image_batch(
+                    cover_images,
+                    inference_batch_size,
+                    embedder=resolved_embedder,
+                    label="Cover image",
+                    store=resolved_cover_store,
+                    model=Movie,
+                    record_builder=lambda item, vector: CoverImageVectorRecord(
+                        movie_id=item.id,
+                        vector=vector,
+                    ),
+                    record_id_getter=lambda record: record.movie_id,
+                    success_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+                    failed_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED,
+                    origin_getter=lambda item: item.cover_image.origin,
+                    status_field=Movie.cover_image_search_index_status,
+                    read_executor=read_executor,
+                )
+                stats["processed_cover_images"] += len(cover_images)
+                stats["successful_cover_images"] += successful
+                stats["failed_cover_images"] += failed
+                if successful_ids:
+                    Movie.update(cover_appeal_version=None).where(
+                        Movie.id.in_(successful_ids)
+                    ).execute()
+
+            if progress_callback is not None and time.monotonic() >= next_progress_at:
+                progress_summary = emit_index_progress(_pending_image_count())
+                next_progress_at = time.monotonic() + 2
+                if time.monotonic() >= next_log_at:
+                    logger.info(
+                        "Image search index progress processed={} succeeded={} failed={} pending={}",
+                        progress_summary["processed"],
+                        progress_summary["succeeded"],
+                        progress_summary["failed"],
+                        progress_summary["pending"],
+                    )
+                    next_log_at = time.monotonic() + 30
 
     summary = emit_index_progress(_pending_image_count(), completed=True)
     logger.info(
         "Finished image search indexing processed_thumbnails={} successful_thumbnails={} "
         "failed_thumbnails={} processed_plot_images={} successful_plot_images={} "
-        "failed_plot_images={} elapsed_ms={}",
+        "failed_plot_images={} processed_cover_images={} successful_cover_images={} "
+        "failed_cover_images={} elapsed_ms={}",
         stats["processed_thumbnails"],
         stats["successful_thumbnails"],
         stats["failed_thumbnails"],
         stats["processed_plot_images"],
         stats["successful_plot_images"],
         stats["failed_plot_images"],
+        stats["processed_cover_images"],
+        stats["successful_cover_images"],
+        stats["failed_cover_images"],
         int((time.monotonic() - started_at) * 1000),
     )
     return summary

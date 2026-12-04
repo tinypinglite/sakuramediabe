@@ -3,6 +3,8 @@ from .hot_actress_releases import HotActressReleaseMovieResource, HotActressReso
 from .image_search import (
     ImageSearchResultItemResource,
     ImageSearchSessionPageResource,
+    MovieCoverImageSearchResultItemResource,
+    MovieCoverImageSearchSessionPageResource,
     MoviePlotImageSearchResultItemResource,
     MoviePlotImageSearchSessionPageResource,
 )
@@ -36,6 +38,8 @@ __all__ = [
     "ImageSearchSessionPageResource",
     "MomentRecommendationItemResource",
     "MomentRecommendationPageResource",
+    "MovieCoverImageSearchResultItemResource",
+    "MovieCoverImageSearchSessionPageResource",
     "MoviePlotImageSearchResultItemResource",
     "MoviePlotImageSearchSessionPageResource",
     "RankedMovieListItemResource",

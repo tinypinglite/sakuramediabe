@@ -38,3 +38,19 @@ class MoviePlotImageSearchSessionPageResource(SchemaModel):
     next_cursor: str | None = None
     expires_at: datetime
     items: list[MoviePlotImageSearchResultItemResource]
+
+
+class MovieCoverImageSearchResultItemResource(SchemaModel):
+    movie_id: int
+    movie_number: str
+    score: float
+    image: ImageResource
+
+
+class MovieCoverImageSearchSessionPageResource(SchemaModel):
+    session_id: str
+    status: str
+    page_size: int
+    next_cursor: str | None = None
+    expires_at: datetime
+    items: list[MovieCoverImageSearchResultItemResource]

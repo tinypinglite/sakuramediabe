@@ -50,6 +50,10 @@ class MovieSeries(TimestampedMixin, BaseModel):
 
 
 class Movie(TimestampedMixin, BaseModel):
+    COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING = 0
+    COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED = 1
+    COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS = 2
+
     metadata_source = JsonbField(null=True)
     movie_number = peewee.CharField(max_length=255, unique=True, index=True, verbose_name="番号")
     title = peewee.TextField(verbose_name="标题")
@@ -61,6 +65,11 @@ class Movie(TimestampedMixin, BaseModel):
         backref="movies_as_cover",
         on_delete="SET NULL",
         verbose_name="封面图片",
+    )
+    cover_image_search_index_status = peewee.IntegerField(
+        default=COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
+        constraints=[SQL("DEFAULT 0")],
+        verbose_name="封面图搜索引状态",
     )
     thin_cover_image = peewee.ForeignKeyField(
         Image,
@@ -318,6 +327,14 @@ Movie.add_index(
         Movie,
         (Movie.maker_name,),
         name="movie_maker_name",
+    )
+)
+Movie.add_index(
+    peewee.ModelIndex(
+        Movie,
+        (Movie.cover_image_search_index_status, Movie.id),
+        name="movie_cover_image_search_index_status_id",
+        where=Movie.cover_image.is_null(False),
     )
 )
 
