@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pytest
 
-from src.model import Actor, Media, Movie, MovieActor, MovieTag, Tag
+from src.model import Actor, Media, Movie, MovieActor, MovieSeries, MovieTag, Tag
 
 
 def _create_movie(
@@ -129,3 +129,40 @@ def test_search_escapes_wildcards_and_rejects_invalid_queries(
         response = client.get("/movies", headers=auth_headers, params={"query": bad_query})
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "invalid_movie_filter"
+
+
+def test_search_matches_maker_director_and_series_with_relevance_priority(
+    client, auth_headers, search_movies
+):
+    series = MovieSeries.create(name="人妻温泉シリーズ")
+    title_match = Movie.create(
+        movie_number="PRE-001",
+        title="Prestige 精选",
+        release_date=datetime(2020, 1, 1),
+    )
+    maker_match = Movie.create(
+        movie_number="ABP-100",
+        title="普通标题",
+        maker_name="Prestige Studio",
+        release_date=datetime(2024, 6, 1),
+    )
+    director_match = Movie.create(
+        movie_number="SONE-200",
+        title="另一部作品",
+        director_name="鮫島",
+        release_date=datetime(2024, 5, 1),
+    )
+    series_match = Movie.create(
+        movie_number="JUX-300",
+        title="普通标题二",
+        series=series,
+        release_date=datetime(2024, 4, 1),
+    )
+
+    # 标题命中（score=3）仍排在厂商命中（score=5）之前。
+    assert _item_ids(_search(client, auth_headers, query="Prestige")) == [
+        title_match.id,
+        maker_match.id,
+    ]
+    assert _item_ids(_search(client, auth_headers, query="鮫島")) == [director_match.id]
+    assert _item_ids(_search(client, auth_headers, query="人妻温泉")) == [series_match.id]

@@ -7,7 +7,7 @@ from pydantic import Field, field_validator
 from src.schema.catalog.actors import ImageResource
 from src.schema.common.base import NonBlankStr, NonBlankStrList, SchemaModel
 from src.schema.common.batch import MAX_BATCH_ITEMS
-from src.schema.common.media import MediaSummaryResource
+from src.schema.common.media import MediaSummaryResource, MediaThumbnailGenerationState
 from src.schema.common.playlists import PlaylistSummaryResource
 
 
@@ -108,6 +108,7 @@ class MovieListItemResource(SchemaModel):
     can_play: bool = False
     media_count: int = 0
     media_items: list[MediaSummaryResource] = Field(default_factory=list)
+    actor_names: list[str] = Field(default_factory=list)
     # 影片级观看进度摘要；列表服务挂载，未挂载时为 None。
     watch_progress: MovieWatchProgressResource | None = None
 
@@ -174,6 +175,9 @@ class MovieMediaPointResource(SchemaModel):
 class MovieMediaResource(MediaSummaryResource):
     play_url: str
     playback_deliveries: list[Literal["proxy", "redirect"]]
+    thumbnail_generation_state: MediaThumbnailGenerationState = (
+        MediaThumbnailGenerationState.PENDING
+    )
     release_title: str | None = None
     release_description: str | None = None
     source_indexer: str | None = None

@@ -36,11 +36,14 @@ class ImportRequest(SchemaModel):
     media_kind: Literal["jav", "video"]
     library_id: int = Field(gt=0)
     source_ref: dict[str, Any]
+    source_label: str | None = Field(default=None, max_length=512)
     source_disposition: Literal["keep", "delete_after_commit", "in_place"] = "keep"
     collection_id: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_combination(self) -> "ImportRequest":
+        if self.source_label is not None:
+            self.source_label = self.source_label.strip() or None
         if self.media_kind == "jav" and self.collection_id is not None:
             raise ValueError("jav import does not support collection_id")
         return self
@@ -113,3 +116,31 @@ class ImportAcceptedResponse(SchemaModel):
     task_run_id: int
     task_key: str
     state: str
+
+
+class ImportTaskRunResource(SchemaModel):
+    """手动资源导入任务记录（不暴露宿主内部 source_ref 与完整 failed_files）。"""
+
+    id: int
+    task_name: str
+    media_kind: Literal["jav", "video"]
+    library_id: int | None = None
+    library_name: str | None = None
+    source_label: str | None = None
+    source_disposition: Literal["keep", "delete_after_commit", "in_place"] = "keep"
+    state: str
+    progress_current: int | None = None
+    progress_total: int | None = None
+    progress_text: str | None = None
+    result_text: str | None = None
+    imported_count: int = 0
+    skipped_count: int = 0
+    failed_count: int = 0
+    unresolved_failed_file_count: int = 0
+    skipped_file_count: int = 0
+    has_warning: bool = False
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime

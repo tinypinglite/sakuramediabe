@@ -26,6 +26,7 @@ from src.model import (
     Movie,
     MovieActor,
     MovieRating,
+    MovieSeries,
     MovieTag,
     RatingDimension,
     Tag,
@@ -60,6 +61,7 @@ WATCHED_REMAINING_SECONDS = 600
 WATCHED_MIN_RATIO_NUMERATOR = 4
 WATCHED_MIN_RATIO_DENOMINATOR = 5
 WATCHING_MIN_POSITION_SECONDS = 10
+DEFAULT_LIST_ACTOR_NAMES_LIMIT = 3
 
 RESOLUTION_LEVELS = (
     ("8K", 7),
@@ -168,8 +170,56 @@ def attach_watch_progress(movies: Sequence[Movie]) -> None:
         movie.watch_progress = progress_by_movie.get(movie.movie_number)
 
 
+def attach_movie_list_actors(
+    movies: Sequence[Movie], *, max_per_movie: int = DEFAULT_LIST_ACTOR_NAMES_LIMIT
+) -> None:
+    """为一批影片批量装配展示用演员名（女优优先、去重，默认最多 3 位）。"""
+    movie_ids = list({movie.id for movie in movies if getattr(movie, "id", None)})
+    if not movie_ids:
+        for movie in movies:
+            movie.actor_names = []
+        return
+
+    rows = (
+        MovieActor.select(
+            MovieActor.movie.alias("movie_id"),
+            Actor.name,
+            Actor.display_name_override,
+            Actor.gender,
+        )
+        .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
+        .where(MovieActor.movie.in_(movie_ids))
+        .order_by(
+            Case(None, [(Actor.gender == FEMALE_GENDER, 0)], 1),
+            MovieActor.id.asc(),
+        )
+        .dicts()
+    )
+    names_by_movie_id: dict[int, list[str]] = {}
+    seen_by_movie_id: dict[int, set[str]] = {}
+    for row in rows:
+        movie_id = int(row["movie_id"])
+        names = names_by_movie_id.setdefault(movie_id, [])
+        if len(names) >= max_per_movie:
+            continue
+        display_name = (
+            (row["display_name_override"] or "").strip()
+            or (row["name"] or "").strip()
+        )
+        if not display_name:
+            continue
+        seen = seen_by_movie_id.setdefault(movie_id, set())
+        if display_name in seen:
+            continue
+        seen.add(display_name)
+        names.append(display_name)
+
+    for movie in movies:
+        movie.actor_names = names_by_movie_id.get(movie.id, [])
+
+
 def attach_movie_list_media(movies: Sequence[Movie]) -> None:
-    """为一批影片批量装配媒体摘要、``can_play`` 与观看进度。"""
+    """为一批影片批量装配媒体摘要、``can_play``、演员名与观看进度。"""
     from src.service.playback.media_read_service import list_movie_media_summaries
 
     summaries = list_movie_media_summaries([movie.movie_number for movie in movies])
@@ -178,6 +228,7 @@ def attach_movie_list_media(movies: Sequence[Movie]) -> None:
         movie.media_count = len(movie.media_items)
         movie.can_play = any(media.valid for media in movie.media_items)
     attach_watch_progress(movies)
+    attach_movie_list_actors(movies)
 
 
 def hydrate_movie_cards(movies: Sequence[Movie]) -> list[MovieListItemResource]:
@@ -559,10 +610,22 @@ def _number_search_target(term: str):
 
 
 def _search_term_conditions(term: str) -> list:
-    conditions = [Movie.title.contains(term)]
+    conditions = [
+        Movie.title.contains(term),
+        Movie.maker_name.contains(term),
+        Movie.director_name.contains(term),
+    ]
     number_expression, number_key = _number_search_target(term)
     if number_expression is not None:
         conditions.append(number_expression.contains(number_key))
+    series_ids = [
+        series.id
+        for series in MovieSeries.select(MovieSeries.id).where(
+            MovieSeries.name.contains(term)
+        )
+    ]
+    if series_ids:
+        conditions.append(Movie.series.in_(series_ids))
     variants = han_script_variants(term)
     actor_ids = [
         actor.id

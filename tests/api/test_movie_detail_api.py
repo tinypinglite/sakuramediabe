@@ -56,9 +56,14 @@ def test_movie_detail_exposes_media_metadata_deliveries_and_validity(
         source_indexer="indexer-a",
         info_hash="0123456789abcdef0123456789abcdef01234567",
         download_task_id=77,
+        thumbnail_generation_state=Media.THUMBNAIL_STATE_RETRY_WAIT,
     )
     invalid_media = Media.create(
-        movie=movie, library=library, file_name="invalid.mp4", valid=False
+        movie=movie,
+        library=library,
+        file_name="invalid.mp4",
+        valid=False,
+        thumbnail_generation_state=Media.THUMBNAIL_STATE_TERMINAL,
     )
     tag = MediaTag.create(name="detail-tag", include_terms=["detail"], exclude_terms=[])
     MediaMediaTag.create(media=valid_media, tag=tag)
@@ -74,6 +79,7 @@ def test_movie_detail_exposes_media_metadata_deliveries_and_validity(
     assert valid_item["library_name"] == "detail-library"
     assert valid_item["playback_deliveries"] == ["proxy", "redirect"]
     assert valid_item["play_url"] != ""
+    assert valid_item["thumbnail_generation_state"] == Media.THUMBNAIL_STATE_RETRY_WAIT
     assert valid_item["tags"] == [{"id": tag.id, "name": "detail-tag"}]
     assert valid_item["is_media_tags_manually_managed"] is False
     assert valid_item["release_title"] == "DETAIL-001 1080p"
@@ -82,6 +88,7 @@ def test_movie_detail_exposes_media_metadata_deliveries_and_validity(
     assert valid_item["info_hash"] == "0123456789abcdef0123456789abcdef01234567"
     assert valid_item["download_task_id"] == 77
     assert media_by_id[invalid_media.id]["play_url"] == ""
+    assert media_by_id[invalid_media.id]["thumbnail_generation_state"] == Media.THUMBNAIL_STATE_TERMINAL
 
 
 def test_movie_detail_points_include_orphans_without_duplicate_offsets(

@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+import peewee
 from loguru import logger
 
 from src.common.errors import ApiError
+from src.common.utils import safe_int
 from src.common.media_import_status import (
     FAILURE_REASON_METADATA_AUTH_FAILED,
     FAILURE_REASON_METADATA_AUTH_REQUIRED,
@@ -21,15 +23,19 @@ from src.common.media_import_status import (
 )
 from src.i18n import translate
 from src.model import BackgroundTaskRun, DownloadTask, MediaLibrary, get_database
+from src.schema.common.pagination import PageResponse
 from src.schema.system.activity import NotificationResource
 from src.schema.transfers.media_import import (
     ImportAcceptedResponse,
     ImportFailedItemResource,
     ImportMetadataSearchResponse,
     ImportRequest,
+    ImportTaskRunResource,
 )
+from src.service.helpers import validate_page
 from src.service.playback.provider_helpers import library_import_scope_key
 from src.service.system.activity import NotificationDraft, notifications, task_runs
+from src.service.system.activity.task_text import has_failed_summary
 
 IMPORT_TASK_KEY = "library_import"
 MANUAL_SEARCH_FAILURE_REASONS = frozenset(
@@ -235,6 +241,7 @@ def enqueue(
                     },
                 )
         params = request.model_dump()
+        params["library_name"] = library.name
         params["download_task_id"] = download_task_id
         if plugin_id is not None:
             # 归属标记只给插件门面回读自己的任务用，不参与导入语义。
@@ -340,6 +347,158 @@ def enqueue_batch(
                 "download_task_import_conflict",
                 "部分下载任务已被其它导入任务占用",
             )
+
+
+def _summary_int(summary: dict[str, Any], key: str) -> int:
+    value = summary.get(key)
+    if isinstance(value, bool):
+        return 0
+    return safe_int(value, default=0) or 0
+
+
+def _normalized_non_blank_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _to_import_task_run_resource(
+    task_run: BackgroundTaskRun,
+    library_names: dict[int, str],
+) -> ImportTaskRunResource:
+    params = task_run.params if isinstance(task_run.params, dict) else {}
+    summary = task_run.result_summary if isinstance(task_run.result_summary, dict) else {}
+    raw_library_id = params.get("library_id")
+    library_id = (
+        None
+        if isinstance(raw_library_id, bool)
+        else safe_int(raw_library_id, default=None)
+    )
+    library_name = (
+        library_names.get(library_id) if library_id is not None else None
+    ) or _normalized_non_blank_str(params.get("library_name"))
+    raw_disposition = params.get("source_disposition")
+    source_disposition = (
+        raw_disposition
+        if raw_disposition in {"keep", "delete_after_commit", "in_place"}
+        else "keep"
+    )
+    failed_files = [
+        item
+        for item in (summary.get("failed_files") or ())
+        if isinstance(item, dict)
+    ]
+    unresolved_failed_file_count = sum(
+        1
+        for item in failed_files
+        if item.get("kind") != "skipped" and item.get("state") != "resolved"
+    )
+    skipped_file_count = sum(
+        1 for item in failed_files if item.get("kind") == "skipped"
+    )
+    return ImportTaskRunResource(
+        id=task_run.id,
+        task_name=task_run.task_name,
+        media_kind="video" if params.get("media_kind") == "video" else "jav",
+        library_id=library_id,
+        library_name=library_name,
+        source_label=_normalized_non_blank_str(params.get("source_label")),
+        source_disposition=source_disposition,
+        state=task_run.state,
+        progress_current=task_run.progress_current,
+        progress_total=task_run.progress_total,
+        progress_text=task_run.progress_text,
+        result_text=task_run.result_text,
+        imported_count=_summary_int(summary, "imported_count"),
+        skipped_count=_summary_int(summary, "skipped_count"),
+        failed_count=_summary_int(summary, "failed_count"),
+        unresolved_failed_file_count=unresolved_failed_file_count,
+        skipped_file_count=skipped_file_count,
+        has_warning=has_failed_summary(summary),
+        error_message=task_run.error_message,
+        started_at=task_run.started_at,
+        finished_at=task_run.finished_at,
+        created_at=task_run.created_at,
+        updated_at=task_run.updated_at,
+    )
+
+
+def list_manual_imports(
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    media_kind: str | None = None,
+) -> PageResponse[ImportTaskRunResource]:
+    """分页返回手动资源导入任务，排除下载自动/重导、失败项重试与插件导入。"""
+    validate_page(page, page_size, error_code="invalid_pagination")
+    params_jsonb = peewee.fn.NULLIF(
+        peewee.fn.BTRIM(BackgroundTaskRun.params), ""
+    ).cast("jsonb")
+    media_kind_expr = peewee.fn.jsonb_extract_path_text(params_jsonb, "media_kind")
+    media_kind_cond = (
+        media_kind_expr == media_kind
+        if media_kind is not None
+        else media_kind_expr.in_(("jav", "video"))
+    )
+    state_rank = peewee.Case(
+        None,
+        (
+            (BackgroundTaskRun.state == "running", 0),
+            (BackgroundTaskRun.state == "pending", 1),
+        ),
+        2,
+    )
+    query = (
+        BackgroundTaskRun.select()
+        .where(
+            (BackgroundTaskRun.task_key == IMPORT_TASK_KEY)
+            & (BackgroundTaskRun.trigger_type == "manual")
+            & BackgroundTaskRun.params.is_null(False)
+            & media_kind_cond
+            & peewee.fn.jsonb_extract_path_text(
+                params_jsonb, "download_task_id"
+            ).is_null(True)
+            & peewee.fn.jsonb_extract_path_text(
+                params_jsonb, "download_tasks"
+            ).is_null(True)
+            & (
+                peewee.fn.COALESCE(
+                    peewee.fn.jsonb_extract_path_text(params_jsonb, "mode"), ""
+                )
+                != "retry_failed_file"
+            )
+            & peewee.fn.jsonb_extract_path_text(params_jsonb, "plugin_id").is_null(
+                True
+            )
+        )
+        .order_by(state_rank.asc(), BackgroundTaskRun.id.desc())
+    )
+    total = query.count()
+    rows = list(query.offset((page - 1) * page_size).limit(page_size))
+    library_ids = {
+        lib_id
+        for row in rows
+        if isinstance(row.params, dict)
+        and not isinstance(row.params.get("library_id"), bool)
+        and (lib_id := safe_int(row.params.get("library_id"), default=None)) is not None
+    }
+    library_names = (
+        {
+            lib.id: lib.name
+            for lib in MediaLibrary.select(MediaLibrary.id, MediaLibrary.name).where(
+                MediaLibrary.id.in_(list(library_ids))
+            )
+        }
+        if library_ids
+        else {}
+    )
+    return PageResponse[ImportTaskRunResource](
+        items=[_to_import_task_run_resource(row, library_names) for row in rows],
+        page=page,
+        page_size=page_size,
+        total=total,
+    )
 
 
 def list_failed_items(task_run_id: int) -> list[ImportFailedItemResource]:

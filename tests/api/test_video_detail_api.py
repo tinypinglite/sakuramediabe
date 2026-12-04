@@ -39,10 +39,19 @@ def test_video_detail_deliveries_and_media_validity(
     library = make_library("video-validity-library", provider_key="pornbox")
     mixed = VideoItem.create(title="mixed validity")
     invalid_media = Media.create(
-        video_item=mixed, library=library, file_name="invalid.mp4", duration_seconds=999, valid=False
+        video_item=mixed,
+        library=library,
+        file_name="invalid.mp4",
+        duration_seconds=999,
+        valid=False,
+        thumbnail_generation_state=Media.THUMBNAIL_STATE_TERMINAL,
     )
     valid_media = Media.create(
-        video_item=mixed, library=library, file_name="valid.mp4", duration_seconds=60
+        video_item=mixed,
+        library=library,
+        file_name="valid.mp4",
+        duration_seconds=60,
+        thumbnail_generation_state=Media.THUMBNAIL_STATE_RETRY_WAIT,
     )
     all_invalid = VideoItem.create(title="all invalid")
     only_invalid = Media.create(
@@ -61,14 +70,17 @@ def test_video_detail_deliveries_and_media_validity(
     media_by_id = {item["media_id"]: item for item in mixed_body["media_items"]}
     assert media_by_id[invalid_media.id]["valid"] is False
     assert media_by_id[invalid_media.id]["play_url"] == ""
+    assert media_by_id[invalid_media.id]["thumbnail_generation_state"] == Media.THUMBNAIL_STATE_TERMINAL
     assert media_by_id[valid_media.id]["play_url"] != ""
     assert media_by_id[valid_media.id]["playback_deliveries"] == ["proxy", "redirect"]
+    assert media_by_id[valid_media.id]["thumbnail_generation_state"] == Media.THUMBNAIL_STATE_RETRY_WAIT
 
     invalid_body = client.get(f"/videos/{all_invalid.id}", headers=auth_headers).json()
     assert invalid_body["can_play"] is False
     assert invalid_body["duration_seconds"] == 0
     assert invalid_body["media_items"][0]["media_id"] == only_invalid.id
     assert invalid_body["media_items"][0]["play_url"] == ""
+    assert invalid_body["media_items"][0]["thumbnail_generation_state"] == Media.THUMBNAIL_STATE_PENDING
 
 
 def test_video_update_cover_and_rejects_foreign_thumbnail(

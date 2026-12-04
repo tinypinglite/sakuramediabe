@@ -7,6 +7,7 @@ from pydantic import Field
 from src.schema.catalog.actors import ImageResource
 from src.schema.common.base import SchemaModel, UniquePositiveIntList
 from src.schema.common.batch import MAX_BATCH_ITEMS
+from src.schema.common.media import MediaThumbnailGenerationState
 from src.schema.common.media_tags import MediaTagBriefResource
 from src.schema.videos.items import VideoCollectionRef
 
@@ -16,14 +17,6 @@ class MediaPointKind(str, Enum):
     JAV = "jav"
     VIDEO = "video"
     ALL = "all"
-
-
-class MediaThumbnailGenerationState(str, Enum):
-    # 由 Media 持久化：成功产物仍在 MediaThumbnail，状态用于列表筛选与运维处置。
-    PENDING = "pending"
-    RETRY_WAIT = "retry_wait"
-    TERMINAL = "terminal"
-    SUCCEEDED = "succeeded"
 
 
 class MediaThumbnailResetRequest(SchemaModel):

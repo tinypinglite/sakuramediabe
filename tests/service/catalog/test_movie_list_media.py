@@ -346,3 +346,32 @@ def test_resolution_tiers_use_highest_valid_media_across_movies_and_playlists(te
             result = list_fn(resolution=tier)
             assert sorted(item.movie_number for item in result.items) == expected
             assert result.total == len(expected)
+
+
+def test_movie_cards_attach_actor_names_with_female_priority_override_and_limit(
+    test_db,
+):
+    male = Actor.create(name="男优甲", gender=2)
+    female_override = Actor.create(
+        name="原名A", display_name_override="显示名A", gender=1
+    )
+    female_two = Actor.create(name="女优B", gender=1)
+    female_three = Actor.create(name="女优C", gender=1)
+    female_four = Actor.create(name="女优D", gender=1)
+    duplicate_name = Actor.create(name="显示名A", gender=1)
+
+    with_actors = Movie.create(movie_number="ACT-001", title="with actors")
+    Movie.create(movie_number="ACT-002", title="no actors")
+
+    # 故意先插男优，再插重复显示名与多位女优，验证女优优先、去重和 3 人上限。
+    MovieActor.create(movie=with_actors, actor=male)
+    MovieActor.create(movie=with_actors, actor=female_override)
+    MovieActor.create(movie=with_actors, actor=duplicate_name)
+    MovieActor.create(movie=with_actors, actor=female_two)
+    MovieActor.create(movie=with_actors, actor=female_three)
+    MovieActor.create(movie=with_actors, actor=female_four)
+
+    result = movie_query_service.list_movies()
+    by_number = {item.movie_number: item for item in result.items}
+    assert by_number["ACT-001"].actor_names == ["显示名A", "女优B", "女优C"]
+    assert by_number["ACT-002"].actor_names == []

@@ -1,9 +1,18 @@
+from enum import Enum
 from typing import Any
 
 from pydantic import Field
 
 from src.schema.common.base import SchemaModel
 from src.schema.common.media_tags import MediaTagBriefResource
+
+
+class MediaThumbnailGenerationState(str, Enum):
+    # 由 Media 持久化：成功产物仍在 MediaThumbnail，状态用于列表筛选与详情/运维展示。
+    PENDING = "pending"
+    RETRY_WAIT = "retry_wait"
+    TERMINAL = "terminal"
+    SUCCEEDED = "succeeded"
 
 
 class MediaSummaryResource(SchemaModel):
