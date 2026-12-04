@@ -49,6 +49,10 @@ class SmartPlaylistFilterResource(SchemaModel):
     actor_age_max: int | None = None
     heat_min: int | None = None
     heat_max: int | None = None
+    cover_appeal_min: float | None = None
+    cover_appeal_max: float | None = None
+    media_appeal_min: float | None = None
+    media_appeal_max: float | None = None
     actor_ids: list[int] = Field(default_factory=list)
     actor_match: TagMatchMode = TagMatchMode.OR
 
@@ -107,6 +111,15 @@ class SmartPlaylistFilterResource(SchemaModel):
             and self.heat_min > self.heat_max
         ):
             raise ValueError("heat_min 不能大于 heat_max")
+        for field_name, min_val, max_val in (
+            ("cover_appeal", self.cover_appeal_min, self.cover_appeal_max),
+            ("media_appeal", self.media_appeal_min, self.media_appeal_max),
+        ):
+            for bound in (min_val, max_val):
+                if bound is not None and (bound < 0 or bound > 100):
+                    raise ValueError(f"{field_name} 超出可用范围")
+            if min_val is not None and max_val is not None and min_val > max_val:
+                raise ValueError(f"{field_name}_min 不能大于 {field_name}_max")
         return self
 
 

@@ -837,6 +837,9 @@ def set_movie_cover_image(
                         movie_id, plugin_id, new_cover.id, expected_revision
                     ):
                         raise _ImageWriteConflict()
+                    Movie.update(cover_appeal_version=None).where(
+                        Movie.id == movie_id
+                    ).execute()
             except _ImageWriteConflict:
                 return False
             if old_cover is not None and old_cover.id != new_cover.id:

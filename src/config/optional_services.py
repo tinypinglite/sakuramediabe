@@ -27,7 +27,7 @@ def require_image_search() -> None:
 
 
 def job_disabled_reason(task_key: str) -> str | None:
-    if task_key == "image_search_index" and not image_search_enabled():
+    if task_key in {"image_search_index", "movie_visual_appeal_sync"} and not image_search_enabled():
         return translate(
             "system.job_disabled.image_search",
             default="图片与文字搜图未启用",

@@ -46,6 +46,10 @@ def list_tag_movies(
     maker_name: str | None = Query(default=None),
     heat_min: int | None = Query(default=None, ge=0),
     heat_max: int | None = Query(default=None, ge=0),
+    cover_appeal_min: float | None = Query(default=None, ge=0, le=100),
+    cover_appeal_max: float | None = Query(default=None, ge=0, le=100),
+    media_appeal_min: float | None = Query(default=None, ge=0, le=100),
+    media_appeal_max: float | None = Query(default=None, ge=0, le=100),
     page: int = 1,
     page_size: int = 20,
 ):
@@ -63,6 +67,10 @@ def list_tag_movies(
         ),
         heat_min=heat_min,
         heat_max=heat_max,
+        cover_appeal_min=cover_appeal_min,
+        cover_appeal_max=cover_appeal_max,
+        media_appeal_min=media_appeal_min,
+        media_appeal_max=media_appeal_max,
         page=page,
         page_size=page_size,
     )

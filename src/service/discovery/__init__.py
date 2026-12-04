@@ -18,6 +18,8 @@ _SUBMODULES = frozenset(
         "recommendation_service",
         "roam_service",
         "taste_profile_service",
+        "visual_appeal_scorer",
+        "visual_appeal_sync_service",
     }
 )
 
@@ -78,6 +80,8 @@ __all__ = [
     "recommendation_service",
     "roam_service",
     "taste_profile_service",
+    "visual_appeal_scorer",
+    "visual_appeal_sync_service",
 ]
 
 

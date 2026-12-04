@@ -324,6 +324,10 @@ def _reset_for_rebuild(*, store, plot_store, embedder) -> dict[str, int]:
         plot_images_reset = MoviePlotImage.update(
             image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
         ).execute()
+        Movie.update(
+            cover_appeal_version=None,
+            media_appeal_version=None,
+        ).execute()
         set_indexed_space(space.space_id)
     return {
         "sessions_deleted": int(sessions_deleted),
@@ -485,6 +489,11 @@ def index_pending_images(
             stats["processed_thumbnails"] += len(thumbnails)
             stats["successful_thumbnails"] += successful
             stats["failed_thumbnails"] += failed
+            if successful > 0:
+                thumb_movie_ids = list({item.media.movie.id for item in thumbnails})
+                Movie.update(media_appeal_version=None).where(
+                    Movie.id.in_(thumb_movie_ids)
+                ).execute()
         if plot_images:
             successful, failed = _index_image_batch(
                 plot_images,
@@ -505,6 +514,11 @@ def index_pending_images(
             stats["processed_plot_images"] += len(plot_images)
             stats["successful_plot_images"] += successful
             stats["failed_plot_images"] += failed
+            if successful > 0:
+                plot_movie_ids = list({item.movie_id for item in plot_images})
+                Movie.update(cover_appeal_version=None).where(
+                    Movie.id.in_(plot_movie_ids)
+                ).execute()
 
         if progress_callback is not None and time.monotonic() >= next_progress_at:
             progress_summary = emit_index_progress(_pending_image_count())

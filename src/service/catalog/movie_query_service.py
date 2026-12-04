@@ -305,6 +305,10 @@ class MovieListFilter:
     number_source: MovieNumberSource = MovieNumberSource.ALL
     heat_min: int | None = None
     heat_max: int | None = None
+    cover_appeal_min: float | None = None
+    cover_appeal_max: float | None = None
+    media_appeal_min: float | None = None
+    media_appeal_max: float | None = None
     resolution: str | None = None
     resolutions: list[str] | None = None
     blacklisted: bool = False
@@ -323,13 +327,21 @@ class MovieListFilter:
 
 FEMALE_GENDER = 1
 
-MOVIE_LIST_NULLABLE_SORT_FIELDS = {"release_date", "subscribed_at", "my_score"}
+MOVIE_LIST_NULLABLE_SORT_FIELDS = {
+    "release_date",
+    "subscribed_at",
+    "my_score",
+    "cover_appeal_score",
+    "media_appeal_score",
+}
 MOVIE_LIST_SORT_FIELD_MAP = {
     "release_date": Movie.release_date,
     "added_at": Movie.id,
     "subscribed_at": Movie.subscribed_at,
     "heat": Movie.heat,
     "my_score": MovieRating.total_score,
+    "cover_appeal_score": Movie.cover_appeal_score,
+    "media_appeal_score": Movie.media_appeal_score,
 }
 
 
@@ -518,7 +530,21 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
 
     filtered_query = apply_numeric_range_filters(
         filtered_query,
-        (("heat", Movie.heat, f.heat_min, f.heat_max),),
+        (
+            ("heat", Movie.heat, f.heat_min, f.heat_max),
+            (
+                "cover_appeal",
+                Movie.cover_appeal_score,
+                f.cover_appeal_min,
+                f.cover_appeal_max,
+            ),
+            (
+                "media_appeal",
+                Movie.media_appeal_score,
+                f.media_appeal_min,
+                f.media_appeal_max,
+            ),
+        ),
         error_code="invalid_movie_filter",
     )
     resolutions = _effective_list(f.resolutions, f.resolution)

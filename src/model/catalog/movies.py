@@ -91,6 +91,18 @@ class Movie(TimestampedMixin, BaseModel):
         max_length=128, null=True, verbose_name="热度公式版本"
     )
     heat = peewee.IntegerField(null=False, default=0)
+    cover_appeal_score = peewee.FloatField(
+        null=True, verbose_name="封面剧照视觉吸引力分"
+    )
+    cover_appeal_version = peewee.CharField(
+        max_length=64, null=True, verbose_name="封面剧照打分版本"
+    )
+    media_appeal_score = peewee.FloatField(
+        null=True, verbose_name="正片画面视觉吸引力分"
+    )
+    media_appeal_version = peewee.CharField(
+        max_length=64, null=True, verbose_name="正片画面打分版本"
+    )
     is_collection = peewee.BooleanField(null=False, default=False, index=True)
     is_subscribed = peewee.BooleanField(null=False, default=False, index=True)
     is_blacklisted = peewee.BooleanField(null=False, default=False, index=True)
@@ -262,6 +274,26 @@ Movie.add_index(
             peewee.Ordering(Movie.id, "DESC"),
         ),
         name="movie_heat_sort",
+    )
+)
+Movie.add_index(
+    peewee.ModelIndex(
+        Movie,
+        (
+            peewee.Ordering(Movie.cover_appeal_score, "DESC", nulls="last"),
+            peewee.Ordering(Movie.id, "DESC", nulls="last"),
+        ),
+        name="movie_cover_appeal_score_sort",
+    )
+)
+Movie.add_index(
+    peewee.ModelIndex(
+        Movie,
+        (
+            peewee.Ordering(Movie.media_appeal_score, "DESC", nulls="last"),
+            peewee.Ordering(Movie.id, "DESC", nulls="last"),
+        ),
+        name="movie_media_appeal_score_sort",
     )
 )
 # 订阅影片总数是高频状态摘要；部分索引只覆盖有效订阅，避免计数回表。
