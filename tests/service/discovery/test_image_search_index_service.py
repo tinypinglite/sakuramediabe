@@ -1,3 +1,5 @@
+import threading
+import zipfile
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +9,7 @@ from PIL import Image as PillowImage
 
 from src.api.exception.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
+from src.config.config import settings
 from src.model import (
     BackgroundTaskRun,
     Image,
@@ -546,3 +549,193 @@ def test_cover_image_search_filters_blacklisted_and_paginates(test_db):
 
     text_page = service.create_text_session_and_first_page("outdoor beach", page_size=2)
     assert [item.movie_number for item in text_page.items] == ["COV-001", "COV-002"]
+
+
+def test_index_pipeline_overlaps_inference_with_async_upsert_and_throttles_metadata_calls(
+    test_db, monkeypatch, tmp_path
+):
+    thumbnails, _, _, paths = _prepare_images(tmp_path, thumbnail_count=4, plot_count=0)
+    _patch_image_files(monkeypatch, paths)
+    monkeypatch.setattr("src.config.config.settings.image_search.index_upsert_batch_size", 2)
+    monkeypatch.setattr("src.config.config.settings.image_search.inference_batch_size", 2)
+
+    upsert_started = threading.Event()
+    second_embed_started = threading.Event()
+    overlapped = False
+
+    class _BlockingUpsertStore(_Store):
+        def upsert_records(self, records) -> None:
+            nonlocal overlapped
+            if not self.batches:
+                upsert_started.set()
+                overlapped = second_embed_started.wait(timeout=5.0)
+            super().upsert_records(records)
+
+    class _CountingEmbedder(_Embedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.describe_calls = 0
+            self.embed_calls = 0
+
+        def describe(self):
+            self.describe_calls += 1
+            return super().describe()
+
+        def embed_images(self, payloads):
+            self.embed_calls += 1
+            if self.embed_calls == 2:
+                assert upsert_started.wait(timeout=5.0)
+                second_embed_started.set()
+            return super().embed_images(payloads)
+
+    pending_count_calls = 0
+    real_pending_count = image_search_index_service._pending_image_count
+
+    def spy_pending_count() -> int:
+        nonlocal pending_count_calls
+        pending_count_calls += 1
+        return real_pending_count()
+
+    monkeypatch.setattr(
+        image_search_index_service, "_pending_image_count", spy_pending_count
+    )
+
+    store = _BlockingUpsertStore("thumbnail")
+    embedder = _CountingEmbedder()
+    progress: list[dict] = []
+
+    stats = image_search_index_service.index_pending_images(
+        store=store,
+        plot_store=_Store("plot"),
+        cover_store=_Store("cover"),
+        embedder=embedder,
+        progress_callback=progress.append,
+    )
+
+    assert overlapped is True
+    assert embedder.describe_calls == 1
+    # 仅任务开始和结束各统计一次全表 pending，运行中不重复全表 COUNT(*)。
+    assert pending_count_calls == 2
+    assert (stats["processed"], stats["succeeded"], stats["pending"]) == (4, 4, 0)
+    assert all(
+        MediaThumbnail.get_by_id(t.id).image_search_index_status
+        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+        for t in thumbnails
+    )
+
+
+def test_index_pipeline_enables_two_in_flight_chunks_and_isolates_later_upsert_failure(
+    test_db, monkeypatch, tmp_path
+):
+    thumbnails, _, _, paths = _prepare_images(tmp_path, thumbnail_count=6, plot_count=0)
+    _patch_image_files(monkeypatch, paths)
+    monkeypatch.setattr("src.config.config.settings.image_search.index_upsert_batch_size", 2)
+    monkeypatch.setattr("src.config.config.settings.image_search.inference_batch_size", 1)
+
+    lock = threading.Lock()
+    active_calls = 0
+    peak_active_calls = 0
+    call_index = 0
+    second_chunk_entered = threading.Event()
+    third_chunk_entered = threading.Event()
+
+    class _ConcurrentEmbedder(_Embedder):
+        def embed_images(self, payloads):
+            nonlocal active_calls, peak_active_calls, call_index
+            with lock:
+                call_index += 1
+                my_index = call_index
+                active_calls += 1
+                peak_active_calls = max(peak_active_calls, active_calls)
+            try:
+                # 第 1 块快速返回以触发自适应 2 in-flight；第 2/3 块同步握手验证并发执行。
+                if my_index == 2:
+                    second_chunk_entered.set()
+                    assert third_chunk_entered.wait(timeout=5.0)
+                elif my_index == 3:
+                    assert second_chunk_entered.wait(timeout=5.0)
+                    third_chunk_entered.set()
+                return super().embed_images(payloads)
+            finally:
+                with lock:
+                    active_calls -= 1
+
+    class _FailSecondUpsertStore(_Store):
+        def upsert_records(self, records) -> None:
+            if len(self.batches) == 1:
+                raise RuntimeError("second batch qdrant failed")
+            super().upsert_records(records)
+
+    store = _FailSecondUpsertStore("thumbnail")
+    with pytest.raises(RuntimeError, match="second batch qdrant failed"):
+        image_search_index_service.index_pending_images(
+            store=store,
+            plot_store=_Store("plot"),
+            cover_store=_Store("cover"),
+            embedder=_ConcurrentEmbedder(),
+        )
+
+    assert peak_active_calls == 2
+    # 第 1 批（已成功写入 Qdrant）提交为 SUCCESS；失败的第 2 批及后续批次保持 PENDING。
+    statuses = [
+        MediaThumbnail.get_by_id(t.id).image_search_index_status for t in thumbnails
+    ]
+    assert statuses[:2] == [MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS] * 2
+    assert statuses[2:] == [MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING] * 4
+
+
+def test_index_pipeline_reads_packed_thumbnails_opening_zip_once(
+    test_db, monkeypatch, tmp_path
+):
+    image_root = tmp_path / "assets"
+    image_root.mkdir()
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(image_root))
+    monkeypatch.setattr("src.config.config.settings.image_search.index_upsert_batch_size", 10)
+    monkeypatch.setattr("src.config.config.settings.image_search.inference_batch_size", 4)
+
+    movie = Movie.create(movie_number="PACK-001", title="packed")
+    library = MediaLibrary.create(
+        name="pack-library", provider_key="test", provider_config={}
+    )
+    media = Media.create(movie=movie, library=library, file_name="pack.mp4")
+
+    pack_path = image_root / "movies" / "aa" / "PACK-001" / "media" / "1" / "thumbnails.zip"
+    pack_path.parent.mkdir(parents=True)
+    thumbnails = []
+    with zipfile.ZipFile(pack_path, "w", zipfile.ZIP_STORED) as archive:
+        for offset in range(4):
+            buf = BytesIO()
+            PillowImage.new("RGB", (12, 8), (offset * 40, 60, 90)).save(buf, format="JPEG")
+            archive.writestr(f"{offset}.jpg", buf.getvalue())
+            origin = f"movies/aa/PACK-001/media/1/thumbnails/{offset}.jpg"
+            thumbnails.append(
+                MediaThumbnail.create(
+                    media=media,
+                    image=Image.create(origin=origin),
+                    offset=offset,
+                )
+            )
+
+    opened_packs: list[Path] = []
+    real_zip_file = zipfile.ZipFile
+
+    def spy_zip_file(file, *args, **kwargs):
+        opened_packs.append(Path(file))
+        return real_zip_file(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip_file)
+
+    stats = image_search_index_service.index_pending_images(
+        store=_Store("thumbnail"),
+        plot_store=_Store("plot"),
+        cover_store=_Store("cover"),
+        embedder=_Embedder(),
+    )
+
+    assert opened_packs.count(pack_path) == 1
+    assert (stats["processed_thumbnails"], stats["successful_thumbnails"], stats["failed_thumbnails"]) == (4, 4, 0)
+    assert all(
+        MediaThumbnail.get_by_id(t.id).image_search_index_status
+        == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+        for t in thumbnails
+    )

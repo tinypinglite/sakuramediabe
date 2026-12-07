@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
 from src.common.file_signatures import resolve_image_file_path
@@ -37,6 +37,49 @@ def read_image_bytes(relative_path: str) -> bytes:
             # 条目缺失或包损坏属于异常状态：回退单文件，文件也不在则按缺失处理。
             pass
     return resolve_image_file_path(relative_path).read_bytes()
+
+
+def read_image_bytes_batch(
+    relative_paths: Sequence[str],
+) -> list[tuple[bytes | None, Exception | None]]:
+    """批量读取图片字节：同一 ZIP 包只打开一次，条目缺失或包损坏时回退单文件。"""
+    results: list[tuple[bytes | None, Exception | None]] = [
+        (None, None) for _ in relative_paths
+    ]
+    grouped_by_pack: dict[Path, list[tuple[int, str]]] = {}
+    loose_items: list[tuple[int, str]] = []
+
+    for index, relative_path in enumerate(relative_paths):
+        pack_path = image_pack_path(relative_path)
+        if pack_path is not None:
+            grouped_by_pack.setdefault(pack_path, []).append((index, relative_path))
+        else:
+            loose_items.append((index, relative_path))
+
+    for pack_path, entries in grouped_by_pack.items():
+        try:
+            if not pack_path.is_file():
+                loose_items.extend(entries)
+                continue
+            archive = zipfile.ZipFile(pack_path)
+        except (zipfile.BadZipFile, OSError):
+            loose_items.extend(entries)
+            continue
+        with archive:
+            for index, relative_path in entries:
+                entry_name = PurePosixPath(relative_path.replace("\\", "/")).name
+                try:
+                    results[index] = (archive.read(entry_name), None)
+                except (KeyError, zipfile.BadZipFile, OSError):
+                    loose_items.append((index, relative_path))
+
+    for index, relative_path in loose_items:
+        try:
+            results[index] = (resolve_image_file_path(relative_path).read_bytes(), None)
+        except Exception as exc:
+            results[index] = (None, exc)
+
+    return results
 
 
 def write_image_file(relative_path: str, data: bytes) -> None:

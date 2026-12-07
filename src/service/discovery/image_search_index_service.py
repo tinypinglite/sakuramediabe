@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
 
 from loguru import logger
 
 from src.common.errors import ApiError
-from src.common.image_store import read_image_bytes
+from src.common.image_store import read_image_bytes, read_image_bytes_batch
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.config.optional_services import image_search_enabled, require_image_search
@@ -56,8 +58,14 @@ INDEX_SPACE_STATE_REBUILD_REQUIRED = "rebuild_required"
 INDEX_SPACE_STATE_UNINITIALIZED = "uninitialized"
 INDEX_SPACE_STATE_UNAVAILABLE = "unavailable"
 IMAGE_SEARCH_INDEX_REBUILD_REQUIRED_ERROR_CODE = "image_search_index_rebuild_required"
-# 读图并发保持克制默认值，兼顾机械盘 NCQ 吞吐与宿主机 IO 余量，不向用户暴露额外调参。
-_IMAGE_READ_CONCURRENCY = 4
+# 有界流水线参数：提前预读与缓冲写库消除推理空闲期，同时把常驻内存控制在十余 MB 内。
+_PREFETCH_BATCH_LIMIT = 3
+_UPSERT_BUFFER_LIMIT = 3
+_MAX_IN_FLIGHT_INFERENCE = 2
+_PIPELINED_INFERENCE_MAX_CHUNK_SECONDS = 15.0
+_SPACE_CHECK_INTERVAL_SECONDS = 30.0
+# 保存默认读图函数引用，便于在不破坏单测 monkeypatch 的前提下启用同 ZIP 批量读优化。
+_DEFAULT_READ_IMAGE_BYTES = read_image_bytes
 
 
 @dataclass(frozen=True)
@@ -283,100 +291,89 @@ def _commit_statuses(
     return counts[0], counts[1]
 
 
-def _read_and_normalize_image(origin: str) -> bytes:
-    return _normalize_image_payload(read_image_bytes(origin))
+@dataclass(frozen=True)
+class _ImageSnapshot:
+    item_id: int
+    origin: str
+    meta: Any
 
 
-def _load_batch_payloads(
-    items: Sequence,
+@dataclass
+class _IndexQueue:
+    key: str
+    label: str
+    store: Any
+    model: Any
+    id_field: Any
+    status_field: Any
+    success_status: int
+    failed_status: int
+    query_factory: Callable[[], Any]
+    snapshot_builder: Callable[[object], _ImageSnapshot]
+    record_builder: Callable[[Any, list[float]], Any]
+    last_id: int = 0
+    exhausted: bool = False
+
+
+@dataclass
+class _PreparedBatch:
+    queue: _IndexQueue
+    total_count: int
+    remaining_chunks: int
+    failed_ids: list[int]
+    records: list[Any] = field(default_factory=list)
+    successful_ids: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _InFlightChunk:
+    batch: _PreparedBatch
+    snapshots: list[_ImageSnapshot]
+    future: Future[list[Sequence[float] | None]]
+    submitted_at: float
+
+
+@dataclass(frozen=True)
+class _PendingUpsert:
+    batch: _PreparedBatch
+    future: Future[None] | None
+
+
+def _load_snapshot_batch(
+    snapshots: Sequence[_ImageSnapshot],
     *,
-    origin_getter: Callable[[object], str],
-    read_executor: ThreadPoolExecutor | None,
-) -> list[tuple[object, str, bytes | None, Exception | None]]:
-    # 先在主线程提取 origin，避免工作线程触发 Peewee 延迟查询。
-    item_origins = [(item, origin_getter(item)) for item in items]
-    if read_executor is None or len(item_origins) <= 1:
-        results: list[tuple[object, str, bytes | None, Exception | None]] = []
-        for item, origin in item_origins:
-            try:
-                results.append((item, origin, _read_and_normalize_image(origin), None))
-            except Exception as exc:
-                results.append((item, origin, None, exc))
-        return results
-
-    futures = [
-        (item, origin, read_executor.submit(_read_and_normalize_image, origin))
-        for item, origin in item_origins
-    ]
-    results = []
-    for item, origin, future in futures:
-        try:
-            results.append((item, origin, future.result(), None))
-        except Exception as exc:
-            results.append((item, origin, None, exc))
-    return results
-
-
-def _index_image_batch(
-    items: Sequence,
-    inference_batch_size: int,
-    *,
-    embedder,
     label: str,
-    store,
-    model,
-    record_builder,
-    record_id_getter,
-    success_status: int,
-    failed_status: int,
-    origin_getter: Callable[[object], str] = lambda item: item.image.origin,
-    status_field=None,
-    read_executor: ThreadPoolExecutor | None = None,
-) -> tuple[int, int]:
-    loaded = _load_batch_payloads(
-        items,
-        origin_getter=origin_getter,
-        read_executor=read_executor,
-    )
-    valid_pairs: list[tuple[object, bytes]] = []
+) -> tuple[list[tuple[_ImageSnapshot, bytes]], list[int]]:
+    # 生产环境走同 ZIP 单次打开批量读；若测试替换了 read_image_bytes 则尊重替换函数。
+    if read_image_bytes is _DEFAULT_READ_IMAGE_BYTES:
+        raw_results = read_image_bytes_batch([item.origin for item in snapshots])
+    else:
+        raw_results = []
+        for item in snapshots:
+            try:
+                raw_results.append((read_image_bytes(item.origin), None))
+            except Exception as exc:
+                raw_results.append((None, exc))
+
+    valid_pairs: list[tuple[_ImageSnapshot, bytes]] = []
     failed_ids: list[int] = []
-    for item, origin, payload, exc in loaded:
-        if exc is not None or payload is None:
-            # 单张图读取/解码失败只跳过该图，不能中断整批索引。
-            logger.warning(
-                "{} is unavailable id={} origin={} detail={}",
-                label,
-                item.id,
-                origin,
-                exc,
-            )
-            failed_ids.append(item.id)
-            continue
-        valid_pairs.append((item, payload))
-
-    records = []
-    for start in range(0, len(valid_pairs), inference_batch_size):
-        chunk = valid_pairs[start : start + inference_batch_size]
-        valid_items = [item for item, _ in chunk]
-        payloads = [payload for _, payload in chunk]
-        for item, vector in zip(valid_items, _embed_image_payloads(embedder, payloads)):
-            if vector is None:
-                logger.warning("Embedding service rejected {} id={}", label, item.id)
-                failed_ids.append(item.id)
+    for item, (raw_bytes, exc) in zip(snapshots, raw_results):
+        if exc is None and raw_bytes is not None:
+            try:
+                valid_pairs.append((item, _normalize_image_payload(raw_bytes)))
                 continue
-            records.append(record_builder(item, [float(v) for v in vector]))
-
-    if records:
-        store.upsert_records(records)
-    successful_ids = [record_id_getter(record) for record in records]
-    return _commit_statuses(
-        model,
-        successful_ids,
-        failed_ids,
-        success_status=success_status,
-        failed_status=failed_status,
-        status_field=status_field,
-    )
+            except Exception as norm_exc:
+                exc = norm_exc
+        # 单张图读取/解码失败只跳过该图，不能中断整批索引。
+        logger.warning(
+            "{} is unavailable id={} origin={} detail={}",
+            label,
+            item.item_id,
+            item.origin,
+            exc,
+        )
+        failed_ids.append(item.item_id)
+    return valid_pairs, failed_ids
 
 
 def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str, int]:
@@ -531,6 +528,9 @@ def index_pending_images(
                 summary_patch=build_summary(_pending_image_count()),
             )
 
+    remaining_pending = 0
+    next_progress_at = 0.0
+    next_log_at = 0.0
     if progress_callback is not None:
         emit_progress(
             progress_callback,
@@ -540,114 +540,180 @@ def index_pending_images(
             text_params={"stage": stage_count, "stages": stage_count},
         )
         pending_images = _pending_image_count()
+        remaining_pending = pending_images
         logger.info("Image search index started pending_images={}", pending_images)
         emit_index_progress(pending_images)
         next_progress_at = time.monotonic() + 2
         next_log_at = time.monotonic() + 30
 
-    with ThreadPoolExecutor(max_workers=_IMAGE_READ_CONCURRENCY) as read_executor:
-        while True:
-            thumbnails = list(
-                _pending_thumbnail_query()
-                .order_by(MediaThumbnail.id.asc())
-                .limit(work_batch_size)
-            )
-            plot_images = list(
-                _pending_plot_image_query()
-                .order_by(MoviePlotImage.id.asc())
-                .limit(work_batch_size)
-            )
-            cover_images = list(
-                _pending_cover_image_query()
-                .order_by(Movie.id.asc())
-                .limit(work_batch_size)
-            )
-            if not thumbnails and not plot_images and not cover_images:
+    queues = [
+        _IndexQueue(
+            key="thumbnails",
+            label="Image search thumbnail",
+            store=thumbnail_store,
+            model=MediaThumbnail,
+            id_field=MediaThumbnail.id,
+            status_field=MediaThumbnail.image_search_index_status,
+            success_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+            failed_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            query_factory=_pending_thumbnail_query,
+            snapshot_builder=lambda item: _ImageSnapshot(
+                item_id=item.id,
+                origin=item.image.origin,
+                meta=(item.id, item.media_id, item.media.movie.id, item.offset),
+            ),
+            record_builder=lambda meta, vector: ThumbnailVectorRecord(
+                thumbnail_id=meta[0],
+                media_id=meta[1],
+                movie_id=meta[2],
+                offset_seconds=meta[3],
+                vector=vector,
+            ),
+        ),
+        _IndexQueue(
+            key="plot_images",
+            label="Plot image",
+            store=resolved_plot_store,
+            model=MoviePlotImage,
+            id_field=MoviePlotImage.id,
+            status_field=MoviePlotImage.image_search_index_status,
+            success_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+            failed_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            query_factory=_pending_plot_image_query,
+            snapshot_builder=lambda item: _ImageSnapshot(
+                item_id=item.id,
+                origin=item.image.origin,
+                meta=(item.id, item.movie_id),
+            ),
+            record_builder=lambda meta, vector: PlotImageVectorRecord(
+                plot_image_id=meta[0],
+                movie_id=meta[1],
+                vector=vector,
+            ),
+        ),
+        _IndexQueue(
+            key="cover_images",
+            label="Cover image",
+            store=resolved_cover_store,
+            model=Movie,
+            id_field=Movie.id,
+            status_field=Movie.cover_image_search_index_status,
+            success_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+            failed_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            query_factory=_pending_cover_image_query,
+            snapshot_builder=lambda item: _ImageSnapshot(
+                item_id=item.id,
+                origin=item.cover_image.origin,
+                meta=item.id,
+            ),
+            record_builder=lambda meta, vector: CoverImageVectorRecord(
+                movie_id=meta,
+                vector=vector,
+            ),
+        ),
+    ]
+
+    vector_size: int | None = None
+    next_space_check_at = 0.0
+    queue_cursor = 0
+    max_in_flight = 1
+    pipelined_inference_threshold = min(
+        _PIPELINED_INFERENCE_MAX_CHUNK_SECONDS,
+        float(settings.image_search.inference_timeout_seconds) / 4.0,
+    )
+    prefetch_queue: deque[
+        tuple[_IndexQueue, int, Future[tuple[list[tuple[_ImageSnapshot, bytes]], list[int]]]]
+    ] = deque()
+    ready_chunks: deque[tuple[_PreparedBatch, list[_ImageSnapshot], list[bytes]]] = deque()
+    in_flight_chunks: deque[_InFlightChunk] = deque()
+    pending_upserts: deque[_PendingUpsert] = deque()
+
+    def verify_space(*, force: bool = False) -> int:
+        nonlocal vector_size, next_space_check_at
+        now = time.monotonic()
+        if vector_size is not None and not force and now < next_space_check_at:
+            return vector_size
+        # 长任务按时间节流校验嵌入空间，既防止中途切换同维模型静默混写，又避免每批多一次往返。
+        space = resolved_embedder.describe()
+        prepare_for_indexing(space.space_id)
+        resolved_dim = int(space.dimension)
+        if resolved_dim <= 0:
+            raise RuntimeError("embedding service dimension is invalid")
+        vector_size = resolved_dim
+        next_space_check_at = now + _SPACE_CHECK_INTERVAL_SECONDS
+        return vector_size
+
+    def fill_prefetch(read_executor: ThreadPoolExecutor) -> None:
+        nonlocal queue_cursor
+        while len(prefetch_queue) < _PREFETCH_BATCH_LIMIT:
+            fetched = False
+            for offset in range(len(queues)):
+                index = (queue_cursor + offset) % len(queues)
+                queue = queues[index]
+                if queue.exhausted:
+                    continue
+                rows = list(
+                    queue.query_factory()
+                    .where(queue.id_field > queue.last_id)
+                    .order_by(queue.id_field.asc())
+                    .limit(work_batch_size)
+                )
+                queue_cursor = (index + 1) % len(queues)
+                if len(rows) < work_batch_size:
+                    queue.exhausted = True
+                if not rows:
+                    continue
+                queue.last_id = rows[-1].id
+                # 先在主线程提取轻量快照，避免工作线程触发 Peewee 延迟查询。
+                snapshots = [queue.snapshot_builder(row) for row in rows]
+                dim = verify_space(force=vector_size is None)
+                ensure_store_ready(queue.store, dim)
+                future = read_executor.submit(
+                    _load_snapshot_batch, snapshots, label=queue.label
+                )
+                prefetch_queue.append((queue, len(snapshots), future))
+                fetched = True
+                break
+            if not fetched:
                 break
 
-            # 长任务每批校验嵌入空间，防止中途切换同维模型后向旧集合静默混写向量。
-            space = resolved_embedder.describe()
-            prepare_for_indexing(space.space_id)
-            vector_size = int(space.dimension)
-            if vector_size <= 0:
-                raise RuntimeError("embedding service dimension is invalid")
+    def drain_completed_upserts(
+        *, block_if_full: bool = False, drain_all: bool = False
+    ) -> None:
+        nonlocal remaining_pending, next_progress_at, next_log_at
+        while pending_upserts:
+            head = pending_upserts[0]
+            should_wait = (
+                drain_all
+                or head.future is None
+                or head.future.done()
+                or (block_if_full and len(pending_upserts) >= _UPSERT_BUFFER_LIMIT)
+            )
+            if not should_wait:
+                break
+            pending_upserts.popleft()
+            if head.future is not None:
+                head.future.result()
+            batch = head.batch
+            queue = batch.queue
+            successful, failed = _commit_statuses(
+                queue.model,
+                batch.successful_ids,
+                batch.failed_ids,
+                success_status=queue.success_status,
+                failed_status=queue.failed_status,
+                status_field=queue.status_field,
+            )
+            stats[f"processed_{queue.key}"] += batch.total_count
+            stats[f"successful_{queue.key}"] += successful
+            stats[f"failed_{queue.key}"] += failed
+            remaining_pending = max(0, remaining_pending - batch.total_count)
 
-            if thumbnails:
-                ensure_store_ready(thumbnail_store, vector_size)
-                successful, failed = _index_image_batch(
-                    thumbnails,
-                    inference_batch_size,
-                    embedder=resolved_embedder,
-                    label="Image search thumbnail",
-                    store=thumbnail_store,
-                    model=MediaThumbnail,
-                    record_builder=lambda item, vector: ThumbnailVectorRecord(
-                        thumbnail_id=item.id,
-                        media_id=item.media_id,
-                        movie_id=item.media.movie.id,
-                        offset_seconds=item.offset,
-                        vector=vector,
-                    ),
-                    record_id_getter=lambda record: record.thumbnail_id,
-                    success_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
-                    failed_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
-                    read_executor=read_executor,
-                )
-                stats["processed_thumbnails"] += len(thumbnails)
-                stats["successful_thumbnails"] += successful
-                stats["failed_thumbnails"] += failed
-
-            if plot_images:
-                ensure_store_ready(resolved_plot_store, vector_size)
-                successful, failed = _index_image_batch(
-                    plot_images,
-                    inference_batch_size,
-                    embedder=resolved_embedder,
-                    label="Plot image",
-                    store=resolved_plot_store,
-                    model=MoviePlotImage,
-                    record_builder=lambda item, vector: PlotImageVectorRecord(
-                        plot_image_id=item.id,
-                        movie_id=item.movie_id,
-                        vector=vector,
-                    ),
-                    record_id_getter=lambda record: record.plot_image_id,
-                    success_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
-                    failed_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
-                    read_executor=read_executor,
-                )
-                stats["processed_plot_images"] += len(plot_images)
-                stats["successful_plot_images"] += successful
-                stats["failed_plot_images"] += failed
-
-            if cover_images:
-                ensure_store_ready(resolved_cover_store, vector_size)
-                successful, failed = _index_image_batch(
-                    cover_images,
-                    inference_batch_size,
-                    embedder=resolved_embedder,
-                    label="Cover image",
-                    store=resolved_cover_store,
-                    model=Movie,
-                    record_builder=lambda item, vector: CoverImageVectorRecord(
-                        movie_id=item.id,
-                        vector=vector,
-                    ),
-                    record_id_getter=lambda record: record.movie_id,
-                    success_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
-                    failed_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED,
-                    origin_getter=lambda item: item.cover_image.origin,
-                    status_field=Movie.cover_image_search_index_status,
-                    read_executor=read_executor,
-                )
-                stats["processed_cover_images"] += len(cover_images)
-                stats["successful_cover_images"] += successful
-                stats["failed_cover_images"] += failed
-
-            if progress_callback is not None and time.monotonic() >= next_progress_at:
-                progress_summary = emit_index_progress(_pending_image_count())
-                next_progress_at = time.monotonic() + 2
-                if time.monotonic() >= next_log_at:
+            now = time.monotonic()
+            if progress_callback is not None and now >= next_progress_at:
+                progress_summary = emit_index_progress(remaining_pending)
+                next_progress_at = now + 2
+                if now >= next_log_at:
                     logger.info(
                         "Image search index progress processed={} succeeded={} failed={} pending={}",
                         progress_summary["processed"],
@@ -655,7 +721,130 @@ def index_pending_images(
                         progress_summary["failed"],
                         progress_summary["pending"],
                     )
-                    next_log_at = time.monotonic() + 30
+                    next_log_at = now + 30
+
+    def prepare_next_ready_batch() -> None:
+        queue, total_count, read_future = prefetch_queue.popleft()
+        valid_pairs, failed_ids = read_future.result()
+        verify_space()
+        if not valid_pairs:
+            empty_batch = _PreparedBatch(
+                queue=queue,
+                total_count=total_count,
+                remaining_chunks=0,
+                failed_ids=failed_ids,
+            )
+            pending_upserts.append(_PendingUpsert(batch=empty_batch, future=None))
+            return
+
+        chunk_slices = [
+            valid_pairs[start : start + inference_batch_size]
+            for start in range(0, len(valid_pairs), inference_batch_size)
+        ]
+        batch = _PreparedBatch(
+            queue=queue,
+            total_count=total_count,
+            remaining_chunks=len(chunk_slices),
+            failed_ids=failed_ids,
+        )
+        for chunk in chunk_slices:
+            ready_chunks.append(
+                (
+                    batch,
+                    [snapshot for snapshot, _ in chunk],
+                    [payload for _, payload in chunk],
+                )
+            )
+
+    def submit_inference_chunks(
+        read_executor: ThreadPoolExecutor,
+        infer_executor: ThreadPoolExecutor,
+    ) -> None:
+        while (
+            len(in_flight_chunks) < max_in_flight
+            and len(pending_upserts) < _UPSERT_BUFFER_LIMIT
+        ):
+            if not ready_chunks:
+                if not prefetch_queue:
+                    fill_prefetch(read_executor)
+                if not prefetch_queue:
+                    break
+                if in_flight_chunks and not prefetch_queue[0][2].done():
+                    break
+                prepare_next_ready_batch()
+                continue
+            batch, chunk_snapshots, chunk_payloads = ready_chunks.popleft()
+            future = infer_executor.submit(
+                _embed_image_payloads, resolved_embedder, chunk_payloads
+            )
+            in_flight_chunks.append(
+                _InFlightChunk(
+                    batch=batch,
+                    snapshots=chunk_snapshots,
+                    future=future,
+                    submitted_at=time.monotonic(),
+                )
+            )
+
+    read_executor = ThreadPoolExecutor(max_workers=_PREFETCH_BATCH_LIMIT)
+    infer_executor = ThreadPoolExecutor(max_workers=_MAX_IN_FLIGHT_INFERENCE)
+    upsert_executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        while True:
+            drain_completed_upserts(block_if_full=True)
+            fill_prefetch(read_executor)
+            submit_inference_chunks(read_executor, infer_executor)
+
+            if not in_flight_chunks:
+                if ready_chunks or prefetch_queue:
+                    continue
+                break
+
+            chunk = in_flight_chunks.popleft()
+            vectors = chunk.future.result()
+            # 推理较快时自动维持 2 个在途请求消除块间空隙；慢 CPU 退回单并发避免排队超时。
+            chunk_elapsed = time.monotonic() - chunk.submitted_at
+            max_in_flight = (
+                _MAX_IN_FLIGHT_INFERENCE
+                if chunk_elapsed < pipelined_inference_threshold
+                else 1
+            )
+
+            batch = chunk.batch
+            for snapshot, vector in zip(chunk.snapshots, vectors):
+                if vector is None:
+                    logger.warning(
+                        "Embedding service rejected {} id={}",
+                        batch.queue.label,
+                        snapshot.item_id,
+                    )
+                    batch.failed_ids.append(snapshot.item_id)
+                    continue
+                batch.records.append(
+                    batch.queue.record_builder(
+                        snapshot.meta, [float(v) for v in vector]
+                    )
+                )
+                batch.successful_ids.append(snapshot.item_id)
+
+            batch.remaining_chunks -= 1
+            if batch.remaining_chunks == 0:
+                upsert_future = (
+                    upsert_executor.submit(
+                        batch.queue.store.upsert_records, batch.records
+                    )
+                    if batch.records
+                    else None
+                )
+                pending_upserts.append(
+                    _PendingUpsert(batch=batch, future=upsert_future)
+                )
+
+        drain_completed_upserts(drain_all=True)
+    finally:
+        read_executor.shutdown(wait=True, cancel_futures=True)
+        infer_executor.shutdown(wait=True, cancel_futures=True)
+        upsert_executor.shutdown(wait=True, cancel_futures=True)
 
     summary = emit_index_progress(_pending_image_count(), completed=True)
     logger.info(
