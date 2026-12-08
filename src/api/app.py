@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.api.exception.errors import ApiError
@@ -13,6 +14,7 @@ from src.api.exception.exception import (
     http_exception_handler,
     validation_exception_handler,
 )
+from src.api.landing import LANDING_HEADERS, render_landing_html
 from src.api.middleware.language import LanguageContextMiddleware
 from src.api.middleware.slow_requests import SlowRequestLoggingMiddleware
 from src.api.routers.catalog.actors import router as actors_router
@@ -126,6 +128,11 @@ def create_app() -> FastAPI:
     @app.get("/healthz", include_in_schema=False)
     def healthz():
         return {"status": "ok", "boot_id": BOOT_ID}
+
+    # 根路径着陆页：免鉴权、不查库，避免浏览器直接打开后端端口时看到 404 JSON。
+    @app.get("/", include_in_schema=False, response_class=HTMLResponse)
+    def landing_page():
+        return HTMLResponse(content=render_landing_html(), headers=LANDING_HEADERS)
 
     app.include_router(actors_router)
     app.include_router(movies_router)

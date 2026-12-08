@@ -202,5 +202,16 @@
   "tasks.strm_export_sync.name": "STRM 导出同步",
   "tasks.strm_export_sync.progress.starting": "STRM 导出同步 · 正在扫描待导出影片",
   "tasks.strm_export_sync.progress.running": "STRM 导出同步 · 已处理 {current}/{total} · 新建 {created} · 更新 {updated} · 未变 {unchanged} · 移除 {removed} · 失败 {failed}",
-  "tasks.strm_export_sync.progress.completed": "STRM 导出同步完成 · 共 {total} 部 · 新建 {created} · 更新 {updated} · 未变 {unchanged} · 移除 {removed} · 失败 {failed}"
+  "tasks.strm_export_sync.progress.completed": "STRM 导出同步完成 · 共 {total} 部 · 新建 {created} · 更新 {updated} · 未变 {unchanged} · 移除 {removed} · 失败 {failed}",
+  "landing.page_title": "SakuraMedia 服务端",
+  "landing.status_running": "后端服务运行中",
+  "landing.heading": "请使用客户端连接此服务",
+  "landing.description": "SakuraMedia 后端不提供网页管理界面。请下载桌面端或移动端客户端，填入下方服务地址登录后使用。",
+  "landing.server_url_label": "当前服务地址",
+  "landing.copy": "复制地址",
+  "landing.copied": "已复制",
+  "landing.copy_failed": "请手动复制",
+  "landing.download_client": "下载客户端",
+  "landing.quick_start": "快速开始文档",
+  "landing.platforms_hint": "支持 Windows · macOS · Linux · Android · iOS"
 }

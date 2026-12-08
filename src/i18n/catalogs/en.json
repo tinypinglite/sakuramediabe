@@ -434,5 +434,16 @@
   "tasks.strm_export_sync.name": "STRM export sync",
   "tasks.strm_export_sync.progress.starting": "STRM export sync · Scanning movies to export",
   "tasks.strm_export_sync.progress.running": "STRM export sync · Processed {current}/{total} · Created {created} · Updated {updated} · Unchanged {unchanged} · Removed {removed} · Failed {failed}",
-  "tasks.strm_export_sync.progress.completed": "STRM export sync completed · Total {total} · Created {created} · Updated {updated} · Unchanged {unchanged} · Removed {removed} · Failed {failed}"
+  "tasks.strm_export_sync.progress.completed": "STRM export sync completed · Total {total} · Created {created} · Updated {updated} · Unchanged {unchanged} · Removed {removed} · Failed {failed}",
+  "landing.page_title": "SakuraMedia Server",
+  "landing.status_running": "Backend server is running",
+  "landing.heading": "Connect with a SakuraMedia client",
+  "landing.description": "SakuraMedia Server does not include a web UI. Download a desktop or mobile client and enter the server address below to sign in.",
+  "landing.server_url_label": "Server Address",
+  "landing.copy": "Copy",
+  "landing.copied": "Copied",
+  "landing.copy_failed": "Copy manually",
+  "landing.download_client": "Download Client",
+  "landing.quick_start": "Quick Start Guide",
+  "landing.platforms_hint": "Available for Windows · macOS · Linux · Android · iOS"
 }
