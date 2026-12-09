@@ -1,6 +1,9 @@
 import hashlib
 import re
+import shutil
 from pathlib import Path, PurePosixPath
+
+from loguru import logger
 
 from src.config.config import settings
 
@@ -50,6 +53,41 @@ def media_thumbnail_temp_root() -> Path:
             temp_root = (Path.cwd() / temp_root).resolve()
         return temp_root
     return media_image_root_path() / ".tmp"
+
+
+def media_clip_root_path() -> Path:
+    clip_root_path = Path(settings.media.media_clip_root_path).expanduser()
+    if not clip_root_path.is_absolute():
+        clip_root_path = Path.cwd() / clip_root_path
+    return clip_root_path.resolve()
+
+
+_STALE_TEMP_PREFIXES = ("media-clip-", "media-thumbnails-")
+
+
+def cleanup_stale_temp_workspaces(_database=None) -> int:
+    """清理异常退出遗留在 .tmp 下的缩略图与剪辑工作目录。"""
+    removed = 0
+    candidate_roots = {
+        media_clip_root_path() / ".tmp",
+        media_thumbnail_temp_root(),
+    }
+    for temp_root in candidate_roots:
+        if not temp_root.is_dir():
+            continue
+        for entry in temp_root.iterdir():
+            if not entry.is_dir() or not entry.name.startswith(_STALE_TEMP_PREFIXES):
+                continue
+            try:
+                shutil.rmtree(entry)
+                removed += 1
+            except OSError as exc:
+                logger.warning(
+                    "Remove stale temp workspace failed path={} detail={}", entry, exc
+                )
+    if removed:
+        logger.info("Cleaned stale temp workspaces count={}", removed)
+    return removed
 
 
 def normalize_asset_dir_name(owner_key: str) -> str:

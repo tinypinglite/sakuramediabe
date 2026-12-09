@@ -47,13 +47,6 @@ def _verify_signature(payload: str, expires: int, signature: str) -> None:
         raise ApiError(403, "file_signature_invalid", "文件签名无效")
 
 
-def media_clip_root_path() -> Path:
-    clip_root_path = Path(settings.media.media_clip_root_path).expanduser()
-    if not clip_root_path.is_absolute():
-        clip_root_path = Path.cwd() / clip_root_path
-    return clip_root_path.resolve()
-
-
 def _normalize_relative_path(relative_path: str) -> str:
     normalized_input = (relative_path or "").strip().replace("\\", "/")
     if not normalized_input or normalized_input.startswith("/"):

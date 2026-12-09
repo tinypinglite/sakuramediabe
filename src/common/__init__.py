@@ -10,7 +10,7 @@ _EXPORTS: dict[str, str] = {
     "build_signed_subtitle_url": ".file_signatures",
     "build_strm_actor_url": ".strm_signatures",
     "build_strm_media_url": ".strm_signatures",
-    "media_clip_root_path": ".file_signatures",
+    "media_clip_root_path": ".media_paths",
     "resolve_image_file_path": ".file_signatures",
     "sign_strm_actor": ".strm_signatures",
     "sign_strm_media": ".strm_signatures",

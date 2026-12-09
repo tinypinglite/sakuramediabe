@@ -8,8 +8,7 @@ from urllib.parse import urlparse
 from peewee import IntegrityError
 
 from src.common.errors import ApiError
-from src.common.file_signatures import media_clip_root_path
-from src.common.media_paths import media_image_root_path
+from src.common.media_paths import media_clip_root_path, media_image_root_path
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.i18n import translate

@@ -63,7 +63,7 @@ def test_clip_workspace_uses_clip_root_tmp_and_startup_cleans_stale_dirs(
     monkeypatch,
     tmp_path: Path,
 ):
-    from src.start.maintenance import cleanup_stale_temp_workspaces
+    from src.common.media_paths import cleanup_stale_temp_workspaces
 
     clip_root = tmp_path / "clips"
     image_root = tmp_path / "assets"

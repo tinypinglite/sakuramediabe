@@ -205,7 +205,7 @@ def prepare_scheduler_runtime(
 ) -> tuple[BaseScheduler, TaskWorker]:
     # 先装配调度器（此时尚未 start），清理上次进程异常遗留的临时目录，再启动 worker 同步回收历史 running 行，
     # 既避免装配异常泄漏存活 worker 线程，也确保服务自重启同样清理残留临时目录而不误删运行期目录。
-    from src.start.maintenance import cleanup_stale_temp_workspaces
+    from src.common.media_paths import cleanup_stale_temp_workspaces
 
     scheduler, cron_parts = _build_scheduler_with_crons(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
