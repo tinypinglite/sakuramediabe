@@ -225,9 +225,11 @@ def app(test_db, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolated_proxy_environment(monkeypatch):
-    # 单元测试不应继承开发机代理；需要验证代理行为的 case 可自行 monkeypatch.setenv。
+    # 单元测试不应继承开发机代理，也默认关闭遥测避免请求测试误写项目根目录 telemetry.json；
+    # 专门测试遥测或代理的 case 会自行覆盖环境变量。
     for variable in _PROXY_ENVIRONMENT_VARIABLES:
         monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("SAKURAMEDIA_TELEMETRY_ENABLED", "false")
     yield
 
 

@@ -1,13 +1,14 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import Field, computed_field
+from pydantic import Field, computed_field, field_serializer
 
 from src.common.media_import_status import describe_import_status
 from src.common.runtime_time import utc_now_for_db
 from src.schema.catalog.actors import ImageResource
-from src.schema.common.base import SchemaModel
+from src.schema.common.base import SchemaModel, StrictPositiveInt
 from src.schema.common.batch import MAX_BATCH_ITEMS
+from src.schema.common.pagination import PageResponse
 
 if TYPE_CHECKING:
     from src.model import Movie
@@ -23,6 +24,18 @@ class DownloadClientResource(SchemaModel):
     quota_exhausted_reason: str | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_serializer("quota_exhausted_until", when_used="json")
+    def serialize_quota_exhausted_until(self, value: datetime | None) -> str | None:
+        # 冷却截止时间用于客户端倒计时判定，必须带 UTC 时区后缀，避免服务端与客户端跨时区误判。
+        if value is None:
+            return None
+        aware = (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+        return aware.isoformat(timespec="seconds").replace("+00:00", "Z")
 
     @classmethod
     def from_model(cls, client) -> "DownloadClientResource":
@@ -307,3 +320,69 @@ class DownloadTaskFileResource(SchemaModel):
     relative_path: str
     size_bytes: int
     is_video: bool
+
+
+DownloadResourceProtocol = Literal["ed2k", "magnet", "torrent_magnet", "http"]
+DownloadResourceAvailability = Literal["missing", "available", "downloading"]
+
+
+class DownloadResourceProtocolCounts(SchemaModel):
+    ed2k: int = 0
+    magnet: int = 0
+    torrent_magnet: int = 0
+    http: int = 0
+
+
+class DownloadResourceItemResource(SchemaModel):
+    """按 resource_key 去重后的可复用下载资源项。"""
+
+    record_id: int
+    resource_key: str
+    media_kind: Literal["jav", "video"]
+    movie_number: str | None = None
+    movie_title: str | None = None
+    movie_cover: ImageResource | None = None
+    movie_thin_cover: ImageResource | None = None
+    title: str
+    release_title: str | None = None
+    protocol: DownloadResourceProtocol
+    source_uri: str
+    redownload_uri: str
+    redownload_source_kind: Literal["ed2k", "magnet", "http"]
+    info_hash: str | None = None
+    indexer_names: list[str] = Field(default_factory=list)
+    client_ids: list[int] = Field(default_factory=list)
+    latest_client_id: int
+    latest_client_name: str | None = None
+    latest_library_name: str | None = None
+    latest_state: str
+    latest_error_code: str | None = None
+    availability: DownloadResourceAvailability
+    available_library_names: list[str] = Field(default_factory=list)
+    is_blacklisted: bool = False
+    last_submitted_at: datetime
+
+
+class DownloadResourcePageResponse(PageResponse[DownloadResourceItemResource]):
+    protocol_counts: DownloadResourceProtocolCounts = Field(
+        default_factory=DownloadResourceProtocolCounts
+    )
+    available_indexers: list[str] = Field(default_factory=list)
+    has_deleted_clients: bool = False
+
+
+class DownloadResourceRedownloadRequest(SchemaModel):
+    client_id: int = Field(gt=0)
+
+
+class DownloadResourceBatchRedownloadRequest(SchemaModel):
+    record_ids: list[StrictPositiveInt] = Field(min_length=1, max_length=MAX_BATCH_ITEMS)
+    client_id: int = Field(gt=0)
+    submit_interval_seconds: int = Field(default=5, ge=0, le=300)
+    skip_existing_media: bool = True
+
+
+class DownloadResourceBatchRedownloadResponse(SchemaModel):
+    task_run_id: int
+    task_key: str
+    state: str

@@ -449,5 +449,13 @@
   "landing.copy_failed": "Copy manually",
   "landing.download_client": "Download Client",
   "landing.quick_start": "Quick Start Guide",
-  "landing.platforms_hint": "Available for Windows · macOS · Linux · Android · iOS"
+  "landing.platforms_hint": "Available for Windows · macOS · Linux · Android · iOS",
+  "errors.invalid_download_resource_filter": "Invalid download resource filter",
+  "errors.download_resource_not_found": "Download resource record not found",
+  "errors.download_resource_task_active": "Target download client already has an active task for this resource",
+  "tasks.download_resource_batch_redownload.name": "Batch redownload from resource library",
+  "tasks.download_resource_batch_redownload.title": "Batch redownload to {client_name} ({count})",
+  "tasks.download_resource_batch_redownload.progress.running": "Batch redownload · Processed {current}/{total} · Submitted {submitted} · Skipped {skipped} · Failed {failed}",
+  "tasks.download_resource_batch_redownload.progress.quota_paused": "Client quota exhausted, paused early · Submitted {submitted} · Remaining {remaining}",
+  "tasks.download_resource_batch_redownload.skip.existing_media": "Skipped because valid media already exists"
 }

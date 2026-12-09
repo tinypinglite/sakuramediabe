@@ -37,14 +37,19 @@ def resolve_job_task_name(job_def: JobDefinition) -> str:
 
 
 def has_failed_summary(summary: dict | None) -> bool:
-    """summary 是否存在大于 0 的 failed 计数（键名含 failed 的数值项）。
+    """summary 是否存在需要告警的失败计数或配额提前暂停状态。
 
     通知 warning 与 TaskRunResource.has_warning 必须保持同一判定。
     """
     if not summary:
         return False
+    if bool(summary.get("quota_exhausted")):
+        return True
     return any(
-        isinstance(value, (int, float)) and value > 0 and "failed" in key
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
+        and "failed" in key
         for key, value in summary.items()
     )
 

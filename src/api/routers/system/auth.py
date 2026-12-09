@@ -7,7 +7,7 @@ from src.schema.system.auth import (
     TokenRefreshRequest,
     TokenResource,
 )
-from src.service.system import auth_service
+from src.service.system import auth_service, telemetry_service
 
 router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(db_deps)])
 
@@ -18,12 +18,14 @@ router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(db_deps)
     status_code=status.HTTP_201_CREATED,
 )
 def create_access_token(payload: TokenCreateRequest, request: Request):
-    return auth_service.create_token_pair(
+    token_pair = auth_service.create_token_pair(
         username=payload.username,
         password=payload.password,
         client_ip=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
+    telemetry_service.observe_client_headers(request.headers)
+    return token_pair
 
 
 @router.post(

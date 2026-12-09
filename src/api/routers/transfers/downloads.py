@@ -18,8 +18,12 @@ from src.schema.transfers.downloads import (
     DownloadManualRequest,
     DownloadRequestCreateRequest,
     DownloadRequestCreateResponse,
+    DownloadResourceBatchRedownloadRequest,
+    DownloadResourceBatchRedownloadResponse,
     DownloadResourceBlacklistItemResource,
     DownloadResourceBlacklistQuery,
+    DownloadResourcePageResponse,
+    DownloadResourceRedownloadRequest,
     DownloadTaskBatchImportRequest,
     DownloadTaskBatchImportResponse,
     DownloadTaskFileResource,
@@ -30,6 +34,7 @@ from src.schema.transfers.downloads import (
 from src.service.transfers.downloads import (
     client_config_service,
     request_service,
+    resource_library_service,
     search_service,
     selection_policy_service,
     task_service,
@@ -232,3 +237,60 @@ def trigger_download_task_import(
     current_user=Depends(get_current_user),
 ):
     return task_service.trigger_import(task_id)
+
+
+@router.get("/download-resources", response_model=DownloadResourcePageResponse)
+def list_download_resources(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    protocol: list[str] | None = Query(default=None),
+    client_id: int | None = Query(default=None, gt=0),
+    deleted_client_only: bool = Query(default=False),
+    indexer_name: str | None = Query(default=None),
+    availability: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    include_blacklisted: bool = Query(default=False),
+    include_failed_only: bool = Query(default=False),
+    current_user=Depends(get_current_user),
+):
+    return resource_library_service.list_resources(
+        page=page,
+        page_size=page_size,
+        protocols=protocol,
+        client_id=client_id,
+        deleted_client_only=deleted_client_only,
+        indexer_name=indexer_name,
+        availability=availability,
+        search=search,
+        include_blacklisted=include_blacklisted,
+        include_failed_only=include_failed_only,
+    )
+
+
+@router.post(
+    "/download-resources/redownload-batch",
+    response_model=DownloadResourceBatchRedownloadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def batch_redownload_resources(
+    payload: DownloadResourceBatchRedownloadRequest,
+    current_user=Depends(get_current_user),
+):
+    return resource_library_service.enqueue_batch_redownload(payload)
+
+
+@router.post(
+    "/download-resources/{record_id}/redownload",
+    response_model=DownloadRequestCreateResponse,
+)
+def redownload_resource(
+    record_id: int,
+    payload: DownloadResourceRedownloadRequest,
+    current_user=Depends(get_current_user),
+):
+    result = resource_library_service.redownload_resource(
+        record_id,
+        client_id=payload.client_id,
+    )
+    status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
+    return JSONResponse(status_code=status_code, content=jsonable_encoder(result))

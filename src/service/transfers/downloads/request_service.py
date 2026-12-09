@@ -68,7 +68,7 @@ def _clear_media_replacement_pending(movie_number: str | None) -> None:
     ).execute()
 
 
-def _manual_movie_number(value: str | None) -> str:
+def resolve_manual_movie_number(value: str | None) -> str:
     raw = (value or "").strip()
     if not raw:
         raise ApiError(
@@ -127,6 +127,7 @@ def _submit_source(
     resource_key: str,
     display_name: str,
     torrent_bytes: bytes | None = None,
+    record_source_kind: DownloadSourceKind | None = None,
 ) -> tuple[DownloadSubmissionRecord, RemoteDownloadTask]:
     record = DownloadSubmissionRecord.create(
         client_id=client.id,
@@ -137,7 +138,7 @@ def _submit_source(
         description=(description or "").strip() or None,
         source_uri=source_uri,
         info_hash=info_hash or "",
-        source_kind=source_kind,
+        source_kind=record_source_kind or source_kind,
         resource_key=resource_key,
     )
     try:
@@ -324,11 +325,15 @@ def create_manual_request(
     display_name: str | None = None,
     delete_source_after_import: bool = False,
     respect_quota_cooldown: bool = False,
+    record_indexer_name: str | None = None,
+    record_source_kind: DownloadSourceKind | None = None,
+    record_release_title: str | None = None,
+    record_description: str | None = None,
 ) -> DownloadRequestCreateResponse:
     """用户手动提交磁力链或上传种子；不经过索引器，下载器必选。"""
     if media_kind not in {"jav", "video"}:
         raise ApiError(422, "invalid_media_kind", "无效的媒体类型")
-    movie_number = _manual_movie_number(movie_number) if media_kind == "jav" else None
+    movie_number = resolve_manual_movie_number(movie_number) if media_kind == "jav" else None
     client = require_client(client_id)
     if collection_id is not None:
         if media_kind != "video":
@@ -403,13 +408,14 @@ def create_manual_request(
     record, remote_task = _submit_source(
         client,
         movie_number=movie_number or "",
-        indexer_name="manual",
+        indexer_name=(record_indexer_name or "").strip() or "manual",
         title=base_name,
-        release_title=resolved.display_name,
-        description=None,
+        release_title=record_release_title if record_release_title is not None else resolved.display_name,
+        description=record_description,
         source_uri=resolved.source_uri,
         info_hash=resolved.info_hash,
         source_kind=resolved.kind,
+        record_source_kind=record_source_kind,
         resource_key=resolved.resource_key,
         display_name=provider_display_name,
         torrent_bytes=torrent_bytes if supports_torrent_bytes else None,

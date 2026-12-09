@@ -216,5 +216,13 @@
   "landing.copy_failed": "请手动复制",
   "landing.download_client": "下载客户端",
   "landing.quick_start": "快速开始文档",
-  "landing.platforms_hint": "支持 Windows · macOS · Linux · Android · iOS"
+  "landing.platforms_hint": "支持 Windows · macOS · Linux · Android · iOS",
+  "errors.invalid_download_resource_filter": "下载资源筛选参数无效",
+  "errors.download_resource_not_found": "下载资源记录不存在",
+  "errors.download_resource_task_active": "目标下载器已有该资源的进行中任务",
+  "tasks.download_resource_batch_redownload.name": "资源库批量重新下载",
+  "tasks.download_resource_batch_redownload.title": "批量重新下载到 {client_name}（{count}项）",
+  "tasks.download_resource_batch_redownload.progress.running": "批量重新下载 · 已处理 {current}/{total} · 已提交 {submitted} · 跳过 {skipped} · 失败 {failed}",
+  "tasks.download_resource_batch_redownload.progress.quota_paused": "下载器配额已用尽，提前暂停 · 已提交 {submitted} · 剩余 {remaining}",
+  "tasks.download_resource_batch_redownload.skip.existing_media": "已有可用媒体，已跳过"
 }

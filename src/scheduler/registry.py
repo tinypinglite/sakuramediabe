@@ -58,13 +58,15 @@ LANE_DEFAULT = "default"
 LANE_IMPORT = "import"
 LANE_TRANSFER = "transfer"
 LANE_BATCH = "batch"
+LANE_REDOWNLOAD = "redownload"
 
-# batch 道单并发：用户批量操作按提交顺序串行执行，避免并发写争抢同一资源。
+# batch / redownload 道各自单并发：避免长耗时批量重投堵死常规批量操作。
 LANE_CONCURRENCY: dict[str, int] = {
     LANE_DEFAULT: 4,
     LANE_IMPORT: 2,
     LANE_TRANSFER: 1,
     LANE_BATCH: 1,
+    LANE_REDOWNLOAD: 1,
 }
 
 
@@ -153,6 +155,12 @@ def _run_batch_operation(reporter, params: dict[str, Any]) -> dict:
     return batch_operation_service.execute(reporter, params)
 
 
+def _run_download_resource_batch_redownload(reporter, params: dict[str, Any]) -> dict:
+    from src.service.transfers.downloads import resource_library_service
+
+    return resource_library_service.execute_batch_redownload(reporter, params)
+
+
 def _run_gfriends_filetree_refresh(_reporter, params: dict[str, Any]) -> dict:
     from src.metadata.gfriends import refresh_gfriends_filetree
 
@@ -198,6 +206,15 @@ QUEUE_TASK_REGISTRY: dict[str, JobDefinition] = {
             manual_only=True,
             handler=_run_batch_operation,
             lane=LANE_BATCH,
+        ),
+        JobDefinition(
+            task_key="download_resource_batch_redownload",
+            log_name="download-resource-batch-redownload",
+            cli_name="download-resource-batch-redownload",
+            cli_help="从资源库批量重新提交下载任务",
+            manual_only=True,
+            handler=_run_download_resource_batch_redownload,
+            lane=LANE_REDOWNLOAD,
         ),
     )
 }

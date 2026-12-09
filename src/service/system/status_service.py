@@ -83,7 +83,7 @@ def _download_task_bucket(state: str, import_status: str) -> str:
     return "downloading"
 
 
-def _download_task_summary() -> StatusDownloadTaskSummary:
+def count_download_task_buckets() -> dict[str, int]:
     rows = (
         DownloadTask.select(
             DownloadTask.state, DownloadTask.import_status, fn.COUNT(DownloadTask.id)
@@ -94,6 +94,11 @@ def _download_task_summary() -> StatusDownloadTaskSummary:
     counts = {bucket: 0 for bucket in DOWNLOAD_TASK_BUCKETS}
     for state, import_status, total in rows:
         counts[_download_task_bucket(state, import_status)] += int(total or 0)
+    return counts
+
+
+def _download_task_summary() -> StatusDownloadTaskSummary:
+    counts = count_download_task_buckets()
     return StatusDownloadTaskSummary(total=sum(counts.values()), **counts)
 
 
