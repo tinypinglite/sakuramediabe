@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
 from src.common.errors import ApiError
-from src.common.runtime_time import utc_now_for_db
+from src.common.runtime_time import parse_external_datetime, utc_now_for_db
 from src.model import DownloadClient, DownloadTask, IndexerDownloadClient
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -34,7 +35,11 @@ from src.service.playback.provider_helpers import (
     require_media_provider,
     validate_provider_config,
 )
-from src.service.transfers.downloads.common import require_client
+from src.service.transfers.downloads.common import (
+    clear_client_quota_exhausted,
+    mark_client_quota_exhausted,
+    require_client,
+)
 
 
 def _require_download_bundle(library):
@@ -211,6 +216,35 @@ def test_client(
         )
     if not isinstance(report, ProviderDiagnosticReport):
         raise ApiError(502, "provider_invalid_response", "媒体提供方返回了无效测试结果")
+    # 仅测试当前已保存配置时同步冷却状态，避免编辑表单中未保存的新配置误改现存客户端。
+    if (
+        existing is not None
+        and prepared == (existing.provider_config or {})
+        and report.status != "failed"
+    ):
+        for check in report.checks:
+            if check.key != "offline_quota":
+                continue
+            if check.code == "offline_quota_exhausted":
+                raw_reset = (
+                    check.details.get("reset_at")
+                    if isinstance(check.details, dict)
+                    else None
+                )
+                reset_at = None
+                if isinstance(raw_reset, (str, datetime)):
+                    try:
+                        reset_at = parse_external_datetime(raw_reset)
+                    except ValueError:
+                        reset_at = None
+                mark_client_quota_exhausted(
+                    existing,
+                    reason=check.message,
+                    reset_at=reset_at,
+                )
+            elif check.code == "offline_quota_ok":
+                clear_client_quota_exhausted(existing)
+            break
     return _diagnostic_resource(report, started_at=started_at)
 
 
@@ -300,6 +334,8 @@ def update_client(
             previous=client,
         )
         client.library = library
+        client.quota_exhausted_until = None
+        client.quota_exhausted_reason = None
     client.save()
     return _to_client_resource(client)
 

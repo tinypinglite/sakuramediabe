@@ -1,11 +1,13 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from datetime import timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import Response
 
 from src.common.errors import ApiError
+from src.common.runtime_time import to_db_utc_naive
 from src.model import Media, MediaLibrary
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
@@ -25,6 +27,7 @@ PROVIDER_ERROR_STATUS_CODES: dict[str, int] = {
     "source_not_found": 404,
     "task_not_managed": 409,
     "source_blacklisted": 422,
+    "quota_exceeded": 429,
     "unsupported": 422,
     "unavailable": 503,
 }
@@ -38,11 +41,16 @@ def provider_error(
 ) -> ApiError:
     """将插件侧 ProviderOperationError 映射为统一 ApiError。"""
     status_code = PROVIDER_ERROR_STATUS_CODES.get(exc.code, 502)
-    details = (
-        {"provider_key": exc.provider_key, "operation": operation or exc.operation}
-        if include_details
-        else None
-    )
+    details: dict[str, Any] | None = None
+    if include_details:
+        details = {
+            "provider_key": exc.provider_key,
+            "operation": operation or exc.operation,
+        }
+        if exc.reset_at is not None:
+            details["reset_at"] = (
+                to_db_utc_naive(exc.reset_at).replace(tzinfo=timezone.utc).isoformat()
+            )
     return ApiError(status_code, f"provider_{exc.code}", exc.safe_message, details)
 
 

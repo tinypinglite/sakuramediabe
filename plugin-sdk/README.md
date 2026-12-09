@@ -2,7 +2,7 @@
 
 面向第三方插件开发者的示例、manifest Schema 和类型存根。
 
-> **Host API 18**：当前宿主只接受声明 `host_api_version: 18` 的插件。Host API 升级后，旧插件会停止加载，必须同步更新插件版本。
+> **Host API 19（兼容 18–19）**：当前宿主支持声明 `host_api_version` 为 `18` 或 `19` 的插件；需要使用下载配额协议（`DownloadQuotaProvider` / `quota_exceeded`）的插件应声明 `19`。
 
 完整的 API 契约、`context` 能力、扩展点、设置、多语言、安装排错和版本规则，以 Wiki 的
 [插件开发](https://tinypinglite.github.io/sakuramedia/zh-CN/guide/plugin-development) 为唯一事实源。
@@ -105,14 +105,14 @@ MYPYPATH=plugin-sdk/stubs mypy your_plugin/
 
 - stub 只用于开发，**不要打进插件 zip**，也不要在运行时依赖它；运行时始终使用宿主自带的 `src.plugins`。
 - Pydantic 模型的字段在 stub 中统一标为可选，必填约束由宿主在运行时校验。
-- stub 是 Host API 18 的快照。Host API 变更后必须重新生成。
+- stub 是 Host API 19 的快照。Host API 变更后必须重新生成。
 
 ## 版本兼容
 
-- `manifest.json` 的 `host_api_version` 必须等于 `18`。
-- `register()` 返回的 `host_api_version` 必须等于 `18`（通常直接使用 `HOST_API_VERSION` 常量）。
+- `manifest.json` 的 `host_api_version` 必须在宿主支持范围内（当前 `18`–`19`）。
+- `register()` 返回的 `host_api_version` 必须等于 `manifest.json` 的值或宿主当前 `HOST_API_VERSION`（通常直接使用 `HOST_API_VERSION` 常量）。
 - `manifest.json` 与 `register()` 的插件 `version` 必须完全一致。
-- 宿主升级 Host API 后，旧插件不再加载；插件作者需要按新契约重新发布。
+- 当插件声明的 `host_api_version` 低于宿主兼容下限时不再加载；插件作者需要按新契约重新发布。
 
 ## 发布到插件市场
 

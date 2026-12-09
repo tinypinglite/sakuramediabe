@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, computed_field
 
 from src.common.media_import_status import describe_import_status
+from src.common.runtime_time import utc_now_for_db
 from src.schema.catalog.actors import ImageResource
 from src.schema.common.base import SchemaModel
 from src.schema.common.batch import MAX_BATCH_ITEMS
@@ -18,17 +19,27 @@ class DownloadClientResource(SchemaModel):
     library_id: int
     provider_config: dict[str, Any]
     supported_source_kinds: list[str] = Field(default_factory=list)
+    quota_exhausted_until: datetime | None = None
+    quota_exhausted_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
     @classmethod
     def from_model(cls, client) -> "DownloadClientResource":
+        until = getattr(client, "quota_exhausted_until", None)
+        cooldown_active = until is not None and until > utc_now_for_db()
         return cls.model_validate(
             {
                 "id": client.id,
                 "name": client.name,
                 "library_id": client.library_id,
                 "provider_config": client.provider_config or {},
+                "quota_exhausted_until": until if cooldown_active else None,
+                "quota_exhausted_reason": (
+                    getattr(client, "quota_exhausted_reason", None)
+                    if cooldown_active
+                    else None
+                ),
                 "created_at": client.created_at,
                 "updated_at": client.updated_at,
             }

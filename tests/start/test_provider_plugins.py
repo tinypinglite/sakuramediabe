@@ -452,3 +452,39 @@ def test_media_provider_registry_handles_optional_capability_attributes_graceful
     assert registry.supports_in_place_import("demo") is False
     assert registry.supports_torrent_bytes("demo") is False
     assert registry.supported_source_kinds("demo") == frozenset({"magnet", "torrent"})
+
+
+def test_download_quota_protocol_and_error_mapping():
+    from datetime import datetime, timezone
+
+    from src.plugins.provider_protocol import DownloadQuota, supports_download_quota
+    from src.service.playback.provider_helpers import provider_error
+
+    assert supports_download_quota(_DownloadProvider()) is False
+
+    class QuotaProvider(_DownloadProvider):
+        def get_download_quota(self) -> DownloadQuota:
+            return DownloadQuota(remaining=10, total=100, used=90, period="month")
+
+    provider = QuotaProvider()
+    assert supports_download_quota(provider) is True
+    assert provider.get_download_quota().remaining == 10
+
+    reset_at = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+    api_err = provider_error(
+        ProviderOperationError(
+            provider_key="demo",
+            operation="submit_download",
+            code="quota_exceeded",
+            safe_message="配额已用尽",
+            retryable=False,
+            reset_at=reset_at,
+        )
+    )
+    assert api_err.status_code == 429
+    assert api_err.code == "provider_quota_exceeded"
+    assert api_err.details == {
+        "provider_key": "demo",
+        "operation": "submit_download",
+        "reset_at": "2026-12-11T00:00:00+00:00",
+    }

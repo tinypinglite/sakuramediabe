@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 from src.common.errors import ApiError
+from src.common.runtime_time import to_db_utc_naive, utc_now_for_db
 from src.model import (
     DownloadClient,
     DownloadTask,
@@ -23,6 +25,10 @@ from src.service.helpers import require_by_id, resolve_sort
 from src.service.playback.provider_helpers import library_handle_for, provider_error
 
 DOWNLOAD_STATES = {"queued", "downloading", "completed", "failed"}
+PROVIDER_QUOTA_EXCEEDED_CODE = "provider_quota_exceeded"
+DEFAULT_QUOTA_COOLDOWN = timedelta(hours=1)
+# 单次自动冷却上限 24 小时：按日重置精确对齐次日零点，按月配额耗尽后也允许每日复探或手动恢复。
+MAX_QUOTA_COOLDOWN = timedelta(hours=24)
 TASK_SORT_FIELDS = {
     "created_at:desc": (DownloadTask.created_at.desc(), DownloadTask.id.desc()),
     "created_at:asc": (DownloadTask.created_at.asc(), DownloadTask.id.asc()),
@@ -160,3 +166,73 @@ def resolve_task_sort(value: str | None) -> Sequence:
 
 def is_download_complete(state: str) -> bool:
     return state == "completed"
+
+
+def resolve_quota_cooldown_until(
+    reset_at: datetime | None,
+    *,
+    now: datetime | None = None,
+) -> datetime:
+    current = to_db_utc_naive(now) if now is not None else utc_now_for_db()
+    if reset_at is not None:
+        target = to_db_utc_naive(reset_at)
+        if target > current:
+            return min(target, current + MAX_QUOTA_COOLDOWN)
+    return current + DEFAULT_QUOTA_COOLDOWN
+
+
+def is_client_quota_exhausted(
+    client: DownloadClient,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    until = client.quota_exhausted_until
+    if until is None:
+        return False
+    current = to_db_utc_naive(now) if now is not None else utc_now_for_db()
+    return until > current
+
+
+def mark_client_quota_exhausted(
+    client: DownloadClient,
+    *,
+    reason: str | None = None,
+    reset_at: datetime | None = None,
+    now: datetime | None = None,
+) -> datetime:
+    until = resolve_quota_cooldown_until(reset_at, now=now)
+    normalized_reason = ((reason or "").strip()[:255] or None)
+    DownloadClient.update(
+        quota_exhausted_until=until,
+        quota_exhausted_reason=normalized_reason,
+    ).where(DownloadClient.id == client.id).execute()
+    client.quota_exhausted_until = until
+    client.quota_exhausted_reason = normalized_reason
+    return until
+
+
+def clear_client_quota_exhausted(client: DownloadClient) -> None:
+    if (
+        client.quota_exhausted_until is not None
+        or client.quota_exhausted_reason is not None
+    ):
+        DownloadClient.update(
+            quota_exhausted_until=None,
+            quota_exhausted_reason=None,
+        ).where(DownloadClient.id == client.id).execute()
+        client.quota_exhausted_until = None
+        client.quota_exhausted_reason = None
+
+
+def quota_exhausted_error(client: DownloadClient) -> ApiError:
+    details: dict[str, object] = {"client_id": client.id}
+    if client.quota_exhausted_until is not None:
+        details["reset_at"] = client.quota_exhausted_until.replace(
+            tzinfo=timezone.utc
+        ).isoformat()
+    return ApiError(
+        429,
+        PROVIDER_QUOTA_EXCEEDED_CODE,
+        client.quota_exhausted_reason or "下载器离线配额已用尽，请稍后再试",
+        details,
+    )

@@ -1085,3 +1085,21 @@ def test_write_amplification_indexes_migration_creates_partial_indexes_and_drops
         index.name: index.sql for index in clean_db.get_indexes("movie_plot_image")
     }
     assert "WHERE" in (plot_indexes["movieplotimage_image_search_index_status_id"] or "")
+
+
+def test_download_client_quota_cooldown_migration_is_idempotent(clean_db):
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+    _drop_columns(
+        clean_db,
+        "download_client",
+        ("quota_exhausted_until", "quota_exhausted_reason"),
+    )
+
+    migration = _load_migration_module("20261210_02_add_download_client_quota_cooldown")
+    migration.migrate(clean_db)
+    migration.migrate(clean_db)
+
+    assert {"quota_exhausted_until", "quota_exhausted_reason"} <= _column_names(
+        clean_db, "download_client"
+    )

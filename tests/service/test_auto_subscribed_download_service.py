@@ -361,3 +361,166 @@ def test_auto_download_skips_submission_when_media_arrives_during_search(test_db
     assert summary["skipped_movies"] == 1
     assert summary["submitted_movies"] == 0
     submit.assert_not_called()
+
+
+def test_auto_download_rolls_over_and_remembers_quota_exhausted_client(test_db):
+    Movie.create(movie_number="QTA-001", title="qta1", is_subscribed=True)
+    Movie.create(movie_number="QTA-002", title="qta2", is_subscribed=True)
+
+    submit = Mock(
+        side_effect=[
+            ApiError(429, "provider_quota_exceeded", "client 1 quota exhausted"),
+            SimpleNamespace(created=True),
+            SimpleNamespace(created=True),
+        ]
+    )
+
+    summary = auto_download_service.run(
+        reporter=SimpleNamespace(emit=lambda **_kwargs: None),
+        search_candidates_fn=lambda *, movie_number: _search_result(
+            [
+                _candidate(
+                    title=f"{movie_number} 1080p",
+                    source_uri=f"magnet:?xt={movie_number}",
+                    client_ids=(1, 2),
+                )
+            ]
+        ),
+        create_request_fn=submit,
+    )
+
+    assert summary["submitted_movies"] == 2
+    assert summary["failed_movies"] == 0
+    # 第一部影片 client 1 报 429 后切到 client 2；第二部直接跳过 client 1 命中 client 2。
+    assert [call.args[0].client_id for call in submit.call_args_list] == [1, 2, 2]
+
+
+def test_auto_download_quota_exhausted_pauses_early_without_burning_budget(test_db):
+    from src.model import Indexer, IndexerDownloadClient
+
+    library = MediaLibrary.create(name="quota-lib", provider_key="test", provider_config={})
+    client = DownloadClient.create(name="quota-client", library=library, provider_config={})
+    indexer = Indexer.create(name="indexer", url="https://idx.test", kind="pt")
+    IndexerDownloadClient.create(indexer=indexer, download_client=client)
+
+    first = Movie.create(movie_number="QPA-001", title="first", is_subscribed=True)
+    second = Movie.create(movie_number="QPA-002", title="second", is_subscribed=True)
+
+    searched: list[str] = []
+    progress_texts: list[str] = []
+
+    def fake_search(*, movie_number):
+        searched.append(movie_number)
+        return _search_result(
+            [
+                _candidate(
+                    title=f"{movie_number} 1080p",
+                    source_uri=f"magnet:?xt={movie_number}",
+                    client_ids=(client.id,),
+                )
+            ]
+        )
+
+    submit = Mock(
+        side_effect=ApiError(429, "provider_quota_exceeded", "配额用尽")
+    )
+    summary = auto_download_service.run(
+        reporter=SimpleNamespace(
+            emit=lambda **kwargs: progress_texts.append(kwargs.get("text", ""))
+        ),
+        search_candidates_fn=fake_search,
+        create_request_fn=submit,
+    )
+
+    assert searched == ["QPA-001"]
+    assert summary["searched_movies"] == 1
+    assert summary["quota_exhausted_movies"] == 1
+    assert summary["no_candidate_movies"] == 0
+    assert summary["failed_movies"] == 0
+    assert summary["stopped_reason"] == "quota_exhausted"
+    assert any("配额" in text or "quota" in text.lower() for text in progress_texts)
+
+    first_stored = Movie.get_by_id(first.id)
+    assert first_stored.subscription_search_state == "failed_retryable"
+    assert first_stored.subscription_search_attempt_count == 0
+    assert first_stored.subscription_search_error_code == "download_client_quota_exhausted"
+
+    second_stored = Movie.get_by_id(second.id)
+    assert second_stored.subscription_search_state == "pending"
+    assert second_stored.subscription_search_attempt_count == 0
+
+
+def test_auto_download_pre_cooled_clients_pause_with_zero_searches(test_db):
+    from datetime import timedelta
+
+    from src.common.runtime_time import utc_now_for_db
+    from src.model import Indexer, IndexerDownloadClient
+
+    library = MediaLibrary.create(name="cool-lib", provider_key="test", provider_config={})
+    client = DownloadClient.create(
+        name="cool-client",
+        library=library,
+        provider_config={},
+        quota_exhausted_until=utc_now_for_db() + timedelta(hours=2),
+        quota_exhausted_reason="配额用尽",
+    )
+    indexer = Indexer.create(name="cool-idx", url="https://idx.test", kind="pt")
+    IndexerDownloadClient.create(indexer=indexer, download_client=client)
+    movie = Movie.create(movie_number="COOL-001", title="cool", is_subscribed=True)
+
+    search = Mock()
+    submit = Mock()
+    summary = auto_download_service.run(
+        reporter=SimpleNamespace(emit=lambda **_kwargs: None),
+        search_candidates_fn=search,
+        create_request_fn=submit,
+    )
+
+    assert summary["searched_movies"] == 0
+    assert summary["stopped_reason"] == "quota_exhausted"
+    assert summary["failed_movies"] == 0
+    search.assert_not_called()
+    submit.assert_not_called()
+    assert Movie.get_by_id(movie.id).subscription_search_state == "pending"
+
+
+def test_auto_download_blacklisted_candidate_not_misclassified_as_quota_exhausted(test_db):
+    from datetime import timedelta
+
+    from src.common.runtime_time import utc_now_for_db
+
+    library = MediaLibrary.create(name="mix-lib", provider_key="test", provider_config={})
+    cooled_client = DownloadClient.create(
+        name="cooled-client",
+        library=library,
+        provider_config={},
+        quota_exhausted_until=utc_now_for_db() + timedelta(hours=2),
+    )
+    healthy_client = DownloadClient.create(
+        name="healthy-client",
+        library=library,
+        provider_config={},
+    )
+    movie = Movie.create(movie_number="MIX-001", title="mix", is_subscribed=True)
+
+    submit = Mock(side_effect=ApiError(422, "download_source_blacklisted", "拉黑"))
+    summary = auto_download_service.run(
+        reporter=SimpleNamespace(emit=lambda **_kwargs: None),
+        search_candidates_fn=lambda **_kwargs: _search_result(
+            [
+                _candidate(
+                    title="MIX-001 1080p",
+                    source_uri="magnet:?xt=blacklisted",
+                    client_ids=(cooled_client.id, healthy_client.id),
+                )
+            ]
+        ),
+        create_request_fn=submit,
+    )
+
+    assert [call.args[0].client_id for call in submit.call_args_list] == [healthy_client.id]
+    assert summary["quota_exhausted_movies"] == 0
+    assert summary["no_candidate_movies"] == 1
+    stored = Movie.get_by_id(movie.id)
+    assert stored.subscription_search_error_code == "no_candidate_found"
+    assert stored.subscription_search_attempt_count == 1

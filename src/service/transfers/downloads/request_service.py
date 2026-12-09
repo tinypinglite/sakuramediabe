@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timezone
+
 from src.common.errors import ApiError
 from src.common.media_import_status import IMPORT_STATUS_PENDING
 from src.common.movie_numbers import normalize_movie_number
@@ -28,8 +30,12 @@ from src.schema.transfers.downloads import (
 from src.service.helpers import find_movie_by_number
 from src.service.playback.provider_helpers import provider_error
 from src.service.transfers.downloads.common import (
+    clear_client_quota_exhausted,
     download_provider,
+    is_client_quota_exhausted,
     list_indexer_clients,
+    mark_client_quota_exhausted,
+    quota_exhausted_error,
     require_client,
     require_indexer,
     resolve_preferred_client,
@@ -154,11 +160,24 @@ def _submit_source(
         )
         record.save()
         if isinstance(exc, ProviderOperationError):
+            if exc.code == "quota_exceeded":
+                until = mark_client_quota_exhausted(
+                    client,
+                    reason=exc.safe_message,
+                    reset_at=exc.reset_at,
+                )
+                err = provider_error(exc)
+                if err.details is not None:
+                    err.details["reset_at"] = until.replace(
+                        tzinfo=timezone.utc
+                    ).isoformat()
+                raise err from exc
             raise provider_error(exc) from exc
         raise
     record.state = "submitted"
     record.remote_id = remote_task.remote_id
     record.save()
+    clear_client_quota_exhausted(client)
     return record, remote_task
 
 
@@ -235,6 +254,8 @@ def _persist_task(
 
 def create_request(
     payload: DownloadRequestCreateRequest,
+    *,
+    respect_quota_cooldown: bool = False,
 ) -> DownloadRequestCreateResponse:
     client = _resolve_client(payload)
     movie_number = validate_non_empty(
@@ -261,6 +282,8 @@ def create_request(
         movie_number, resource_suffix(resource_key)
     )
     _ensure_not_blacklisted(info_hash)
+    if respect_quota_cooldown and is_client_quota_exhausted(client):
+        raise quota_exhausted_error(client)
     record, remote_task = _submit_source(
         client,
         movie_number=movie_number,
@@ -300,6 +323,7 @@ def create_manual_request(
     collection_id: int | None = None,
     display_name: str | None = None,
     delete_source_after_import: bool = False,
+    respect_quota_cooldown: bool = False,
 ) -> DownloadRequestCreateResponse:
     """用户手动提交磁力链或上传种子；不经过索引器，下载器必选。"""
     if media_kind not in {"jav", "video"}:
@@ -363,6 +387,8 @@ def create_manual_request(
                 "该资源已有下载任务且已进入导入流程",
                 {"task_id": existing_task.id},
             )
+    if respect_quota_cooldown and is_client_quota_exhausted(client):
+        raise quota_exhausted_error(client)
 
     requested_name = (display_name or "").strip()[:255]
     base_name = (

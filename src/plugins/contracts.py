@@ -18,8 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from src.scheduler.contracts import JobDefinition
 
 # 18：移除宿主 JavDB 特权，新增电影评论与互动数来源扩展点。
-# 该版本是新的兼容基线；旧版本插件不再加载。
-HOST_API_VERSION = 18
+# 19：新增下载配额耗尽错误码（quota_exceeded / reset_at）与可选下载配额查询协议。
+# 18 是当前兼容基线；声明 18–19 的插件均可正常加载。
+HOST_API_VERSION = 19
 MIN_SUPPORTED_HOST_API_VERSION = 18
 
 

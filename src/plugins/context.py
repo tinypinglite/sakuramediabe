@@ -841,7 +841,8 @@ class PluginDownloadService:
                     "size_bytes": candidate.size_bytes,
                     "seeders": candidate.seeders,
                 },
-            )
+            ),
+            respect_quota_cooldown=True,
         )
         return PluginDownloadResult(task_id=response.task.id, created=response.created)
 
@@ -896,6 +897,7 @@ class PluginDownloadService:
             torrent_bytes=torrent_bytes,
             movie_number=normalized_movie_number,
             display_name=normalized_title,
+            respect_quota_cooldown=True,
         )
         return PluginDownloadResult(task_id=response.task.id, created=response.created)
 
@@ -924,6 +926,7 @@ class PluginDownloadService:
                 source_kind=source_kind,
                 movie_number=movie_number,
                 display_name=display_name,
+                respect_quota_cooldown=True,
             )
         except ApiError as error:
             if error.code == "download_task_already_imported":

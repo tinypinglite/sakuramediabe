@@ -10,12 +10,20 @@ from peewee import fn
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
-from src.model import BackgroundTaskRun, DownloadTask, Media, Movie
+from src.model import (
+    BackgroundTaskRun,
+    DownloadClient,
+    DownloadTask,
+    IndexerDownloadClient,
+    Media,
+    Movie,
+)
 from src.schema.transfers.downloads import DownloadRequestCreateRequest
 from src.service.catalog import movie_subscription_service
 from src.service.catalog.movie_subscription_service import (
     ERROR_CODE_FILTERED_BY_POLICY,
     ERROR_CODE_NO_CANDIDATE,
+    ERROR_CODE_QUOTA_EXHAUSTED,
     SubscriptionSearchError,
 )
 from src.service.helpers import (
@@ -27,6 +35,10 @@ from src.service.transfers.downloads import (
     search_service,
     selection_policy_service,
 )
+from src.service.transfers.downloads.common import (
+    PROVIDER_QUOTA_EXCEEDED_CODE,
+    is_client_quota_exhausted,
+)
 from src.service.transfers.downloads.selection_evaluator import evaluate_and_rank
 from src.service.transfers.downloads.selection_policy_service import (
     MAX_REJECTED_CANDIDATES,
@@ -36,7 +48,7 @@ from src.service.transfers.downloads.selection_policy_service import (
 from src.service.transfers.imports import task_service as import_task_service
 
 TASK_KEY = "subscribed_movie_auto_download"
-CLIENT_ROLLOVER_STATUS_CODES = frozenset({401, 404, 422, 503})
+CLIENT_ROLLOVER_STATUS_CODES = frozenset({401, 404, 422, 429, 503})
 BLACKLISTED_CANDIDATE_CODE = "download_source_blacklisted"
 
 __all__ = [
@@ -56,6 +68,7 @@ def _setup_run() -> dict[str, Any]:
         "submitted_movies": 0,
         "no_candidate_movies": 0,
         "policy_filtered_movies": 0,
+        "quota_exhausted_movies": 0,
         "skipped_movies": 0,
         "raw_candidate_count": 0,
         "system_candidate_count": 0,
@@ -65,7 +78,37 @@ def _setup_run() -> dict[str, Any]:
         "no_candidate_movie_numbers": [],
         "policy_filtered_movie_numbers": [],
         "failed_items": [],
+        "stopped_reason": None,
     }
+
+
+def _active_bound_client_ids() -> set[int]:
+    return {
+        int(client_id)
+        for client_id, in (
+            IndexerDownloadClient.select(IndexerDownloadClient.download_client)
+            .distinct()
+            .tuples()
+        )
+    }
+
+
+def _cooled_down_client_ids() -> set[int]:
+    now = utc_now_for_db()
+    return {
+        int(client.id)
+        for client in DownloadClient.select(
+            DownloadClient.id, DownloadClient.quota_exhausted_until
+        )
+        if is_client_quota_exhausted(client, now=now)
+    }
+
+
+def _all_bound_clients_exhausted(
+    bound_client_ids: set[int],
+    exhausted_client_ids: set[int],
+) -> bool:
+    return bool(bound_client_ids) and bound_client_ids <= exhausted_client_ids
 
 
 def _library_import_running() -> bool:
@@ -128,6 +171,7 @@ def _process_one(
     selection_rules,
     search_candidates_fn,
     create_request_fn,
+    exhausted_client_ids: set[int] | None = None,
 ) -> None:
     movie_number = movie.movie_number
     shared["searched_movies"] += 1
@@ -183,9 +227,15 @@ def _process_one(
         logger.info("Auto download skipped existing media movie_number={}", movie_number)
         return
 
+    exhausted = exhausted_client_ids if exhausted_client_ids is not None else set()
     response = None
+    saw_quota_exhausted = False
     for candidate in selection_result.ranked_eligible[:MAX_REJECTED_CANDIDATES]:
+        candidate_saw_quota = False
         for client_id in _candidate_client_ids(candidate):
+            if client_id in exhausted:
+                candidate_saw_quota = True
+                continue
             try:
                 response = create_request_fn(
                     DownloadRequestCreateRequest(
@@ -211,6 +261,18 @@ def _process_one(
                         exc.code,
                     )
                     break
+                if exc.code == PROVIDER_QUOTA_EXCEEDED_CODE or exc.status_code == 429:
+                    exhausted.add(client_id)
+                    candidate_saw_quota = True
+                    logger.info(
+                        "Auto download client quota exhausted movie_number={} client_id={} "
+                        "title={} code={}",
+                        movie_number,
+                        client_id,
+                        candidate.title,
+                        exc.code,
+                    )
+                    continue
                 if exc.status_code in CLIENT_ROLLOVER_STATUS_CODES:
                     logger.info(
                         "Auto download client rejected movie_number={} client_id={} "
@@ -240,10 +302,25 @@ def _process_one(
                 response = None
                 break
             break
+        else:
+            # 仅当该候选真正走完所有绑定客户端（未被全局黑名单或补库重复提前中止）时，
+            # 才记为受配额耗尽阻塞，避免屏蔽有效失败结果。
+            if candidate_saw_quota:
+                saw_quota_exhausted = True
         if response is not None:
             break
 
     if response is None:
+        if saw_quota_exhausted:
+            shared["quota_exhausted_movies"] += 1
+            raise SubscriptionSearchError(
+                ERROR_CODE_QUOTA_EXHAUSTED,
+                translate(
+                    "download_selection.status.quota_exhausted",
+                    default="Download client offline quota exhausted; waiting for recovery",
+                ),
+                consumes_budget=False,
+            )
         shared["no_candidate_movies"] += 1
         shared["no_candidate_movie_numbers"].append(movie_number)
         raise SubscriptionSearchError(
@@ -281,9 +358,19 @@ def run(
         return summary
 
     search_fn = search_candidates_fn or search_service.search_candidates_with_stats
-    submit_fn = create_request_fn or request_service.create_request
+    submit_fn = (
+        create_request_fn
+        if create_request_fn is not None
+        else (
+            lambda payload: request_service.create_request(
+                payload, respect_quota_cooldown=True
+            )
+        )
+    )
     selection_policy = selection_policy_service.get_resource()
     candidate_ids = _select_candidate_ids()
+    bound_client_ids = _active_bound_client_ids()
+    exhausted_client_ids = _cooled_down_client_ids()
     shared = _setup_run()
     shared["selection_policy_version"] = selection_policy.version
     total = len(candidate_ids)
@@ -291,11 +378,12 @@ def run(
     step = max(total // 20, 1)
 
     def summary_patch() -> dict[str, Any]:
-        return {
+        patch: dict[str, Any] = {
             "searched_movies": shared["searched_movies"],
             "submitted_movies": shared["submitted_movies"],
             "no_candidate_movies": shared["no_candidate_movies"],
             "policy_filtered_movies": shared["policy_filtered_movies"],
+            "quota_exhausted_movies": shared["quota_exhausted_movies"],
             "skipped_movies": shared["skipped_movies"],
             "failed_movies": len(shared["failed_items"]),
             "raw_candidate_count": shared["raw_candidate_count"],
@@ -304,6 +392,9 @@ def run(
             "policy_rejection_counts": dict(shared["policy_rejection_counts"]),
             "selection_policy_version": shared["selection_policy_version"],
         }
+        if shared["stopped_reason"] is not None:
+            patch["stopped_reason"] = shared["stopped_reason"]
+        return patch
 
     def progress_text(completed: int, *, action: str | None = None) -> str:
         fragments = [translate("tasks.subscribed_movie_auto_download.progress.title")]
@@ -322,10 +413,33 @@ def run(
         )
         return " · ".join(fragments)
 
+    completed = 0
     for current, movie_id in enumerate(candidate_ids, start=1):
+        if _all_bound_clients_exhausted(bound_client_ids, exhausted_client_ids):
+            shared["stopped_reason"] = "quota_exhausted"
+            logger.info(
+                "Auto download paused early reason=quota_exhausted completed={}/{} "
+                "exhausted_client_ids={}",
+                completed,
+                total,
+                sorted(exhausted_client_ids),
+            )
+            reporter.emit(
+                current=completed,
+                total=total,
+                text=progress_text(
+                    completed,
+                    action=translate(
+                        "tasks.subscribed_movie_auto_download.progress.quota_paused"
+                    ),
+                ),
+                summary_patch=summary_patch(),
+            )
+            break
         movie = movie_subscription_service.begin_search_attempt(movie_id)
         if movie is None:
             shared["skipped_movies"] += 1
+            completed = current
             reporter.emit(
                 current=current,
                 total=total,
@@ -352,6 +466,7 @@ def run(
                 selection_rules=selection_policy.rules,
                 search_candidates_fn=search_fn,
                 create_request_fn=submit_fn,
+                exhausted_client_ids=exhausted_client_ids,
             )
             movie_subscription_service.mark_search_succeeded(movie.id)
         except SubscriptionSearchError as exc:
@@ -371,6 +486,7 @@ def run(
                     "subscription_search_process_failed", str(exc), consumes_budget=False
                 ),
             )
+        completed = current
         reporter.emit(
             current=current,
             total=total,

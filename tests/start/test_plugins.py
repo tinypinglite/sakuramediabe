@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from src.config.config import Plugins
 from src.i18n.locale import LanguageState, reset_language_state, set_language_state
-from src.plugins import HOST_API_VERSION
+from src.plugins import HOST_API_VERSION, MIN_SUPPORTED_HOST_API_VERSION
 from src.plugins.contracts import PluginExtension, PluginRegistration
 from src.plugins.extensions.ranking import (
     RANKING_SOURCE_EXTENSION_KEY,
@@ -401,15 +401,16 @@ def test_job_definition_binds_null_params_and_rejects_non_object():
 
 
 def test_plugin_registration_validates_host_api_version_range():
-    registration = PluginRegistration(
-        plugin_id="x",
-        display_name="x",
-        version="1.0.0",
-        host_api_version=HOST_API_VERSION,
-    )
-    assert registration.host_api_version == HOST_API_VERSION
+    for valid_version in range(MIN_SUPPORTED_HOST_API_VERSION, HOST_API_VERSION + 1):
+        registration = PluginRegistration(
+            plugin_id="x",
+            display_name="x",
+            version="1.0.0",
+            host_api_version=valid_version,
+        )
+        assert registration.host_api_version == valid_version
 
-    for bad_version in (HOST_API_VERSION - 1, HOST_API_VERSION + 1):
+    for bad_version in (MIN_SUPPORTED_HOST_API_VERSION - 1, HOST_API_VERSION + 1):
         with pytest.raises(ValidationError):
             PluginRegistration(
                 plugin_id="x",
@@ -421,7 +422,7 @@ def test_plugin_registration_validates_host_api_version_range():
 
 @pytest.mark.parametrize(
     "bad_version",
-    (1, HOST_API_VERSION - 1, HOST_API_VERSION + 1),
+    (1, MIN_SUPPORTED_HOST_API_VERSION - 1, HOST_API_VERSION + 1),
 )
 def test_loader_rejects_incompatible_manifest_before_import(tmp_path, bad_version):
     plugin_id = "bad_api_plugin"
@@ -434,6 +435,27 @@ def test_loader_rejects_incompatible_manifest_before_import(tmp_path, bad_versio
 
     assert load_enabled_plugins(Plugins(enabled=[plugin_id]), root_dir=tmp_path) == ()
     assert PLUGIN_LOAD_ERRORS[plugin_id]["stage"] == "validate_manifest"
+
+
+def test_loader_accepts_min_supported_host_api_manifest(tmp_path):
+    plugin_id = "compat_v18_plugin"
+    _write_plugin_dir(
+        tmp_path,
+        plugin_id,
+        host_api_version=MIN_SUPPORTED_HOST_API_VERSION,
+        init_source=(
+            "from src.plugins import MIN_SUPPORTED_HOST_API_VERSION, PluginRegistration\n"
+            "def register(context):\n"
+            "    return PluginRegistration(\n"
+            f"        plugin_id='{plugin_id}', display_name='compat', version='1.0.0',\n"
+            "        host_api_version=MIN_SUPPORTED_HOST_API_VERSION, jobs=(),\n"
+            "    )\n"
+        ),
+    )
+
+    loaded = load_enabled_plugins(Plugins(enabled=[plugin_id]), root_dir=tmp_path)
+    assert len(loaded) == 1
+    assert loaded[0].host_api_version == MIN_SUPPORTED_HOST_API_VERSION
 
 
 def test_plugin_id_length_matches_storage_contract():

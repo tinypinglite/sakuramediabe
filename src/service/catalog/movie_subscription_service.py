@@ -41,6 +41,7 @@ STATE_EXHAUSTED = "exhausted"
 
 ERROR_CODE_NO_CANDIDATE = "no_candidate_found"
 ERROR_CODE_FILTERED_BY_POLICY = "filtered_by_policy"
+ERROR_CODE_QUOTA_EXHAUSTED = "download_client_quota_exhausted"
 INTERRUPTED_ERROR_MESSAGE = "订阅影片资源查询任务中断，等待重试"
 
 

@@ -312,3 +312,127 @@ def test_manual_jav_matches_existing_movie_number_case_insensitively(manual_cont
 
     assert DownloadTask.get_by_id(result.task.id).movie == "n0646"
     assert DownloadSubmissionRecord.get().movie_number == "n0646"
+
+
+def test_quota_exceeded_records_cooldown_respects_auto_and_clears_on_manual_probe(
+    manual_context,
+):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    from src.plugins.provider_protocol import ProviderOperationError
+    from src.schema.transfers.downloads import DownloadClientResource
+    from src.service.transfers.downloads.common import (
+        MAX_QUOTA_COOLDOWN,
+        resolve_quota_cooldown_until,
+    )
+
+    reset_at = datetime.now(timezone.utc) + timedelta(hours=4)
+
+    class QuotaAwareProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_quota = True
+
+        def submit(self, *, submission):
+            if self.fail_quota:
+                raise ProviderOperationError(
+                    provider_key="demo",
+                    operation="submit_download",
+                    code="quota_exceeded",
+                    safe_message="今日云添加次数已达上限",
+                    retryable=False,
+                    reset_at=reset_at,
+                )
+            return super().submit(submission=submission)
+
+    provider = QuotaAwareProvider()
+    manual_context.provider = provider
+
+    with patch.object(request_service_module, "download_provider", return_value=provider):
+        with pytest.raises(ApiError) as caught:
+            request_service_module.create_manual_request(
+                client_id=manual_context.client.id,
+                media_kind="jav",
+                source_uri=f"magnet:?xt=urn:btih:{HASH}",
+                movie_number="ABC-123",
+                respect_quota_cooldown=True,
+            )
+        assert caught.value.status_code == 429
+        assert caught.value.code == "provider_quota_exceeded"
+        assert caught.value.details["reset_at"] == reset_at.isoformat()
+
+        stored = DownloadClient.get_by_id(manual_context.client.id)
+        assert stored.quota_exhausted_until is not None
+        assert stored.quota_exhausted_reason == "今日云添加次数已达上限"
+        resource = DownloadClientResource.from_model(stored)
+        assert resource.quota_exhausted_until == stored.quota_exhausted_until
+        assert resource.quota_exhausted_reason == "今日云添加次数已达上限"
+
+        # 冷却期内，自动路径直接拒绝且不写提交记录、不打远端。
+        records_before = DownloadSubmissionRecord.select().count()
+        with pytest.raises(ApiError) as cooled:
+            request_service_module.create_manual_request(
+                client_id=manual_context.client.id,
+                media_kind="jav",
+                source_uri=f"magnet:?xt=urn:btih:{HASH}",
+                movie_number="ABC-123",
+                respect_quota_cooldown=True,
+            )
+        assert cooled.value.status_code == 429
+        assert cooled.value.code == "provider_quota_exceeded"
+        assert DownloadSubmissionRecord.select().count() == records_before
+
+        # 冷却期内，本地已进入导入流程的资源仍优先走零出网 409 短路，不误报配额不足。
+        imported_hash = "fedcba9876543210fedcba9876543210fedcba98"
+        imported_task = DownloadTask.create(
+            client=manual_context.client,
+            remote_id=imported_hash,
+            name="imported",
+            state="completed",
+            progress=1.0,
+            completed_source_ref={"path": "done"},
+            import_status="completed",
+            media_kind="jav",
+            movie="IMP-001",
+        )
+        DownloadSubmissionRecord.create(
+            client_id=manual_context.client.id,
+            task_id=imported_task.id,
+            movie_number="IMP-001",
+            indexer_name="manual",
+            title="IMP-001",
+            source_uri=f"magnet:?xt=urn:btih:{imported_hash}",
+            info_hash=imported_hash,
+            resource_key=f"bt:{imported_hash}",
+        )
+        with pytest.raises(ApiError) as imported_err:
+            request_service_module.create_manual_request(
+                client_id=manual_context.client.id,
+                media_kind="jav",
+                source_uri=f"magnet:?xt=urn:btih:{imported_hash}",
+                movie_number="IMP-001",
+                respect_quota_cooldown=True,
+            )
+        assert imported_err.value.status_code == 409
+        assert imported_err.value.code == "download_task_already_imported"
+
+        # 手动路径（默认 respect_quota_cooldown=False）绕过冷却探测恢复，成功后立即解除冷却。
+        provider.fail_quota = False
+        result = request_service_module.create_manual_request(
+            client_id=manual_context.client.id,
+            media_kind="jav",
+            source_uri=f"magnet:?xt=urn:btih:{HASH}",
+            movie_number="ABC-123",
+        )
+        assert result.created is True
+        cleared = DownloadClient.get_by_id(manual_context.client.id)
+        assert cleared.quota_exhausted_until is None
+        assert cleared.quota_exhausted_reason is None
+
+    now = datetime(2026, 12, 10, 12, 0, 0)
+    aware_now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    far_reset = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    assert resolve_quota_cooldown_until(far_reset, now=now) == now + MAX_QUOTA_COOLDOWN
+    assert resolve_quota_cooldown_until(far_reset, now=aware_now) == now + MAX_QUOTA_COOLDOWN
+    assert resolve_quota_cooldown_until(None, now=now) == now + timedelta(hours=1)

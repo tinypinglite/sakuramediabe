@@ -16,6 +16,9 @@ class DownloadClient(TimestampedMixin, BaseModel):
         on_delete="CASCADE",
         column_name="library_id",
     )
+    # 离线配额用尽后的自动任务冷却截止时间（naive UTC）与提示原因；手动提交可跳过冷却以探测恢复。
+    quota_exhausted_until = peewee.DateTimeField(null=True)
+    quota_exhausted_reason = peewee.CharField(max_length=255, null=True)
 
     class Meta:
         table_name = "download_client"

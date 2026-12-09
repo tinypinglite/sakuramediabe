@@ -22,6 +22,7 @@ ScanProgressCallback: TypeAlias = Callable[[JsonObject], None]
 PlaybackDelivery: TypeAlias = Literal["proxy", "redirect"]
 MergedPlaybackFormat: TypeAlias = Literal["mp4", "hls"]
 DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
+DownloadQuotaPeriod: TypeAlias = Literal["day", "month", "unknown"]
 DOWNLOAD_SOURCE_KINDS: frozenset[DownloadSourceKind] = frozenset(
     {"magnet", "torrent", "ed2k", "http"}
 )
@@ -321,11 +322,13 @@ class ProviderOperationError(RuntimeError):
         "source_not_found",
         "task_not_managed",
         "source_blacklisted",
+        "quota_exceeded",
         "unsupported",
         "unavailable",
     ]
     safe_message: str
     retryable: bool
+    reset_at: datetime | None
 
     def __init__(
         self,
@@ -337,11 +340,14 @@ class ProviderOperationError(RuntimeError):
             "source_not_found",
             "task_not_managed",
             "source_blacklisted",
+            "quota_exceeded",
             "unsupported",
             "unavailable",
         ],
         safe_message: str,
         retryable: bool,
+        *,
+        reset_at: datetime | None = None,
     ) -> None:
         if not isinstance(code, str) or code not in {
             "invalid_config",
@@ -349,6 +355,7 @@ class ProviderOperationError(RuntimeError):
             "source_not_found",
             "task_not_managed",
             "source_blacklisted",
+            "quota_exceeded",
             "unsupported",
             "unavailable",
         }:
@@ -358,7 +365,19 @@ class ProviderOperationError(RuntimeError):
         self.code = code
         self.safe_message = safe_message
         self.retryable = retryable
+        self.reset_at = reset_at
         super().__init__(safe_message)
+
+
+@dataclass(frozen=True)
+class DownloadQuota:
+    """Provider-reported offline download submission quota."""
+
+    remaining: int | None = None
+    total: int | None = None
+    used: int | None = None
+    period: DownloadQuotaPeriod = "unknown"
+    reset_at: datetime | None = None
 
 
 class DownloadProvider(Protocol):
@@ -367,6 +386,12 @@ class DownloadProvider(Protocol):
     def list_tasks(self) -> tuple[RemoteDownloadTask, ...]: ...
 
     def delete_task(self, *, remote_id: str, delete_files: bool) -> None: ...
+
+
+class DownloadQuotaProvider(Protocol):
+    """Optional capability for reporting remaining offline download quota."""
+
+    def get_download_quota(self) -> DownloadQuota: ...
 
 
 class StorageProvider(Protocol):
@@ -669,6 +694,10 @@ def supports_space_usage(provider: object) -> TypeGuard[StorageSpaceProvider]:
     return callable(getattr(provider, "get_space_usage", None))
 
 
+def supports_download_quota(provider: object) -> TypeGuard[DownloadQuotaProvider]:
+    return callable(getattr(provider, "get_download_quota", None))
+
+
 class ProviderUnavailableError(LookupError):
     """No active bundle is registered for a provider key."""
 
@@ -790,6 +819,9 @@ __all__ = [
     "DownloadClientHandle",
     "DownloadComponent",
     "DownloadProvider",
+    "DownloadQuota",
+    "DownloadQuotaPeriod",
+    "DownloadQuotaProvider",
     "DownloadSourceKind",
     "DownloadSubmission",
     "ImportFile",
@@ -833,6 +865,7 @@ __all__ = [
     "WebLoginCookieCapture",
     "WebLoginLocalStorageCapture",
     "refresh_media_provider_registry",
+    "supports_download_quota",
     "supports_import_source_validation",
     "supports_media_transfer_source",
     "supports_media_transfer_source_cleanup",

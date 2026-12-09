@@ -279,7 +279,10 @@ def update_library(
                 _ensure_name_available(name, exclude_library_id=library.id)
             library.name = name
         login_session_id = None
-        if "provider_config" in update_data or payload.auth_session_id is not None:
+        config_updated = (
+            "provider_config" in update_data or payload.auth_session_id is not None
+        )
+        if config_updated:
             bundle = require_media_provider(library.provider_key)
             submitted_config, login_session_id = _merge_login_session(
                 provider_key=library.provider_key,
@@ -291,6 +294,12 @@ def update_library(
             library.provider_config = provider_config
             library.account_key = prepared.account_key
         library.save()
+        if config_updated:
+            # 115/光鸭等网盘下载账号凭据存在媒体库配置中，更新凭据后清掉关联下载器的旧冷却。
+            DownloadClient.update(
+                quota_exhausted_until=None,
+                quota_exhausted_reason=None,
+            ).where(DownloadClient.library == library.id).execute()
         if login_session_id is not None:
             media_library_login_service.delete_login_session(login_session_id)
         # provider_config/account_key 可能已变化，新旧缓存键都要失效。

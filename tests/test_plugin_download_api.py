@@ -108,8 +108,9 @@ def test_submit_reuses_host_request_service_with_explicit_client(
     candidate = _plugin_candidate(client)
     captured = {}
 
-    def fake_create_request(payload):
+    def fake_create_request(payload, **kwargs):
         captured["payload"] = payload
+        captured["kwargs"] = kwargs
         return SimpleNamespace(task=SimpleNamespace(id=42), created=True)
 
     monkeypatch.setattr(request_service, "create_request", fake_create_request)
@@ -123,6 +124,7 @@ def test_submit_reuses_host_request_service_with_explicit_client(
     assert captured["payload"].client_id == client.id
     assert captured["payload"].movie_number == "ABC-001"
     assert captured["payload"].candidate.source_uri == candidate.source_uri
+    assert captured["kwargs"] == {"respect_quota_cooldown": True}
 
 
 def test_submit_rejects_stale_library_target(test_db, tmp_path, monkeypatch):
@@ -173,6 +175,7 @@ def test_submit_torrent_reuses_manual_request_with_bytes(test_db, tmp_path, monk
         "torrent_bytes": b"torrent-bytes",
         "movie_number": "abc-001",
         "display_name": "ABC-001 1080p",
+        "respect_quota_cooldown": True,
     }
 
 

@@ -576,3 +576,106 @@ def test_download_sync_empty_snapshot_resets_remote_miss_window(test_db, monkeyp
     monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: t0 + timedelta(minutes=12))
     assert _sync(client.id, (_remote(other.remote_id, state="downloading"),)).removed_count == 1
     assert DownloadTask.get_or_none(DownloadTask.id == ghost.id) is None
+
+
+def test_client_test_syncs_quota_only_for_saved_config_and_library_update_clears_cooldown(
+    test_db, monkeypatch
+):
+    from src.plugins.provider_protocol import PreparedLibrary
+    from src.schema.playback.media_libraries import MediaLibraryUpdateRequest
+    from src.service.playback import media_library_service
+
+    next_report: list[ProviderDiagnosticReport] = []
+
+    bundle = SimpleNamespace(
+        library_config_fields=(
+            ConfigField(key="token", label="Token", input="secret", required=False),
+        ),
+        prepare_library=lambda *, submitted_config, previous: PreparedLibrary(
+            provider_config=dict(submitted_config),
+            account_key="new-account",
+        ),
+        downloads=SimpleNamespace(
+            config_fields=(
+                ConfigField(key="url", label="URL", input="text", required=False),
+            ),
+            prepare_client=lambda *, submitted_config, library, previous: dict(submitted_config),
+            test_client=lambda *, submitted_config, library: next_report[0],
+        ),
+    )
+    monkeypatch.setattr(MEDIA_PROVIDER_REGISTRY, "require", lambda _key: bundle)
+    library, existing = _make_library_and_client(
+        provider_config={"url": "https://saved.example"}
+    )
+
+    # 1. 未保存的新配置测试报配额用尽，不能污染现存下载器的数据库冷却状态。
+    next_report[:] = [
+        ProviderDiagnosticReport(
+            status="warning",
+            checks=(
+                ProviderDiagnosticCheck(
+                    key="offline_quota",
+                    status="warning",
+                    code="offline_quota_exhausted",
+                    message="配额已用尽",
+                    details={"reset_at": "invalid-timestamp"},
+                ),
+            ),
+        )
+    ]
+    client_config_service.test_client(
+        DownloadClientTestRequest(
+            client_id=existing.id,
+            library_id=library.id,
+            provider_config={"url": "https://unsaved.example"},
+        )
+    )
+    assert DownloadClient.get_by_id(existing.id).quota_exhausted_until is None
+
+    # 2. 使用已保存配置测试时同步冷却，且对非法 reset_at 不报 500。
+    client_config_service.test_client(
+        DownloadClientTestRequest(
+            client_id=existing.id,
+            library_id=library.id,
+            provider_config={},
+        )
+    )
+    assert DownloadClient.get_by_id(existing.id).quota_exhausted_until is not None
+
+    # 3. 更新媒体库凭据时清理关联下载器的冷却状态（115/光鸭凭据存放在媒体库中）。
+    media_library_service.update_library(
+        library.id,
+        MediaLibraryUpdateRequest(provider_config={"token": "rotated"}),
+    )
+    assert DownloadClient.get_by_id(existing.id).quota_exhausted_until is None
+
+    # 4. 冷却状态下使用已保存配置测试返回 offline_quota_ok，自动解除冷却。
+    client_config_service.test_client(
+        DownloadClientTestRequest(
+            client_id=existing.id,
+            library_id=library.id,
+            provider_config={},
+        )
+    )
+    assert DownloadClient.get_by_id(existing.id).quota_exhausted_until is not None
+    next_report[:] = [
+        ProviderDiagnosticReport(
+            status="ok",
+            checks=(
+                ProviderDiagnosticCheck(
+                    key="offline_quota",
+                    status="ok",
+                    code="offline_quota_ok",
+                    message="配额充足",
+                ),
+            ),
+        )
+    ]
+    client_config_service.test_client(
+        DownloadClientTestRequest(
+            client_id=existing.id,
+            library_id=library.id,
+            provider_config={},
+        )
+    )
+    assert DownloadClient.get_by_id(existing.id).quota_exhausted_until is None
