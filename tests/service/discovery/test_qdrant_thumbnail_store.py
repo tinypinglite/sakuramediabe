@@ -220,3 +220,134 @@ def test_dense_vector_search_returns_empty_on_404_without_warning(monkeypatch):
 
     assert store.search([0.1, 0.2], limit=5) == []
     assert warnings == []
+
+
+def test_dense_store_bulk_indexing_mode_toggles_threshold():
+    class _ToggleClient:
+        def __init__(self) -> None:
+            self.updates = []
+
+        def collection_exists(self, _name: str) -> bool:
+            return True
+
+        def update_collection(self, **kwargs) -> None:
+            self.updates.append(kwargs)
+
+    client = _ToggleClient()
+    store = QdrantThumbnailStore(client=client)
+
+    store.set_bulk_indexing_mode(True)
+    store.set_bulk_indexing_mode(False)
+
+    assert [call["optimizers_config"].indexing_threshold for call in client.updates] == [
+        0,
+        QdrantThumbnailStore.INDEXING_THRESHOLD,
+    ]
+
+
+def test_recommendation_recompute_skips_when_catalog_signature_unchanged(test_db):
+    from src.model import Actor, Movie, MovieActor
+    from src.service.discovery import recommendation_service
+
+    class _FakeSimilarityStore:
+        COLLECTION_PREFIX = "movie_metadata_similarity_v1_"
+
+        def __init__(self) -> None:
+            self.active: str | None = None
+            self.created: list[str] = []
+            self.counts: dict[str, int] = {}
+
+        def get_alias_target(self) -> str | None:
+            return self.active
+
+        def list_index_collections(self) -> list[str]:
+            return list(self.created)
+
+        def create_collection(self, name: str) -> None:
+            self.created.append(name)
+            self.counts[name] = 0
+
+        def upsert_sparse_points(self, name: str, points) -> None:
+            self.counts[name] += len(points)
+
+        def count(self, name: str) -> int:
+            return self.counts[name]
+
+        def activate_collection(self, name: str) -> str | None:
+            old = self.active
+            self.active = name
+            return old
+
+        def delete_collection(self, name: str) -> None:
+            if name in self.created:
+                self.created.remove(name)
+
+    movie = Movie.create(movie_number="SIM-001", title="sim")
+    actor = Actor.create(name="actor-1", alias_name="")
+    MovieActor.create(movie=movie, actor=actor)
+    fake_store = _FakeSimilarityStore()
+
+    first = recommendation_service.recompute_all(store=fake_store)
+    assert first["indexed_movies"] == 1
+    assert len(fake_store.created) == 1
+
+    # 片库特征未变时再次运行应直接跳过，不再新建集合。
+    second = recommendation_service.recompute_all(store=fake_store)
+    assert second["status"] == "skipped"
+    assert second["reason"] == "catalog_unchanged"
+    assert len(fake_store.created) == 1
+
+    # force=True 强制重建。
+    forced = recommendation_service.recompute_all(store=fake_store, force=True)
+    assert forced["indexed_movies"] == 1
+
+    # 新增一部影片后签名变化，正常重建。
+    movie2 = Movie.create(movie_number="SIM-002", title="sim2")
+    MovieActor.create(movie=movie2, actor=actor)
+    rebuilt = recommendation_service.recompute_all(store=fake_store)
+    assert rebuilt["indexed_movies"] == 2
+
+    # 原地变更 actor_id 后签名同样变化，触发重建。
+    actor2 = Actor.create(name="actor-2", alias_name="")
+    MovieActor.update(actor=actor2).where(MovieActor.movie == movie2).execute()
+    rebuilt_after_update = recommendation_service.recompute_all(store=fake_store)
+    assert rebuilt_after_update["indexed_movies"] == 2
+
+
+def test_qdrant_store_restore_runtime_config_recovers_zero_indexing_threshold():
+    from types import SimpleNamespace
+
+    class _FakeClient:
+        def __init__(self):
+            self.updates: list[dict] = []
+
+        def collection_exists(self, _name: str) -> bool:
+            return True
+
+        def get_collection(self, _name: str):
+            return SimpleNamespace(
+                config=SimpleNamespace(
+                    optimizer_config=SimpleNamespace(
+                        max_optimization_threads=QdrantThumbnailStore.MAX_OPTIMIZATION_THREADS,
+                        indexing_threshold=0,
+                        max_segment_size=QdrantThumbnailStore.MAX_SEGMENT_SIZE,
+                    ),
+                    hnsw_config=SimpleNamespace(
+                        max_indexing_threads=QdrantThumbnailStore.HNSW_MAX_INDEXING_THREADS,
+                    ),
+                )
+            )
+
+        def update_collection(self, **kwargs):
+            self.updates.append(kwargs)
+
+    client = _FakeClient()
+    store = QdrantThumbnailStore(url="http://qdrant:6333", client=client)
+
+    store.restore_runtime_config()
+
+    assert len(client.updates) == 1
+    assert (
+        client.updates[0]["optimizers_config"].indexing_threshold
+        == QdrantThumbnailStore.INDEXING_THRESHOLD
+    )

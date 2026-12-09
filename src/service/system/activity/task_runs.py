@@ -189,6 +189,78 @@ def page_task_runs(query, *, page: int, page_size: int) -> PageResponse[TaskRunR
     )
 
 
+def is_latest_terminal_run_unhealthy(task_key: str) -> bool:
+    """判断任务最新终态记录是否失败或带告警，供空转门控决定是否放行核销。"""
+    latest = (
+        BackgroundTaskRun.select(
+            BackgroundTaskRun.state,
+            BackgroundTaskRun.result_summary,
+        )
+        .where(
+            BackgroundTaskRun.task_key == task_key,
+            BackgroundTaskRun.state.in_(TERMINAL_TASK_RUN_STATES),
+        )
+        .order_by(BackgroundTaskRun.id.desc())
+        .first()
+    )
+    if latest is None:
+        return False
+    return latest.state == "failed" or has_failed_summary(latest.result_summary)
+
+
+def record_terminal_task_run(
+    *,
+    task_key: str,
+    task_name: str | None = None,
+    trigger_type: str = "scheduled",
+    state: str = "completed",
+    started_at=None,
+    finished_at=None,
+    result_summary: dict[str, Any] | None = None,
+    result_text: str | None = None,
+    error_message: str | None = None,
+    notify_result: bool = True,
+) -> BackgroundTaskRun:
+    """单事务直写终态运行记录并完成通知与历史压缩，供轻量巡检按需落库。"""
+    if state not in TERMINAL_TASK_RUN_STATES:
+        raise ValueError(f"unsupported_terminal_state: {state}")
+    finished = finished_at or utc_now_for_db()
+    started = started_at or finished
+    summary = dict(result_summary or {})
+    resolved_result_text = (
+        result_text
+        if result_text is not None
+        else (format_result_text(summary) if state == "completed" else None)
+    )
+    with get_database().atomic():
+        task_run = BackgroundTaskRun.create(
+            task_key=task_key,
+            task_name=resolve_task_name(task_key, task_name),
+            trigger_type=trigger_type,
+            state=state,
+            started_at=started,
+            finished_at=finished,
+            scheduled_at=started,
+            result_summary=summary,
+            result_text=resolved_result_text,
+            error_message=error_message,
+        )
+        if notify_result:
+            notifications.notify_task_result(task_run, failed=(state == "failed"))
+        if state == "completed":
+            _compact_success_history(task_run)
+        return task_run
+
+
+def _notify_worker_lane_if_committed(task_key: str) -> None:
+    """仅在最外层事务已提交时唤醒 worker，避免 worker 抢在事务提交前看到空队列。"""
+    if get_database().in_transaction():
+        return
+    from src.service.system.task_queue_service import notify_lane_work
+
+    notify_lane_work(task_key)
+
+
 def create_task_run(
     *,
     task_key: str,
@@ -201,7 +273,7 @@ def create_task_run(
 ) -> BackgroundTaskRun:
     current = utc_now_for_db()
     with get_database().atomic():
-        return BackgroundTaskRun.create(
+        task_run = BackgroundTaskRun.create(
             task_key=task_key,
             task_name=resolve_task_name(task_key, task_name),
             trigger_type=trigger_type,
@@ -213,6 +285,9 @@ def create_task_run(
             params=params,
             scheduled_at=current,
         )
+    if state == "pending":
+        _notify_worker_lane_if_committed(task_key)
+    return task_run
 
 
 def mark_task_run_running(task_run_id: int) -> BackgroundTaskRun:
@@ -289,7 +364,11 @@ def complete_task_run_transition(
         if notify_result:
             notifications.notify_task_result(task_run, failed=False)
         _compact_success_history(task_run)
-        return task_run, True
+        transitioned = True
+    if transitioned and task_run.scope_key:
+        # 释放 scope 互斥锁后立刻唤醒同道 worker 领取排队的下一条同 scope 任务。
+        _notify_worker_lane_if_committed(task_run.task_key)
+    return task_run, transitioned
 
 
 def complete_task_run(
@@ -350,7 +429,9 @@ def fail_task_run_transition(
             result_summary=result_summary,
             notify_result=notify_result,
         )
-        return task_run, transitioned
+    if transitioned and task_run.scope_key:
+        _notify_worker_lane_if_committed(task_run.task_key)
+    return task_run, transitioned
 
 
 def fail_task_run(

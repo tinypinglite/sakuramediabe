@@ -36,11 +36,18 @@ from src.service.transfers.downloads import (
 )
 from src.service.transfers.downloads.common import validate_remote_download_task
 from src.service.transfers.downloads.sync_service import (
+    PROGRESS_PERSIST_MIN_DELTA,
     REMOTE_MISS_CONFIRM_SECONDS,
-    REMOTE_SEEN_REFRESH_INTERVAL_SECONDS,
     TASK_TIMEOUT_SECONDS,
 )
 from src.service.transfers.imports import import_service
+
+
+@pytest.fixture(autouse=True)
+def _reset_sync_miss_tracker():
+    sync_service.reset_remote_miss_tracker()
+    yield
+    sync_service.reset_remote_miss_tracker()
 
 
 def _make_library_and_client(
@@ -286,10 +293,11 @@ def test_empty_download_snapshot_does_not_remove_ghost_tasks(test_db):
     assert sync_service._prune_ghost_tasks(client.id, set()) == 0
 
 
-def test_download_sync_updates_registered_tasks_and_refreshes_seen_at(test_db):
+def test_download_sync_updates_registered_tasks_and_stamps_first_seen_at(test_db):
     _, client = _make_library_and_client()
     long_name = "long-" + "n" * 400
-    known = _task(client, "known", movie="ABC-001", name="old", state="queued", remote_seen_at=datetime(2020, 1, 1))
+    initial_seen = datetime(2020, 1, 1)
+    known = _task(client, "known", movie="ABC-001", name="old", state="queued", remote_seen_at=initial_seen)
     external = _task(client, "external", name="old-ext", state="queued")
 
     result = _sync(
@@ -303,8 +311,11 @@ def test_download_sync_updates_registered_tasks_and_refreshes_seen_at(test_db):
 
     known = DownloadTask.get_by_id(known.id)
     assert known.name == long_name and known.state == "downloading" and known.progress == 0.5
-    assert known.remote_seen_at > datetime(2020, 1, 1)
-    assert DownloadTask.get_by_id(external.id).name == "new-ext"
+    # 已登记过 remote_seen_at 的任务不再重复刷新，避免常态轮询写盘。
+    assert known.remote_seen_at == initial_seen
+    external_after = DownloadTask.get_by_id(external.id)
+    assert external_after.name == "new-ext"
+    assert external_after.remote_seen_at is not None
     assert DownloadTask.get_or_none(DownloadTask.remote_id == "unregistered") is None
     assert (result.created_count, result.updated_count, result.unchanged_count) == (0, 2, 1)
 
@@ -377,33 +388,63 @@ def test_deleted_task_stays_deleted_when_provider_lags(test_db, monkeypatch):
 
 def test_prune_ghost_tasks_requires_confirmed_absence(test_db):
     _, client = _make_library_and_client()
-    now = datetime(2026, 10, 7, 12, 0, 0)
+    t0 = datetime(2026, 10, 7, 12, 0, 0)
 
     def make(remote_id, *, seen_at=None, created_at=None, **overrides):
-        return _task(client, remote_id, remote_seen_at=seen_at, created_at=created_at or now, **overrides)
+        return _task(client, remote_id, remote_seen_at=seen_at, created_at=created_at or t0, **overrides)
 
-    pruned = [
-        make("stale-seen", seen_at=now - timedelta(minutes=10)),
-        make("unseen-old", created_at=now - timedelta(minutes=30)),
-        make("queued-stale", state="queued", seen_at=now - timedelta(minutes=10)),
-    ]
+    unseen_old = make("unseen-old", created_at=t0 - timedelta(minutes=30))
+    missed_downloading = make("stale-seen", seen_at=t0 - timedelta(hours=2))
+    missed_queued = make("queued-stale", state="queued", seen_at=t0 - timedelta(hours=2))
+    flickering = make("flickering", seen_at=t0 - timedelta(hours=2))
     done = {"state": "completed", "progress": 1, "completed_source_ref": {"id": "src"}}
     kept = [
-        make("recent-seen", seen_at=now - timedelta(minutes=2)),
-        make("unseen-fresh", created_at=now - timedelta(minutes=5)),
-        make("exact-cutoff", seen_at=now - timedelta(seconds=REMOTE_MISS_CONFIRM_SECONDS)),
-        make("in-snapshot", seen_at=now - timedelta(hours=2)),
-        make("running", seen_at=now - timedelta(hours=2), import_status="running"),
-        make("completed-running", seen_at=now - timedelta(hours=2), import_status="running", **done),
-        make("importable", seen_at=now - timedelta(hours=2), import_status="failed", **done),
-        make("skipped", seen_at=now - timedelta(hours=2), import_status="skipped", **done),
-        make("imported", seen_at=now - timedelta(hours=2), import_status="completed", **done),
-        make("download-failed", seen_at=now - timedelta(hours=2), state="failed"),
+        make("unseen-fresh", created_at=t0 - timedelta(minutes=5)),
+        make("in-snapshot", seen_at=t0 - timedelta(hours=2)),
+        make("running", seen_at=t0 - timedelta(hours=2), import_status="running"),
+        make("completed-running", seen_at=t0 - timedelta(hours=2), import_status="running", **done),
+        make("importable", seen_at=t0 - timedelta(hours=2), import_status="failed", **done),
+        make("skipped", seen_at=t0 - timedelta(hours=2), import_status="skipped", **done),
+        make("imported", seen_at=t0 - timedelta(hours=2), import_status="completed", **done),
+        make("download-failed", seen_at=t0 - timedelta(hours=2), state="failed"),
     ]
 
-    assert sync_service._prune_ghost_tasks(client.id, {"in-snapshot"}, now=now) == 3
-    for task in pruned:
-        assert DownloadTask.get_or_none(DownloadTask.id == task.id) is None
+    # 首轮缺席仅记录首次缺席时间，只清理已过注册宽限且从未出现过的任务。
+    assert sync_service._prune_ghost_tasks(client.id, {"in-snapshot"}, now=t0) == 1
+    assert DownloadTask.get_or_none(DownloadTask.id == unseen_old.id) is None
+    assert DownloadTask.get_or_none(DownloadTask.id == missed_downloading.id) is not None
+    assert DownloadTask.get_or_none(DownloadTask.id == missed_queued.id) is not None
+
+    # 中途重新出现一次应重置缺席计时器。
+    assert (
+        sync_service._prune_ghost_tasks(
+            client.id,
+            {"in-snapshot", "flickering"},
+            now=t0 + timedelta(minutes=2),
+        )
+        == 0
+    )
+    # 刚好达到确认窗边界（==）时仍保留，不提前删除。
+    assert (
+        sync_service._prune_ghost_tasks(
+            client.id,
+            {"in-snapshot"},
+            now=t0 + timedelta(seconds=REMOTE_MISS_CONFIRM_SECONDS),
+        )
+        == 0
+    )
+    # 超过确认窗（>）后，持续缺席的活跃任务被清理，曾重新出现的任务继续保留。
+    assert (
+        sync_service._prune_ghost_tasks(
+            client.id,
+            {"in-snapshot"},
+            now=t0 + timedelta(seconds=REMOTE_MISS_CONFIRM_SECONDS + 1),
+        )
+        == 2
+    )
+    assert DownloadTask.get_or_none(DownloadTask.id == missed_downloading.id) is None
+    assert DownloadTask.get_or_none(DownloadTask.id == missed_queued.id) is None
+    assert DownloadTask.get_or_none(DownloadTask.id == flickering.id) is not None
     for task in kept:
         assert DownloadTask.get_or_none(DownloadTask.id == task.id) is not None
 
@@ -438,14 +479,12 @@ def test_download_sync_skips_clients_without_active_tasks(test_db):
     assert idle.id not in queried and completed.id not in queried
 
 
-def test_download_sync_skips_remote_seen_updates_for_terminal_and_recent_active_tasks(
+def test_download_sync_writes_remote_seen_once_and_throttles_tiny_progress_deltas(
     test_db, monkeypatch
 ):
     _, client = _make_library_and_client()
     base_now = datetime(2026, 12, 9, 10, 0, 0)
-    old_seen = base_now - timedelta(hours=1)
-    recent_seen = base_now - timedelta(seconds=REMOTE_SEEN_REFRESH_INTERVAL_SECONDS - 30)
-    stale_seen = base_now - timedelta(seconds=REMOTE_SEEN_REFRESH_INTERVAL_SECONDS + 10)
+    old_seen = base_now - timedelta(hours=3)
 
     completed = _task(
         client,
@@ -456,14 +495,17 @@ def test_download_sync_skips_remote_seen_updates_for_terminal_and_recent_active_
         remote_seen_at=old_seen,
     )
     failed = _task(client, "failed-task", state="failed", progress=0.2, remote_seen_at=old_seen)
-    recent_active = _task(
-        client, "recent-active", state="downloading", progress=0.5, remote_seen_at=recent_seen
+    steady_active = _task(
+        client, "steady-active", state="downloading", progress=0.5, remote_seen_at=old_seen
     )
-    stale_active = _task(
-        client, "stale-active", state="downloading", progress=0.5, remote_seen_at=stale_seen
+    tiny_delta_active = _task(
+        client, "tiny-delta", state="downloading", progress=0.5, remote_seen_at=old_seen
     )
-    changed_active = _task(
-        client, "changed-active", state="downloading", progress=0.3, remote_seen_at=recent_seen
+    first_seen_active = _task(
+        client, "first-seen", state="downloading", progress=0.5, remote_seen_at=None
+    )
+    progressed_active = _task(
+        client, "progressed", state="downloading", progress=0.3, remote_seen_at=old_seen
     )
 
     monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: base_now)
@@ -482,23 +524,55 @@ def test_download_sync_skips_remote_seen_updates_for_terminal_and_recent_active_
         (
             _remote("done-task", state="completed", progress=1.0, completed_source_ref={"id": "done"}),
             _remote("failed-task", state="failed", progress=0.2),
-            _remote("recent-active", state="downloading", progress=0.5),
-            _remote("stale-active", state="downloading", progress=0.5),
-            _remote("changed-active", state="downloading", progress=0.6),
+            _remote("steady-active", state="downloading", progress=0.5),
+            _remote(
+                "tiny-delta",
+                state="downloading",
+                progress=0.5 + PROGRESS_PERSIST_MIN_DELTA / 4,
+            ),
+            _remote("first-seen", state="downloading", progress=0.5),
+            _remote("progressed", state="downloading", progress=0.35),
         ),
     )
     sync_sql = list(executed_sql)
 
-    assert (result.scanned_count, result.updated_count, result.unchanged_count) == (5, 1, 4)
-    # 终态任务绝不刷新 remote_seen_at。
+    assert (result.scanned_count, result.updated_count, result.unchanged_count) == (6, 1, 5)
+    # 终态与已见过活跃任务均不重复刷新 remote_seen_at；首次见到的活跃任务补写一次。
     assert DownloadTask.get_by_id(completed.id).remote_seen_at == old_seen
     assert DownloadTask.get_by_id(failed.id).remote_seen_at == old_seen
-    # 节流窗内且无字段变化的活跃任务跳过写盘；超过节流窗或本轮发生字段更新的活跃任务刷新。
-    assert DownloadTask.get_by_id(recent_active.id).remote_seen_at == recent_seen
-    assert DownloadTask.get_by_id(stale_active.id).remote_seen_at == base_now
-    assert DownloadTask.get_by_id(changed_active.id).remote_seen_at == base_now
+    assert DownloadTask.get_by_id(steady_active.id).remote_seen_at == old_seen
+    assert DownloadTask.get_by_id(tiny_delta_active.id).progress == 0.5
+    assert DownloadTask.get_by_id(tiny_delta_active.id).remote_seen_at == old_seen
+    assert DownloadTask.get_by_id(first_seen_active.id).remote_seen_at == base_now
+    assert DownloadTask.get_by_id(progressed_active.id).progress == 0.35
+    assert DownloadTask.get_by_id(progressed_active.id).remote_seen_at == old_seen
     # 批量加载已有任务，不再逐条 SELECT download_task。
     select_download_task_queries = [
         sql for sql in sync_sql if sql.lstrip().upper().startswith("SELECT") and '"download_task"' in sql
     ]
     assert len(select_download_task_queries) == 1
+
+
+def test_download_sync_empty_snapshot_resets_remote_miss_window(test_db, monkeypatch):
+    _, client = _make_library_and_client()
+    t0 = datetime(2026, 12, 9, 10, 0, 0)
+    ghost = _task(client, "ghost-1", state="downloading", remote_seen_at=t0 - timedelta(minutes=1))
+    other = _task(client, "alive-1", state="downloading", remote_seen_at=t0 - timedelta(minutes=1))
+
+    # T0：非空快照中首次缺席，开始计时但不删。
+    monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: t0)
+    assert _sync(client.id, (_remote(other.remote_id, state="downloading"),)).removed_count == 0
+
+    # T0+3m：provider 异常返回空快照，必须重置缺席计时器。
+    monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: t0 + timedelta(minutes=3))
+    assert _sync(client.id, ()).removed_count == 0
+
+    # T0+6m：空快照之后首次非空缺席，距重计起点不足确认窗，不得立刻删除。
+    monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: t0 + timedelta(minutes=6))
+    assert _sync(client.id, (_remote(other.remote_id, state="downloading"),)).removed_count == 0
+    assert DownloadTask.get_or_none(DownloadTask.id == ghost.id) is not None
+
+    # T0+12m：连续缺席超过确认窗后才允许删除。
+    monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: t0 + timedelta(minutes=12))
+    assert _sync(client.id, (_remote(other.remote_id, state="downloading"),)).removed_count == 1
+    assert DownloadTask.get_or_none(DownloadTask.id == ghost.id) is None

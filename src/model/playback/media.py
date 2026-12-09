@@ -118,10 +118,23 @@ class MediaThumbnail(TimestampedMixin, BaseModel):
 
     class Meta:
         table_name = "media_thumbnail"
-        indexes = (
-            (("media", "offset"), True),
-            (("image_search_index_status", "id"), False),
-        )
+        indexes = ((("media", "offset"), True),)
+
+
+# 待索引与失败条目占极少数，部分索引避免千万级 SUCCESS 行常驻 B-tree 引起写放大。
+MediaThumbnail.add_index(
+    peewee.ModelIndex(
+        MediaThumbnail,
+        (MediaThumbnail.image_search_index_status, MediaThumbnail.id),
+        name="mediathumbnail_image_search_index_status_id",
+        where=MediaThumbnail.image_search_index_status.in_(
+            (
+                MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+                MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            )
+        ),
+    )
+)
 
 
 class MediaThumbnailArchive(TimestampedMixin, BaseModel):

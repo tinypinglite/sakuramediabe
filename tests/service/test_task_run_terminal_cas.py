@@ -350,3 +350,48 @@ def test_notification_create_once_has_single_winner_across_connections(test_db):
     assert SystemNotification.select().where(
         SystemNotification.dedupe_key == draft.dedupe_key
     ).count() == 1
+
+
+def test_task_run_reporter_throttles_progress_writes_and_merges_pending_summary(
+    test_db, monkeypatch
+):
+    run = _create_pending_run(
+        task_key="reporter-throttle",
+        mutex_key="reporter-throttle",
+    )
+    task_runs.mark_task_run_running(run.id)
+
+    now = [100.0]
+    writes: list[dict] = []
+    real_update = task_runs.update_task_run_progress
+
+    def spy_update(task_run_id, **kwargs):
+        writes.append({"task_run_id": task_run_id, **kwargs})
+        return real_update(task_run_id, **kwargs)
+
+    monkeypatch.setattr(task_execution.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(task_runs, "update_task_run_progress", spy_update)
+
+    reporter = task_execution.TaskRunReporter(
+        task_run_id=run.id, min_interval_seconds=2.0
+    )
+    reporter.emit(current=1, total=5, text="step 1", summary_patch={"a": 1})
+    now[0] = 100.5
+    reporter.emit(current=2, total=5, text="step 2", summary_patch={"b": 2})
+    now[0] = 101.0
+    reporter.emit(current=3, total=5, text="step 3", summary_patch={"c": 3})
+
+    assert len(writes) == 1
+    assert reporter.summary == {"a": 1, "b": 2, "c": 3}
+
+    now[0] = 102.1
+    reporter.emit(current=4, total=5, text="step 4")
+    assert len(writes) == 2
+    stored = BackgroundTaskRun.get_by_id(run.id)
+    assert stored.progress_current == 4
+    assert stored.result_summary == {"a": 1, "b": 2, "c": 3}
+
+    now[0] = 102.2
+    reporter.emit(current=5, total=5, text="step 5", force=True)
+    assert len(writes) == 3
+    assert BackgroundTaskRun.get_by_id(run.id).progress_current == 5

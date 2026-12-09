@@ -218,3 +218,119 @@ def test_prepare_metadata_images_failure_does_not_leak_or_touch_existing_pack(
         "cover-concurrent.png",
     ]
     assert read_image_bytes(origins[0]) == b"cover-bytes"
+
+
+def test_prepare_packed_metadata_images_writes_pack_directly_and_cleans_uncommitted_tmp(
+    test_db, monkeypatch, tmp_path
+):
+    from PIL import Image as PillowImage
+
+    from src.config.config import settings
+    from src.service.catalog.movie_image_service import MovieImageService
+
+    image_root = tmp_path / "assets"
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(image_root))
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    cover_src = src_dir / "cover.jpg"
+    plot_src = src_dir / "plot.jpg"
+    PillowImage.new("RGB", (60, 40), (20, 40, 60)).save(cover_src, format="JPEG")
+    PillowImage.new("RGB", (40, 60), (60, 40, 20)).save(plot_src, format="JPEG")
+
+    rel_dir = movie_asset_relative_dir(normalize_asset_dir_name("DIRECT-001"))
+    movie_dir = image_root / rel_dir
+
+    # 未调用 commit_pack 时应自动清理临时包，目录里不留任何残留。
+    with (
+        MovieImageService() as image_service,
+        image_service.prepare_packed_metadata_images(
+            "DIRECT-001", str(cover_src), [str(plot_src)]
+        ) as (_cover, _plots, _thin, _commit_pack),
+    ):
+        pass
+    assert not list(movie_dir.glob("*"))
+
+    # 提交后只落一个 assets.zip，不产生任何散文件或 metadata-* 临时目录。
+    with (
+        MovieImageService() as image_service,
+        image_service.prepare_packed_metadata_images(
+            "DIRECT-001", str(cover_src), [str(plot_src)]
+        ) as (cover, plots, thin, commit_pack),
+    ):
+        assert cover is not None
+        assert len(plots) == 1
+        assert thin.selected_plot_index == 0
+        commit_pack()
+
+    assert [p.name for p in movie_dir.iterdir()] == [MOVIE_ASSETS_PACK_NAME]
+    assert not list(image_root.glob("metadata-*"))
+    assert read_image_bytes(cover.relative_path) == cover_src.read_bytes()
+    assert read_image_bytes(plots[0].relative_path) == plot_src.read_bytes()
+
+
+def test_catalog_import_persists_packed_images_and_merges_if_pack_appears_concurrently(
+    test_db, monkeypatch, tmp_path
+):
+    from PIL import Image as PillowImage
+
+    from src.common.image_store import write_pack
+    from src.config.config import settings
+    from src.plugins.extensions.metadata import PluginMovieMetadata
+    from src.service.catalog.movie_image_service import MovieImageService
+    from src.service.catalog.movie_metadata_service import CatalogImportService
+
+    image_root = tmp_path / "assets"
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(image_root))
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    cover_src = src_dir / "cover.jpg"
+    plot_src = src_dir / "plot.jpg"
+    PillowImage.new("RGB", (60, 40), (20, 40, 60)).save(cover_src, format="JPEG")
+    PillowImage.new("RGB", (40, 60), (60, 40, 20)).save(plot_src, format="JPEG")
+
+    detail = PluginMovieMetadata(
+        movie_number="PACKED-IMPORT-001",
+        title="Packed Movie",
+        release_date="2026-01-01",
+        duration_minutes=120,
+        cover_image_path=str(cover_src),
+        plot_image_paths=[str(plot_src)],
+    )
+    with CatalogImportService() as import_service:
+        movie, created = import_service.import_movie(
+            detail, {"plugin_id": "test", "display_name": "test"}
+        )
+
+    assert created is True
+    reloaded = Movie.get_by_id(movie.id)
+    assert reloaded.cover_image_id is not None
+    assert reloaded.thin_cover_image_id is not None
+    plot_links = list(MoviePlotImage.select().where(MoviePlotImage.movie == reloaded))
+    assert len(plot_links) == 1
+    assert reloaded.thin_cover_image_id == plot_links[0].image_id
+    assert read_image_bytes(reloaded.cover_image.origin) == cover_src.read_bytes()
+    assert read_image_bytes(plot_links[0].image.origin) == plot_src.read_bytes()
+
+    rel_dir = movie_asset_relative_dir(normalize_asset_dir_name("PACKED-IMPORT-001"))
+    assert [p.name for p in (image_root / rel_dir).iterdir()] == [MOVIE_ASSETS_PACK_NAME]
+
+    # 模拟并发场景：进入 prepare_packed_metadata_images 时目录为空，但 commit_pack 前已有资产包。
+    rel_dir_race = movie_asset_relative_dir(normalize_asset_dir_name("PACKED-RACE-001"))
+    race_dir = image_root / rel_dir_race
+    existing_origin = (rel_dir_race / "cover-existing.jpg").as_posix()
+    Image.create(origin=existing_origin)
+    with (
+        MovieImageService() as image_service,
+        image_service.prepare_packed_metadata_images(
+            "PACKED-RACE-001", str(cover_src), []
+        ) as (cover_task, _plots, _thin, commit_pack),
+    ):
+        assert cover_task is not None
+        # 在 commit_pack 之前外部并发写入了另一张图片的资产包。
+        write_pack(race_dir / MOVIE_ASSETS_PACK_NAME, [("cover-existing.jpg", b"existing")])
+        persisted = image_service.persist_prepared_image(cover_task)
+        assert persisted is not None
+        commit_pack()
+
+    assert read_image_bytes(existing_origin) == b"existing"
+    assert read_image_bytes(cover_task.relative_path) == cover_src.read_bytes()

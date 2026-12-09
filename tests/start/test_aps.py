@@ -492,3 +492,195 @@ def test_task_worker_dispatches_queue_task_handler_with_params(test_db, monkeypa
         }
     ]
     assert BackgroundTaskRun.get_by_id(queued.id).state == "completed"
+
+
+def test_scheduled_job_skips_when_idle_and_clears_stale_failure_once(test_db):
+    calls: list[int] = []
+    job_def = JobDefinition(
+        task_key="idle_gated_job",
+        log_name="idle-gated-job",
+        cli_name="idle-gated-job",
+        cli_help="idle gated job",
+        default_cron="*/5 * * * *",
+        handler=lambda _reporter, _params: calls.append(1) or {"processed": 0},
+        should_enqueue=lambda: False,
+    )
+
+    # 无待办且无历史异常时静默跳过，不落任何 BackgroundTaskRun。
+    assert enqueue_scheduled_job(job_def) is None
+    assert BackgroundTaskRun.select().count() == 0
+
+    # 手动触发绕过 should_enqueue，正常入队。
+    manual = submit_manual_job(job_def)
+    assert manual.trigger_type == "manual"
+    task_runs.fail_task_run(manual.id, error_message="boom", notify_result=False)
+
+    # 最新终态为 failed 时，即使当前无待办也放行一次归零核销。
+    clearing = enqueue_scheduled_job(job_def)
+    assert clearing is not None and clearing.trigger_type == "scheduled"
+    task_runs.complete_task_run(clearing.id, result_summary={"processed": 0}, notify_result=False)
+
+    # 核销恢复健康后再次静默跳过。
+    assert enqueue_scheduled_job(job_def) is None
+
+
+def test_lightweight_poll_records_only_on_change_failure_or_unhealthy_recovery(test_db):
+    state = {"has_work": False, "result": {"state_changed_count": 0}, "raise_error": False}
+    executed = 0
+
+    def handler(_reporter, _params):
+        nonlocal executed
+        executed += 1
+        if state["raise_error"]:
+            raise RuntimeError("client offline")
+        return dict(state["result"])
+
+    job_def = JobDefinition(
+        task_key="lightweight_sync_job",
+        log_name="lightweight-sync-job",
+        cli_name="lightweight-sync-job",
+        cli_help="lightweight sync",
+        default_cron="* * * * *",
+        handler=handler,
+        should_enqueue=lambda: state["has_work"],
+        scheduled_mode="lightweight_poll",
+        should_record_run=lambda res: bool(res.get("state_changed_count")),
+        notify_result=True,
+    )
+
+    # 1. 无待办：不执行 handler，不写表。
+    assert enqueue_scheduled_job(job_def) is None
+    assert executed == 0 and BackgroundTaskRun.select().count() == 0
+
+    # 2. 有待办但无状态跃迁（如 qB 慢种持续下载中）：执行 handler，但 0 写 BackgroundTaskRun。
+    state["has_work"] = True
+    assert enqueue_scheduled_job(job_def) is None
+    assert executed == 1 and BackgroundTaskRun.select().count() == 0
+
+    # 3. 发生实质状态跃迁：单次直写 completed 记录。
+    state["result"] = {"state_changed_count": 1}
+    recorded = enqueue_scheduled_job(job_def)
+    assert recorded is not None and recorded.state == "completed"
+    assert BackgroundTaskRun.select().count() == 1
+
+    # 4. 抛出异常：写入 failed 记录并产生错误通知。
+    state["raise_error"] = True
+    failed = enqueue_scheduled_job(job_def)
+    assert failed is not None and failed.state == "failed"
+    assert failed.error_message == "client offline"
+
+    # 5. 待办被清空后，因最新终态为 failed，放行一次归零核销并落干净 completed。
+    state["raise_error"] = False
+    state["has_work"] = False
+    state["result"] = {"state_changed_count": 0}
+    cleared = enqueue_scheduled_job(job_def)
+    assert cleared is not None and cleared.state == "completed"
+    # 恢复健康后下轮起重新静默跳过。
+    before_count = BackgroundTaskRun.select().count()
+    assert enqueue_scheduled_job(job_def) is None
+    assert BackgroundTaskRun.select().count() == before_count
+
+    # 6. 若存在持续活跃待办时失败了一次，下一轮恢复正常但无状态跃迁，也必须落干净 completed 核销旧错。
+    state["has_work"] = True
+    state["raise_error"] = True
+    failed_again = enqueue_scheduled_job(job_def)
+    assert failed_again is not None and failed_again.state == "failed"
+
+    state["raise_error"] = False
+    state["result"] = {"state_changed_count": 0}
+    recovered = enqueue_scheduled_job(job_def)
+    assert recovered is not None and recovered.state == "completed"
+    # 核销完成后，继续有活跃待办且无变化时重新回归零写入。
+    after_recover = BackgroundTaskRun.select().count()
+    assert enqueue_scheduled_job(job_def) is None
+    assert BackgroundTaskRun.select().count() == after_recover
+
+
+def test_worker_serializes_manual_run_against_inflight_lightweight_poll(
+    test_db, monkeypatch
+):
+    import threading
+
+    from src.scheduler import registry
+    from src.service.system import task_queue_service
+
+    entered_poll = threading.Event()
+    release_poll = threading.Event()
+    active_count = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+    events: list[str] = []
+
+    def handler(_reporter, _params):
+        nonlocal active_count, max_concurrent
+        with guard:
+            active_count += 1
+            max_concurrent = max(max_concurrent, active_count)
+            is_first = len(events) == 0
+            events.append("poll_start" if is_first else "manual_start")
+        if is_first:
+            entered_poll.set()
+            release_poll.wait(timeout=5.0)
+        with guard:
+            events.append("poll_end" if is_first else "manual_end")
+            active_count -= 1
+        return {"state_changed_count": 1}
+
+    job_def = JobDefinition(
+        task_key="lightweight_mutex_job",
+        log_name="lightweight-mutex-job",
+        cli_name="lightweight-mutex-job",
+        cli_help="lightweight mutex",
+        default_cron="* * * * *",
+        handler=handler,
+        scheduled_mode="lightweight_poll",
+        should_record_run=lambda res: bool(res.get("state_changed_count")),
+        notify_result=False,
+    )
+    monkeypatch.setitem(registry.JOB_REGISTRY_BY_KEY, job_def.task_key, job_def)
+
+    poll_thread = threading.Thread(target=enqueue_scheduled_job, args=(job_def,))
+    poll_thread.start()
+    assert entered_poll.wait(timeout=5.0)
+
+    manual_run = submit_manual_job(job_def)
+    claimed = task_queue_service.claim_next(include_task_keys={job_def.task_key})
+    assert claimed is not None and claimed.id == manual_run.id
+
+    worker_thread = threading.Thread(target=TaskWorker()._execute, args=(claimed,))
+    worker_thread.start()
+    # 给 worker 足够时间撞上 poll_lock 并阻塞等待，随后放行轻量巡检。
+    release_poll.set()
+    poll_thread.join(timeout=5.0)
+    worker_thread.join(timeout=5.0)
+
+    assert max_concurrent == 1
+    assert events == ["poll_start", "poll_end", "manual_start", "manual_end"]
+
+
+def test_pipeline_handlers_trigger_downstream_jobs(monkeypatch):
+    triggered: list[str] = []
+    monkeypatch.setattr(
+        "src.service.system.job_service.trigger_pipeline_job",
+        lambda job_def: triggered.append(job_def.task_key),
+    )
+    monkeypatch.setattr(
+        "src.service.transfers.downloads.sync_service.sync_all_clients",
+        lambda: {"completed_count": 1, "state_changed_count": 1},
+    )
+    JOB_REGISTRY_BY_KEY["download_task_sync"].handler(None, {})
+    assert triggered == ["download_task_auto_import"]
+
+    monkeypatch.setattr(
+        "src.service.transfers.imports.task_service.execute",
+        lambda _reporter, _params: {"imported_count": 2},
+    )
+    QUEUE_TASK_REGISTRY["library_import"].handler(None, {})
+    assert triggered[-1] == "media_thumbnail_generation"
+
+    monkeypatch.setattr(
+        "src.service.playback.media_thumbnail_service.generate_pending_thumbnails",
+        lambda *, reporter: {"generated_thumbnails": 10, "adopted_thumbnails": 0},
+    )
+    JOB_REGISTRY_BY_KEY["media_thumbnail_generation"].handler(None, {})
+    assert triggered[-1] == "image_search_index"

@@ -862,13 +862,13 @@ def _save_state_manifest(
         "version": STATE_MANIFEST_VERSION,
         "entries": entries,
     }
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
     atomic_write_bytes(
         export_root / STATE_MANIFEST_FILENAME,
         encoded,
-        sync=True,
+        sync=False,
     )
 
 

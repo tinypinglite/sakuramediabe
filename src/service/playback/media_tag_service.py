@@ -282,17 +282,36 @@ def attach_matching_tags(
         release_title=release_title,
         release_description=release_description,
     )
+    matched_tag_ids = {match.tag_id for match in matches}
     if replace:
-        MediaMediaTag.delete().where(MediaMediaTag.media == media.id).execute()
-    if not matches:
+        existing_tag_ids = {
+            int(tag_id)
+            for (tag_id,) in (
+                MediaMediaTag.select(MediaMediaTag.tag)
+                .where(MediaMediaTag.media == media.id)
+                .tuples()
+            )
+        }
+        if existing_tag_ids == matched_tag_ids:
+            return matched_tag_ids
+        removed_ids = existing_tag_ids - matched_tag_ids
+        if removed_ids:
+            MediaMediaTag.delete().where(
+                MediaMediaTag.media == media.id,
+                MediaMediaTag.tag.in_(list(removed_ids)),
+            ).execute()
+        added_ids = matched_tag_ids - existing_tag_ids
+        if added_ids:
+            MediaMediaTag.insert_many(
+                [{"media": media.id, "tag": tag_id} for tag_id in sorted(added_ids)]
+            ).on_conflict_ignore().execute()
+        return matched_tag_ids
+    if not matched_tag_ids:
         return set()
-    query = MediaMediaTag.insert_many(
-        [{"media": media.id, "tag": match.tag_id} for match in matches]
-    )
-    if not replace:
-        query = query.on_conflict_ignore()
-    query.execute()
-    return {match.tag_id for match in matches}
+    MediaMediaTag.insert_many(
+        [{"media": media.id, "tag": tag_id} for tag_id in sorted(matched_tag_ids)]
+    ).on_conflict_ignore().execute()
+    return matched_tag_ids
 
 
 def list_briefs_by_media_ids(

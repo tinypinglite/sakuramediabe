@@ -146,3 +146,39 @@ def test_stats_sync_skips_when_no_source_bound(test_db, monkeypatch):
 
     assert result["status"] == "skipped"
     assert result["reason"] == "stats_source_unavailable"
+
+
+def test_apply_snapshot_unchanged_only_updates_stats_updated_at(test_db, monkeypatch):
+    old_time = utc_now_for_db() - timedelta(days=31)
+    movie = Movie.create(
+        movie_number="STATS-HOT-001",
+        title="hot-update",
+        interaction_stats={"score": 4.2},
+        heat=123,
+        stats_source="stats_plugin",
+        stats_updated_at=old_time,
+        heat_version="test-v1",
+    )
+    executed_sql: list[str] = []
+    real_execute_sql = test_db.execute_sql
+
+    def spy_execute_sql(sql, *args, **kwargs):
+        executed_sql.append(str(sql))
+        return real_execute_sql(sql, *args, **kwargs)
+
+    monkeypatch.setattr(test_db, "execute_sql", spy_execute_sql)
+
+    changed = movie_stats_sync_service.apply_snapshot(
+        movie.id,
+        plugin_id="stats_plugin",
+        snapshot=PluginMovieStatsSnapshot(values={"score": 4.2}, heat=123),
+        heat_version="test-v1",
+    )
+
+    assert changed is False
+    update_sqls = [sql for sql in executed_sql if sql.strip().upper().startswith("UPDATE")]
+    assert len(update_sqls) == 1
+    assert '"stats_updated_at"' in update_sqls[0]
+    assert '"heat"' not in update_sqls[0]
+    assert '"interaction_stats"' not in update_sqls[0]
+    assert Movie.get_by_id(movie.id).stats_updated_at > old_time

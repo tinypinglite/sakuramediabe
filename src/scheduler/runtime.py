@@ -203,11 +203,17 @@ def build_scheduler(
 def prepare_scheduler_runtime(
     scheduler_cls: type[BaseScheduler],
 ) -> tuple[BaseScheduler, TaskWorker]:
-    # 先装配调度器（此时尚未 start），再启动 worker 同步回收历史 running 行，
-    # 既避免装配异常泄漏存活 worker 线程，也确保引导任务触发前残留锁已释放。
+    # 先装配调度器（此时尚未 start），清理上次进程异常遗留的临时目录，再启动 worker 同步回收历史 running 行，
+    # 既避免装配异常泄漏存活 worker 线程，也确保服务自重启同样清理残留临时目录而不误删运行期目录。
+    from src.start.maintenance import cleanup_stale_temp_workspaces
+
     scheduler, cron_parts = _build_scheduler_with_crons(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
+    try:
+        cleanup_stale_temp_workspaces()
+    except Exception as exc:
+        logger.warning("Cleanup stale temp workspaces on startup failed: {}", exc)
     worker = TaskWorker()
     worker.start()
     logger.info(

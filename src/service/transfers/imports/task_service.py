@@ -9,7 +9,6 @@ import peewee
 from loguru import logger
 
 from src.common.errors import ApiError
-from src.common.utils import safe_int
 from src.common.media_import_status import (
     FAILURE_REASON_METADATA_AUTH_FAILED,
     FAILURE_REASON_METADATA_AUTH_REQUIRED,
@@ -21,6 +20,7 @@ from src.common.media_import_status import (
     IMPORT_STATUS_RUNNING,
     IMPORT_STATUS_SKIPPED,
 )
+from src.common.utils import safe_int
 from src.i18n import translate
 from src.model import BackgroundTaskRun, DownloadTask, MediaLibrary, get_database
 from src.schema.common.pagination import PageResponse
@@ -263,6 +263,9 @@ def enqueue(
                 import_status=IMPORT_STATUS_RUNNING,
                 import_task_run=task_run,
             ).where(DownloadTask.id == download_task.id).execute()
+    from src.service.system.task_queue_service import notify_lane_work
+
+    notify_lane_work(IMPORT_TASK_KEY)
     return ImportAcceptedResponse(
         task_run_id=task_run.id,
         task_key=task_run.task_key,
@@ -347,6 +350,9 @@ def enqueue_batch(
                 "download_task_import_conflict",
                 "部分下载任务已被其它导入任务占用",
             )
+    from src.service.system.task_queue_service import notify_lane_work
+
+    notify_lane_work(IMPORT_TASK_KEY)
 
 
 def _summary_int(summary: dict[str, Any], key: str) -> int:
@@ -562,6 +568,9 @@ def enqueue_failed_item_retry(
                 "last_retry_error": None,
             },
         )
+    from src.service.system.task_queue_service import notify_lane_work
+
+    notify_lane_work(IMPORT_TASK_KEY)
     return ImportAcceptedResponse(
         task_run_id=retry_task_run.id,
         task_key=retry_task_run.task_key,
@@ -854,7 +863,23 @@ def _restore_interrupted_failure_item_retries() -> int:
     return restored
 
 
-def recover_interrupted_downloads() -> int:
+def has_interrupted_downloads() -> bool:
+    """只读探测是否存在关联到失败导入任务的残留 running 下载记录。"""
+    failed_runs = BackgroundTaskRun.select(BackgroundTaskRun.id).where(
+        (BackgroundTaskRun.task_key == IMPORT_TASK_KEY)
+        & (BackgroundTaskRun.state == "failed")
+    )
+    return (
+        DownloadTask.select(DownloadTask.id)
+        .where(
+            (DownloadTask.import_status == IMPORT_STATUS_RUNNING)
+            & DownloadTask.import_task_run.in_(failed_runs)
+        )
+        .exists()
+    )
+
+
+def recover_interrupted_downloads(*, include_failed_item_retries: bool = True) -> int:
     failed_runs = BackgroundTaskRun.select(BackgroundTaskRun.id).where(
         (BackgroundTaskRun.task_key == IMPORT_TASK_KEY)
         & (BackgroundTaskRun.state == "failed")
@@ -863,7 +888,8 @@ def recover_interrupted_downloads() -> int:
         (DownloadTask.import_status == IMPORT_STATUS_RUNNING)
         & DownloadTask.import_task_run.in_(failed_runs)
     ).execute()
-    restored = _restore_interrupted_failure_item_retries()
-    if restored:
-        logger.info("Restored interrupted failed-item retries count={}", restored)
+    if include_failed_item_retries:
+        restored = _restore_interrupted_failure_item_retries()
+        if restored:
+            logger.info("Restored interrupted failed-item retries count={}", restored)
     return recovered

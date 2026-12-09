@@ -235,7 +235,11 @@ def test_reset_task_clears_vectors_then_reindexes_current_space(
     test_db, monkeypatch, tmp_path
 ):
     thumbnails, plot_images, cover_movies, paths = _prepare_images(
-        tmp_path, thumbnail_count=1, plot_count=1, cover_count=1
+        tmp_path,
+        thumbnail_count=1,
+        plot_count=1,
+        cover_count=1,
+        status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
     )
     ImageSearchIndexState.create(id=1, indexed_space_id="siglip2-previous")
     ImageSearchSession.create(session_id="reset-index-session", query_vector=[0.1], expires_at=utc_now_for_db())
@@ -780,3 +784,134 @@ def test_pending_image_count_avoids_joining_image_table_and_excludes_non_jav_thu
     assert image_search_index_service._pending_image_count() == 6
     assert len(executed_sql) == 3
     assert all('"image"' not in sql.lower() for sql in executed_sql)
+
+
+def test_reset_index_enables_and_restores_bulk_indexing_mode(
+    test_db, monkeypatch, tmp_path
+):
+    class _BulkStore(_Store):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.bulk_toggles: list[bool] = []
+
+        def set_bulk_indexing_mode(self, enabled: bool) -> None:
+            self.bulk_toggles.append(enabled)
+
+    _thumbnails, _plots, _covers, paths = _prepare_images(
+        tmp_path,
+        thumbnail_count=1,
+        plot_count=1,
+        cover_count=1,
+        status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+    )
+    monkeypatch.setattr(
+        image_search_index_service,
+        "read_image_bytes",
+        lambda origin: paths[origin].read_bytes(),
+    )
+    thumb_store = _BulkStore("thumb")
+    plot_store = _BulkStore("plot")
+    cover_store = _BulkStore("cover")
+
+    stats = image_search_index_service.index_pending_images(
+        reset=True,
+        store=thumb_store,
+        plot_store=plot_store,
+        cover_store=cover_store,
+        embedder=_Embedder(),
+    )
+
+    assert stats["succeeded"] == 3
+    assert thumb_store.bulk_toggles == [True, False]
+    assert plot_store.bulk_toggles == [True, False]
+    assert cover_store.bulk_toggles == [True, False]
+
+
+def test_has_pending_images_and_idle_run_short_circuits_without_progress_writes(
+    test_db, tmp_path
+):
+    assert image_search_index_service.has_pending_images() is False
+
+    progress: list[dict] = []
+    stats = image_search_index_service.index_pending_images(
+        store=_Store("thumbnail"),
+        plot_store=_Store("plot"),
+        cover_store=_Store("cover"),
+        embedder=_Embedder(),
+        progress_callback=progress.append,
+    )
+    assert stats["processed"] == 0 and stats["pending"] == 0
+    assert progress == []
+
+    _prepare_images(tmp_path, thumbnail_count=0, plot_count=0, cover_count=1)
+    assert image_search_index_service.has_pending_images() is True
+
+
+def test_reset_for_rebuild_interrupted_mid_batch_requires_rebuild(
+    test_db, monkeypatch, tmp_path
+):
+    from src.model import ImageSearchIndexState
+
+    _prepare_images(tmp_path, thumbnail_count=1, plot_count=1, cover_count=1)
+    MediaThumbnail.update(
+        image_search_index_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    ).execute()
+    MoviePlotImage.update(
+        image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    ).execute()
+    Movie.update(
+        cover_image_search_index_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_SUCCESS
+    ).execute()
+    ImageSearchIndexState.create(id=1, indexed_space_id="space-v1")
+
+    call_count = 0
+    real_batched_reset = image_search_index_service._batched_reset_by_id_range
+
+    def flaky_batched_reset(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("db connection lost mid-reset")
+        return real_batched_reset(*args, **kwargs)
+
+    monkeypatch.setattr(
+        image_search_index_service, "_batched_reset_by_id_range", flaky_batched_reset
+    )
+
+    with pytest.raises(RuntimeError, match="db connection lost mid-reset"):
+        image_search_index_service._reset_for_rebuild(
+            store=_Store("thumbnail"),
+            plot_store=_Store("plot"),
+            cover_store=_Store("cover"),
+            embedder=_Embedder(),
+        )
+
+    status = image_search_index_service.get_index_space_status("space-v1")
+    assert status.state == image_search_index_service.INDEX_SPACE_STATE_REBUILD_REQUIRED
+    assert status.indexed_space_id is None
+
+
+def test_idle_image_search_index_restores_qdrant_runtime_config(test_db):
+    class _RestorableStore(_Store):
+        def __init__(self, name: str):
+            super().__init__(name)
+            self.restore_calls = 0
+
+        def restore_runtime_config(self) -> None:
+            self.restore_calls += 1
+
+    thumb_store = _RestorableStore("thumbnail")
+    plot_store = _RestorableStore("plot")
+    cover_store = _RestorableStore("cover")
+
+    stats = image_search_index_service.index_pending_images(
+        store=thumb_store,
+        plot_store=plot_store,
+        cover_store=cover_store,
+        embedder=_Embedder(),
+    )
+
+    assert stats["processed"] == 0
+    assert thumb_store.restore_calls == 1
+    assert plot_store.restore_calls == 1
+    assert cover_store.restore_calls == 1

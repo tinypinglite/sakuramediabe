@@ -95,10 +95,16 @@ def delete_image_file(relative_path: str) -> None:
         return
 
 
-def write_pack(pack_path: Path, entries: Iterable[tuple[str, Path | bytes]]) -> None:
-    """写 ZIP_STORED 缩略图包并 fsync；调用方负责临时路径与原子替换。
+def write_pack(
+    pack_path: Path,
+    entries: Iterable[tuple[str, Path | bytes]],
+    *,
+    sync: bool = False,
+) -> None:
+    """写 ZIP_STORED 图片包；调用方负责临时路径与原子替换。
 
-    缩略图已是压缩格式，包只作容器不压缩；逐条目按给定顺序写入。
+    图片已是压缩格式，包只作容器不压缩；逐条目按给定顺序写入。
+    派生缓存包默认不做逐包 fsync，减少大量小包写入时的磁盘刷盘放大。
     """
     pack_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(
@@ -109,8 +115,9 @@ def write_pack(pack_path: Path, entries: Iterable[tuple[str, Path | bytes]]) -> 
                 archive.writestr(entry_name, source)
             else:
                 archive.write(source, arcname=entry_name)
-    descriptor = os.open(pack_path, os.O_RDWR)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    if sync:
+        descriptor = os.open(pack_path, os.O_RDWR)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)

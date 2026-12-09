@@ -118,7 +118,7 @@ def test_emit_progress_renders_catalog_key_and_preserves_plugin_free_text(test_d
         state="running",
         result_summary={},
     )
-    reporter = TaskRunReporter(task_run_id=task_run.id)
+    reporter = TaskRunReporter(task_run_id=task_run.id, min_interval_seconds=0)
 
     with _language("en"):
         emit_progress(

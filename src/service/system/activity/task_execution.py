@@ -6,13 +6,15 @@ from contextlib import nullcontext
 from typing import Any
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from src.common.logging import get_task_logger
 from src.model import BackgroundTaskRun
 from src.service.system.activity import task_runs
 from src.service.system.activity.task_runs import merge_summary
 from src.service.system.language_service import task_language_scope
+
+DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS = 2.0
 
 
 class TaskRunConflictError(RuntimeError):
@@ -51,6 +53,9 @@ class TaskRunReporter(BaseModel):
 
     task_run_id: int
     summary: dict[str, Any] = Field(default_factory=dict)
+    min_interval_seconds: float = DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS
+    _last_persist_at: float = PrivateAttr(default=float("-inf"))
+    _pending_summary_patch: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def emit(
         self,
@@ -59,16 +64,34 @@ class TaskRunReporter(BaseModel):
         total: int | None = None,
         text: str | None = None,
         summary_patch: dict[str, Any] | None = None,
+        force: bool = False,
     ) -> None:
-        """上报一次进度。"""
+        """上报一次进度；高频调用按时间窗口合并落库，终态仍由 run_task 完整收口。"""
         if summary_patch:
             self.summary = merge_summary(self.summary, summary_patch)
+            self._pending_summary_patch = merge_summary(
+                self._pending_summary_patch, summary_patch
+            )
+        now = time.monotonic()
+        reached_total = (
+            current is not None and total is not None and total > 0 and current >= total
+        )
+        if (
+            not force
+            and not reached_total
+            and self.min_interval_seconds > 0
+            and now - self._last_persist_at < self.min_interval_seconds
+        ):
+            return
+        pending_patch = self._pending_summary_patch or None
+        self._pending_summary_patch = {}
+        self._last_persist_at = now
         task_runs.update_task_run_progress(
             self.task_run_id,
             current=current,
             total=total,
             text=text,
-            summary_patch=summary_patch,
+            summary_patch=pending_patch,
         )
 
     def progress_callback(self, payload: dict[str, Any]) -> None:
@@ -77,6 +100,7 @@ class TaskRunReporter(BaseModel):
             total=payload.get("total"),
             text=payload.get("text"),
             summary_patch=payload.get("summary_patch"),
+            force=bool(payload.get("force", False)),
         )
 
 

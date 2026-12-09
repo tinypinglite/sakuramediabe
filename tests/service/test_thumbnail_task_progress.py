@@ -187,3 +187,27 @@ def test_thumbnail_post_commit_cleanup_failure_still_marks_succeeded(
     assert result["retryable_failed_media"] == 0
     assert result["terminal_failed_media"] == 0
     assert stored.thumbnail_generation_state == Media.THUMBNAIL_STATE_SUCCEEDED
+
+
+def test_has_pending_thumbnails_respects_state_and_retry_window(test_db):
+    from datetime import timedelta
+
+    from src.common.runtime_time import utc_now_for_db
+
+    assert media_thumbnail_service.has_pending_thumbnails() is False
+
+    library = MediaLibrary.create(name="probe", provider_key="local", provider_config={})
+    movie = Movie.create(movie_number="PROBE-001", title="probe")
+    media = Media.create(
+        movie=movie,
+        library=library,
+        file_name="probe.mp4",
+        thumbnail_generation_state=Media.THUMBNAIL_STATE_RETRY_WAIT,
+        thumbnail_next_retry_at=utc_now_for_db() + timedelta(minutes=30),
+    )
+    assert media_thumbnail_service.has_pending_thumbnails() is False
+
+    Media.update(
+        thumbnail_next_retry_at=utc_now_for_db() - timedelta(seconds=1)
+    ).where(Media.id == media.id).execute()
+    assert media_thumbnail_service.has_pending_thumbnails() is True

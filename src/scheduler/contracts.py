@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -37,6 +37,12 @@ class JobDefinition(BaseModel):
     # 队列领取道和任务级通知策略也属于任务声明，避免再维护私有覆盖表。
     lane: str = "default"
     notify_result: bool = True
+    # 定时触发前的轻量只读探针；返回 False 且最新终态健康时跳过本轮，手动触发不受限。
+    should_enqueue: Callable[[], bool] | None = None
+    # 定时触发执行模式：queued 入持久队列；lightweight_poll 进程内轻量直跑，按需落终态记录。
+    scheduled_mode: Literal["queued", "lightweight_poll"] = "queued"
+    # lightweight_poll 模式下判断返回值是否包含值得记录的实质变化。
+    should_record_run: Callable[[Any], bool] | None = None
     # 插件来源由 loader 注入；内建任务保持为 None。
     plugin_id: str | None = None
 

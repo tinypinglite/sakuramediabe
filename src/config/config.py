@@ -81,6 +81,9 @@ class Auth(BaseModel):
 class Media(BaseModel):
     allowed_min_video_file_size: int = 268435456 # 256MB
     import_image_root_path: str = "/data/cache/assets"
+    # 缩略图抽帧临时目录：未配置时默认落在 import_image_root_path/.tmp，避免写入容器 /tmp overlay2；
+    # 宿主机若挂载了 tmpfs（如 /tmp/sakuramedia）可显式指向该路径以消除中转写盘。
+    temp_dir: str | None = None
     # 片段产物独立存储根目录，部署时单独挂卷映射到本地。
     media_clip_root_path: str = "/data/media-clips"
     # 用户可圈选的片段最大时长（秒），仅约束区间长度，与切片生成耗时无关。
@@ -234,7 +237,7 @@ class ImageSearch(BaseModel):
     max_page_size: int = 100
     search_scan_batch_size: int = 100
     # 每轮每类图片最多各取这一批，任务会循环到两类队列都为空。
-    index_upsert_batch_size: int = Field(default=100, ge=1)
+    index_upsert_batch_size: int = Field(default=500, ge=1)
 
     @field_validator("inference_base_url")
     @classmethod

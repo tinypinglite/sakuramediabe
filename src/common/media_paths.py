@@ -41,6 +41,17 @@ def media_image_root_path() -> Path:
     return image_root_path
 
 
+def media_thumbnail_temp_root() -> Path:
+    """返回缩略图抽帧临时目录根：优先用显式配置的 temp_dir（如 tmpfs），否则回退到图片根下的 .tmp。"""
+    configured = (settings.media.temp_dir or "").strip()
+    if configured:
+        temp_root = Path(configured).expanduser()
+        if not temp_root.is_absolute():
+            temp_root = (Path.cwd() / temp_root).resolve()
+        return temp_root
+    return media_image_root_path() / ".tmp"
+
+
 def normalize_asset_dir_name(owner_key: str) -> str:
     """把番号等 owner key 归一成安全目录名。
 

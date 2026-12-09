@@ -558,3 +558,38 @@ def test_provider_browse_uses_host_video_extension_whitelist(test_db, monkeypatc
 
     result = provider_browse_service.browse(ImportBrowseRequest(library_id=library.id))
     assert [entry.is_video for entry in result.entries] == [True, False]
+
+
+def test_import_from_source_flushes_failed_files_on_unexpected_mid_loop_exception(
+    test_db, monkeypatch
+):
+    from src.config.config import settings
+
+    monkeypatch.setattr(settings.media, "allowed_min_video_file_size", 10)
+    library = _library("mid-loop-crash")
+    storage = _FakeStorage(
+        sources=(
+            _source("unknown-video.mp4", size_bytes=100),
+            _source("ABC-001.mp4", size_bytes=100),
+        )
+    )
+    service = MediaImportService(provider=storage, catalog_import_service=object())
+    monkeypatch.setattr(
+        service,
+        "_import_single_video",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected crash")),
+    )
+    progress_events: list[dict] = []
+
+    with pytest.raises(RuntimeError, match="unexpected crash"):
+        service.import_from_source(
+            {"path": "/src"},
+            library.id,
+            progress_callback=progress_events.append,
+        )
+
+    assert progress_events[-1]["event"] == "import_failed"
+    assert progress_events[-1]["force"] is True
+    failed_files = progress_events[-1]["summary_patch"]["failed_files"]
+    assert len(failed_files) == 1
+    assert failed_files[0]["name"] == "unknown-video.mp4"

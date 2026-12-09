@@ -43,13 +43,18 @@ def apply_snapshot(
             or movie.stats_source != plugin_id
             or movie.heat_version != heat_version
         )
-        Movie.update(
-            interaction_stats=values,
-            heat=snapshot.heat,
-            stats_source=plugin_id,
-            stats_updated_at=utc_now_for_db(),
-            heat_version=heat_version,
-        ).where(Movie.id == movie_id).execute()
+        now = utc_now_for_db()
+        if changed:
+            Movie.update(
+                interaction_stats=values,
+                heat=snapshot.heat,
+                stats_source=plugin_id,
+                stats_updated_at=now,
+                heat_version=heat_version,
+            ).where(Movie.id == movie_id).execute()
+        else:
+            # 未变化时仅推进无索引的 stats_updated_at，让 PostgreSQL 走 HOT update 跳过全部索引维护。
+            Movie.update(stats_updated_at=now).where(Movie.id == movie_id).execute()
     return changed
 
 
@@ -155,12 +160,16 @@ def run(*, reporter, params=None) -> dict:
             )
         return translate("tasks.movie_stats_sync.progress.running", **progress_params)
 
+    def progress_summary() -> dict:
+        # 进度落库不反复序列化不断增长的 failed_movie_ids，完整列表仅在任务收口返回一次。
+        return {key: value for key, value in stats.items() if key != "failed_movie_ids"}
+
     for current, (movie_id, movie_number) in enumerate(candidates, start=1):
         reporter.emit(
             current=current - 1,
             total=total,
             text=progress_text(current - 1, movie_number=movie_number),
-            summary_patch=stats,
+            summary_patch=progress_summary(),
         )
         try:
             result = source.fetch_stats(movie_number)
@@ -192,7 +201,7 @@ def run(*, reporter, params=None) -> dict:
                 current=current,
                 total=total,
                 text=progress_text(current),
-                summary_patch=stats,
+                summary_patch=progress_summary(),
             )
             if current == 1 or current % step == 0:
                 logger.info(

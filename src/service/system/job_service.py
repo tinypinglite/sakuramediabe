@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
+from threading import Lock
 from typing import Any
 
 from loguru import logger
 
 from src.common.errors import ApiError
+from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.config.optional_services import job_disabled_reason, require_job_enabled
 from src.model import BackgroundTaskRun
@@ -17,12 +20,132 @@ from src.scheduler.contracts import JobDefinition
 from src.schema.system.jobs import JobMetadataResource, ManualJobTriggerResponse
 from src.service.system import task_queue_service
 from src.service.system.activity import TaskRunConflictError, task_runs
-from src.service.system.activity.task_text import resolve_job_task_name
+from src.service.system.activity.task_text import (
+    has_failed_summary,
+    resolve_job_task_name,
+)
 from src.service.system.language_service import (
     language_scope_if_needed,
     task_language_scope,
 )
 from src.service.system.task_queue_service import TaskQueueConflictError
+
+_LIGHTWEIGHT_POLL_LOCKS_GUARD = Lock()
+_LIGHTWEIGHT_POLL_LOCKS: dict[str, Lock] = {}
+
+
+def get_lightweight_poll_lock(task_key: str) -> Lock:
+    """返回轻量巡检与 worker 共享的按 task_key 进程内互斥锁，避免手动触发与定时巡检并发双跑。"""
+    with _LIGHTWEIGHT_POLL_LOCKS_GUARD:
+        lock = _LIGHTWEIGHT_POLL_LOCKS.get(task_key)
+        if lock is None:
+            lock = Lock()
+            _LIGHTWEIGHT_POLL_LOCKS[task_key] = lock
+        return lock
+
+
+def _check_should_enqueue(job_def: JobDefinition) -> bool:
+    """运行定时任务只读门控探针；探针异常时保守放行，让主任务暴露错误。"""
+    if job_def.should_enqueue is None:
+        return True
+    try:
+        return bool(job_def.should_enqueue())
+    except Exception:
+        logger.exception(
+            "定时任务预检失败，保守放行执行 task_key={}",
+            job_def.task_key,
+        )
+        return True
+
+
+def _run_lightweight_poll_job(
+    job_def: JobDefinition,
+    *,
+    clearing_unhealthy: bool = False,
+) -> BackgroundTaskRun | None:
+    """在进程内轻量执行高频巡检，仅在异常、告警、核销旧错或实质状态跃迁时写终态记录。"""
+    poll_lock = get_lightweight_poll_lock(job_def.task_key)
+    if not poll_lock.acquire(blocking=False):
+        logger.debug(
+            "轻量巡检仍在执行中，本次触发按 coalesce 跳过 task_key={}",
+            job_def.task_key,
+        )
+        return None
+    try:
+        mutex_key = task_queue_service.build_mutex_key(job_def.task_key)
+        if task_runs.find_task_run_by_mutex_key(mutex_key) is not None:
+            logger.debug(
+                "同名任务已在队列或手动执行中，本次轻量巡检跳过 task_key={}",
+                job_def.task_key,
+            )
+            return None
+
+        started_at = utc_now_for_db()
+        started_mono = time.monotonic()
+        with logger.contextualize(task=job_def.log_name), task_language_scope():
+            task_name = resolve_job_task_name(job_def)
+            try:
+                result = job_def.handler(None, {})
+            except Exception as exc:
+                elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+                logger.exception(
+                    "Scheduler lightweight task failed task_key={} elapsed_ms={}",
+                    job_def.task_key,
+                    elapsed_ms,
+                )
+                return task_runs.record_terminal_task_run(
+                    task_key=job_def.task_key,
+                    task_name=task_name,
+                    trigger_type="scheduled",
+                    state="failed",
+                    started_at=started_at,
+                    finished_at=utc_now_for_db(),
+                    error_message=str(exc),
+                    notify_result=job_def.notify_result,
+                )
+
+            summary = result if isinstance(result, dict) else {}
+            has_warning = has_failed_summary(summary)
+            should_record = (
+                has_warning
+                or clearing_unhealthy
+                or (
+                    bool(job_def.should_record_run(result))
+                    if job_def.should_record_run is not None
+                    else True
+                )
+                or task_runs.is_latest_terminal_run_unhealthy(job_def.task_key)
+            )
+            elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+            if not should_record:
+                logger.debug(
+                    "Scheduler lightweight task finished without changes "
+                    "task_key={} elapsed_ms={} result={}",
+                    job_def.task_key,
+                    elapsed_ms,
+                    result,
+                )
+                return None
+
+            task_run = task_runs.record_terminal_task_run(
+                task_key=job_def.task_key,
+                task_name=task_name,
+                trigger_type="scheduled",
+                state="completed",
+                started_at=started_at,
+                finished_at=utc_now_for_db(),
+                result_summary=summary,
+                notify_result=job_def.notify_result,
+            )
+            logger.info(
+                "Scheduler lightweight task finished task_key={} elapsed_ms={} result={}",
+                job_def.task_key,
+                elapsed_ms,
+                result,
+            )
+            return task_run
+    finally:
+        poll_lock.release()
 
 
 def get_job_cron_setting(job_def: JobDefinition) -> str | None:
@@ -87,8 +210,24 @@ def validate_job_params(
 
 
 def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
-    """APS cron 触发只入队不执行，由 worker 领取；同 task_key 冲突按 coalesce 跳过。"""
+    """APS cron 触发入口：先过只读门控，再按执行模式入队或轻量直跑。"""
     ensure_database_ready()
+    clearing_unhealthy = False
+    if not _check_should_enqueue(job_def):
+        if not task_runs.is_latest_terminal_run_unhealthy(job_def.task_key):
+            logger.debug(
+                "定时任务无待办且最新终态健康，跳过本轮 task_key={}",
+                job_def.task_key,
+            )
+            return None
+        clearing_unhealthy = True
+
+    if job_def.scheduled_mode == "lightweight_poll":
+        return _run_lightweight_poll_job(
+            job_def,
+            clearing_unhealthy=clearing_unhealthy,
+        )
+
     with task_language_scope():
         task_run = task_queue_service.enqueue(
             task_key=job_def.task_key,
@@ -102,6 +241,21 @@ def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
             job_def.task_key,
         )
     return task_run
+
+
+def trigger_pipeline_job(job_def: JobDefinition | None) -> BackgroundTaskRun | None:
+    """上游业务产出新待办后顺手触发下游任务；复用去重互斥，异常仅告警不拖垮上游。"""
+    if job_def is None or job_disabled_reason(job_def.task_key):
+        return None
+    try:
+        return enqueue_scheduled_job(job_def)
+    except Exception:
+        logger.warning(
+            "流水线触发下游任务失败 task_key={}",
+            job_def.task_key,
+            exc_info=True,
+        )
+        return None
 
 
 def submit_manual_job(

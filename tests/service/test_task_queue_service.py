@@ -384,3 +384,41 @@ def test_enqueue_prechecks_mutex_without_attempting_conflicting_insert(test_db, 
         )
     assert exc_info.value.blocking_task_run_id == first.id
     assert create_called is False
+
+
+def test_task_worker_wakes_immediately_on_enqueue_without_waiting_poll_interval(
+    test_db, monkeypatch
+):
+    import time
+
+    from src.scheduler.contracts import JobDefinition
+    from src.scheduler.registry import JOB_REGISTRY_BY_KEY
+    from src.scheduler.worker import TaskWorker
+
+    executed = Event()
+    monkeypatch.setitem(
+        JOB_REGISTRY_BY_KEY,
+        "wakeup_demo_job",
+        JobDefinition(
+            task_key="wakeup_demo_job",
+            log_name="wakeup-demo-job",
+            cli_name="wakeup-demo-job",
+            cli_help="wakeup demo",
+            default_cron="0 0 * * *",
+            handler=lambda _reporter, _params: executed.set() or {"ok": 1},
+        ),
+    )
+    # 故意设置超长兜底轮询周期，验证入队通过 LaneWakeup 毫秒级唤醒而非等待轮询超时。
+    worker = TaskWorker(lanes={"default": 1}, poll_interval=30.0)
+    worker.start()
+    try:
+        time.sleep(0.1)
+        started_at = time.monotonic()
+        queued = task_queue_service.enqueue(
+            task_key="wakeup_demo_job", trigger_type="manual"
+        )
+        assert queued is not None
+        assert executed.wait(timeout=3.0), "worker did not wake up immediately on enqueue"
+        assert time.monotonic() - started_at < 3.0
+    finally:
+        worker.stop()

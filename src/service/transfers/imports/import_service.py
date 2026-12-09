@@ -943,11 +943,13 @@ class MediaImportService:
                     "imported_count": 0,
                     "skipped_count": skipped_count,
                     "failed_count": 0,
-                    "failed_files": list(failure_items),
                 },
+                force=True,
             )
 
             finalize_error: Exception | None = None
+            processed_index = 0
+            emitted_failed_files = False
             metadata_numbers = {
                 number
                 for item in scanned_files
@@ -961,102 +963,133 @@ class MediaImportService:
                     or target_movie_number
                 )
             }
-            with self.metadata_import_batch(sorted(metadata_numbers)) as metadata_futures:
-                tag_rules: tuple[MediaTagRule, ...] = (
-                    media_tag_service.load_active_rules()
-                    if media_kind == "jav" and scanned_files
-                    else ()
-                )
-                ctx = _ImportRunContext(
-                    storage=storage,
-                    library=library,
-                    failure_ctx=failure_ctx,
-                    source_snapshot=source_snapshot,
-                    collection_id=collection_id,
-                    tag_rules=tag_rules,
-                    metadata_futures=metadata_futures,
-                    import_source_identities=import_source_identities,
-                    subtitle_sources=subtitle_sources,
-                    failure_items=failure_items,
-                )
-                for index, source in enumerate(scanned_files, start=1):
-                    if index == 1 or index % step == 0:
-                        logger.info(
-                            "Media import progress processed={}/{} imported={} skipped={} failed={}",
-                            index,
-                            total,
-                            imported_count,
-                            skipped_count,
-                            failed_count,
-                        )
-                    if not is_supported_video_file_name(source.name):
-                        if not source.name.lower().endswith(".srt"):
+            try:
+                with self.metadata_import_batch(sorted(metadata_numbers)) as metadata_futures:
+                    tag_rules: tuple[MediaTagRule, ...] = (
+                        media_tag_service.load_active_rules()
+                        if media_kind == "jav" and scanned_files
+                        else ()
+                    )
+                    ctx = _ImportRunContext(
+                        storage=storage,
+                        library=library,
+                        failure_ctx=failure_ctx,
+                        source_snapshot=source_snapshot,
+                        collection_id=collection_id,
+                        tag_rules=tag_rules,
+                        metadata_futures=metadata_futures,
+                        import_source_identities=import_source_identities,
+                        subtitle_sources=subtitle_sources,
+                        failure_items=failure_items,
+                    )
+                    for index, source in enumerate(scanned_files, start=1):
+                        processed_index = index
+                        if index == 1 or index % step == 0:
+                            logger.info(
+                                "Media import progress processed={}/{} imported={} skipped={} failed={}",
+                                index,
+                                total,
+                                imported_count,
+                                skipped_count,
+                                failed_count,
+                            )
+                        if not is_supported_video_file_name(source.name):
+                            if not source.name.lower().endswith(".srt"):
+                                skipped_count += 1
+                                failure_items.append(
+                                    failure_ctx.make_item(
+                                        source, reason=FAILURE_REASON_UNSUPPORTED_FORMAT
+                                    )
+                                )
+                            continue
+                        if media_kind == "jav" and source.size_bytes < minimum_video_file_size:
                             skipped_count += 1
                             failure_items.append(
                                 failure_ctx.make_item(
-                                    source, reason=FAILURE_REASON_UNSUPPORTED_FORMAT
+                                    source, reason=FAILURE_REASON_FILE_TOO_SMALL
                                 )
                             )
-                        continue
-                    if media_kind == "jav" and source.size_bytes < minimum_video_file_size:
-                        skipped_count += 1
-                        failure_items.append(
-                            failure_ctx.make_item(
-                                source, reason=FAILURE_REASON_FILE_TOO_SMALL
-                            )
-                        )
-                        continue
+                            continue
 
-                    movie_number: str | None = None
-                    if media_kind == "jav":
-                        movie_number = (
-                            parse_movie_number_from_text(
-                                f"{source.name} {source.relative_path}"
+                        movie_number: str | None = None
+                        if media_kind == "jav":
+                            movie_number = (
+                                parse_movie_number_from_text(
+                                    f"{source.name} {source.relative_path}"
+                                )
+                                # 目标番号是权威身份：启发式解析失败时直接采用，避免解析问题导致丢片。
+                                or target_movie_number
                             )
-                            # 目标番号是权威身份：启发式解析失败时直接采用，避免解析问题导致丢片。
-                            or target_movie_number
-                        )
-                    if media_kind == "jav" and not movie_number:
-                        failed_count += 1
-                        failure_items.append(
-                            failure_ctx.make_item(
-                                source,
-                                reason=FAILURE_REASON_MOVIE_NUMBER_NOT_FOUND,
-                                detail="无法从文件名识别番号",
+                        if media_kind == "jav" and not movie_number:
+                            failed_count += 1
+                            failure_items.append(
+                                failure_ctx.make_item(
+                                    source,
+                                    reason=FAILURE_REASON_MOVIE_NUMBER_NOT_FOUND,
+                                    detail="无法从文件名识别番号",
+                                )
                             )
-                        )
-                    else:
-                        imported_delta, failed_delta, item_finalize_error = self._import_single_video(
-                            ctx,
-                            source=source,
-                            movie_number=movie_number,
-                            operation_key=f"{operation_namespace}:{index}",
-                        )
-                        imported_count += imported_delta
-                        failed_count += failed_delta
-                        if item_finalize_error is not None:
-                            finalize_error = item_finalize_error
+                        else:
+                            imported_delta, failed_delta, item_finalize_error = self._import_single_video(
+                                ctx,
+                                source=source,
+                                movie_number=movie_number,
+                                operation_key=f"{operation_namespace}:{index}",
+                            )
+                            imported_count += imported_delta
+                            failed_count += failed_delta
+                            if item_finalize_error is not None:
+                                finalize_error = item_finalize_error
 
+                        emit_progress(
+                            progress_callback,
+                            event="file_finished",
+                            current=index,
+                            total=total,
+                            text_key="tasks.library_import.progress.file_processed",
+                            text_params={"index": index, "total": total},
+                            summary_patch={
+                                "imported_count": imported_count,
+                                "skipped_count": skipped_count,
+                                "failed_count": failed_count,
+                            },
+                        )
+                skipped_count += sum(
+                    source.relative_path not in ctx.imported_subtitle_paths
+                    for source in subtitle_sources
+                )
+                if finalize_error is not None:
                     emit_progress(
                         progress_callback,
-                        event="file_finished",
-                        current=index,
+                        event="import_failed",
+                        current=total,
                         total=total,
-                        text_key="tasks.library_import.progress.file_processed",
-                        text_params={"index": index, "total": total},
                         summary_patch={
                             "imported_count": imported_count,
                             "skipped_count": skipped_count,
                             "failed_count": failed_count,
                             "failed_files": list(failure_items),
                         },
+                        force=True,
                     )
-            skipped_count += sum(
-                source.relative_path not in ctx.imported_subtitle_paths
-                for source in subtitle_sources
-            )
-            if finalize_error is not None:
-                raise finalize_error
+                    emitted_failed_files = True
+                    raise finalize_error
+            except Exception:
+                if not emitted_failed_files and failure_items:
+                    emit_progress(
+                        progress_callback,
+                        event="import_failed",
+                        current=processed_index,
+                        total=total,
+                        summary_patch={
+                            "imported_count": imported_count,
+                            "skipped_count": skipped_count,
+                            "failed_count": failed_count,
+                            "failed_files": list(failure_items),
+                        },
+                        force=True,
+                    )
+                raise
             return ImportResult(
                 imported_count=imported_count,
                 skipped_count=skipped_count,

@@ -98,6 +98,31 @@ def test_actor_subscription_sync_accepts_mode_param(client, auth_headers):
     assert invalid.json()["error"]["code"] == "invalid_job_params"
 
 
+def test_movie_similarity_recompute_accepts_optional_force_param(
+    client, auth_headers, monkeypatch
+):
+    from src.config.config import settings
+
+    monkeypatch.setattr(settings.qdrant, "url", "http://127.0.0.1:6333")
+    endpoint = "/system/jobs/movie_similarity_recompute/runs"
+
+    empty = client.post(endpoint, headers=auth_headers)
+    assert empty.status_code == 202, empty.text
+    first_run = BackgroundTaskRun.get_by_id(empty.json()["task_run_id"])
+    assert first_run.params is None
+    _release_task_run(first_run)
+
+    forced = client.post(endpoint, json={"force": True}, headers=auth_headers)
+    assert forced.status_code == 202, forced.text
+    second_run = BackgroundTaskRun.get_by_id(forced.json()["task_run_id"])
+    assert second_run.params == {"force": True}
+    _release_task_run(second_run)
+
+    invalid = client.post(endpoint, json={"unknown": True}, headers=auth_headers)
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "invalid_job_params"
+
+
 def test_builtin_job_trigger_and_pending_conflict(client, auth_headers):
     job_def = JOB_REGISTRY_BY_KEY["movie_stats_sync"]
     assert job_def.params_schema is None

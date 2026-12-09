@@ -64,6 +64,10 @@ _UPSERT_BUFFER_LIMIT = 3
 _MAX_IN_FLIGHT_INFERENCE = 2
 _PIPELINED_INFERENCE_MAX_CHUNK_SECONDS = 15.0
 _SPACE_CHECK_INTERVAL_SECONDS = 30.0
+# 全量重置按主键区间分批提交，避免千万行单事务锁表与 WAL 爆峰。
+_RESET_BATCH_SIZE = 50_000
+# 达到该待索引量或全量重置时临时暂停 Qdrant 后台建图，灌完后再恢复以压低合并写放大。
+_BULK_INDEXING_THRESHOLD = 50_000
 # 保存默认读图函数引用，便于在不破坏单测 monkeypatch 的前提下启用同 ZIP 批量读优化。
 _DEFAULT_READ_IMAGE_BYTES = read_image_bytes
 
@@ -213,6 +217,39 @@ def _pending_cover_image_query():
             Movie.cover_image_search_index_status
             == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
         )
+    )
+
+
+def has_pending_images() -> bool:
+    """只读探测是否存在待索引的缩略图、剧情图或封面图；命中首行即停，供定时门控跳过空转。"""
+    if (
+        MediaThumbnail.select(MediaThumbnail.id)
+        .join(Media)
+        .where(
+            MediaThumbnail.image_search_index_status
+            == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+            Media.movie.is_null(False),
+        )
+        .exists()
+    ):
+        return True
+    if (
+        MoviePlotImage.select(MoviePlotImage.id)
+        .where(
+            MoviePlotImage.image_search_index_status
+            == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
+        )
+        .exists()
+    ):
+        return True
+    return (
+        Movie.select(Movie.id)
+        .where(
+            Movie.cover_image.is_null(False),
+            Movie.cover_image_search_index_status
+            == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
+        )
+        .exists()
     )
 
 
@@ -401,31 +438,89 @@ def _load_snapshot_batch(
     return valid_pairs, failed_ids
 
 
+def _batched_reset_by_id_range(
+    model,
+    id_field,
+    *,
+    build_update: Callable[[int, int], Any],
+    batch_size: int = _RESET_BATCH_SIZE,
+) -> int:
+    from peewee import fn
+
+    bounds = model.select(fn.MIN(id_field), fn.MAX(id_field)).tuples().first()
+    if not bounds or bounds[0] is None or bounds[1] is None:
+        return 0
+    cursor = int(bounds[0])
+    max_id = int(bounds[1])
+    total_reset = 0
+    while cursor <= max_id:
+        upper = min(cursor + batch_size - 1, max_id)
+        with get_database().atomic():
+            total_reset += int(build_update(cursor, upper).execute())
+        cursor = upper + 1
+    return total_reset
+
+
 def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str, int]:
     space = embedder.describe()
+    with get_database().atomic():
+        sessions_deleted = ImageSearchSession.delete().execute()
+        # 先清除已索引空间标记：若清空向量库或分批重置中途中断，剩余 SUCCESS 行会触发
+        # REBUILD_REQUIRED，避免系统误判为已就绪并永久漏索引未重置图片。
+        ImageSearchIndexState.delete().execute()
+
     store.clear()
     plot_store.clear()
     cover_store.clear()
-    with get_database().atomic():
-        sessions_deleted = ImageSearchSession.delete().execute()
-        thumbnails_reset = (
+
+    thumbnails_reset = _batched_reset_by_id_range(
+        MediaThumbnail,
+        MediaThumbnail.id,
+        build_update=lambda low, high: (
             MediaThumbnail.update(
                 image_search_index_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING
             )
             .from_(Media)
-            .where(MediaThumbnail.media == Media.id, Media.movie.is_null(False))
-            .execute()
-        )
-        plot_images_reset = MoviePlotImage.update(
-            image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
-        ).execute()
-        cover_images_reset = (
+            .where(
+                MediaThumbnail.media == Media.id,
+                Media.movie.is_null(False),
+                MediaThumbnail.id >= low,
+                MediaThumbnail.id <= high,
+                MediaThumbnail.image_search_index_status
+                != MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+            )
+        ),
+    )
+    plot_images_reset = _batched_reset_by_id_range(
+        MoviePlotImage,
+        MoviePlotImage.id,
+        build_update=lambda low, high: (
+            MoviePlotImage.update(
+                image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
+            ).where(
+                MoviePlotImage.id >= low,
+                MoviePlotImage.id <= high,
+                MoviePlotImage.image_search_index_status
+                != MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+            )
+        ),
+    )
+    cover_images_reset = _batched_reset_by_id_range(
+        Movie,
+        Movie.id,
+        build_update=lambda low, high: (
             Movie.update(
                 cover_image_search_index_status=Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING
+            ).where(
+                Movie.id >= low,
+                Movie.id <= high,
+                Movie.cover_image.is_null(False),
+                Movie.cover_image_search_index_status
+                != Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
             )
-            .where(Movie.cover_image.is_null(False))
-            .execute()
-        )
+        ),
+    )
+    with get_database().atomic():
         set_indexed_space(space.space_id)
     return {
         "sessions_deleted": int(sessions_deleted),
@@ -449,6 +544,8 @@ def index_pending_images(
     resolved_cover_store = cover_store or get_qdrant_cover_image_store()
     resolved_embedder = embedder or get_embedding_client()
     ready_store_ids: set[int] = set()
+    bulk_mode_stores: list[Any] = []
+    use_bulk_indexing = bool(reset)
 
     stats = {
         "processed_thumbnails": 0,
@@ -473,6 +570,11 @@ def index_pending_images(
             return
         target_store.ensure_table(vector_size)
         target_store.ensure_scalar_indices()
+        if use_bulk_indexing and callable(
+            getattr(target_store, "set_bulk_indexing_mode", None)
+        ):
+            target_store.set_bulk_indexing_mode(True)
+            bulk_mode_stores.append(target_store)
         ready_store_ids.add(store_key)
 
     def build_summary(pending: int) -> dict[str, int]:
@@ -553,6 +655,16 @@ def index_pending_images(
                 summary_patch=build_summary(_pending_image_count()),
             )
 
+    if not reset and not has_pending_images():
+        # 正常空转已被定时门控拦在入队前；走到这里通常是异常中断后的核销或手动触发，
+        # 顺手校准一次运行参数，避免大批量中断把 Qdrant 留在 indexing_threshold=0。
+        for target_store in (thumbnail_store, resolved_plot_store, resolved_cover_store):
+            restore = getattr(target_store, "restore_runtime_config", None)
+            if callable(restore):
+                restore()
+        logger.debug("Image search index skipped: no pending images")
+        return build_summary(0)
+
     remaining_pending = 0
     next_progress_at = 0.0
     next_log_at = 0.0
@@ -566,10 +678,15 @@ def index_pending_images(
         )
         pending_images = _pending_image_count()
         remaining_pending = pending_images
+        if pending_images >= _BULK_INDEXING_THRESHOLD:
+            use_bulk_indexing = True
         logger.info("Image search index started pending_images={}", pending_images)
         emit_index_progress(pending_images)
         next_progress_at = time.monotonic() + 2
         next_log_at = time.monotonic() + 30
+    elif not use_bulk_indexing:
+        if _pending_image_count() >= _BULK_INDEXING_THRESHOLD:
+            use_bulk_indexing = True
 
     queues = [
         _IndexQueue(
@@ -870,6 +987,8 @@ def index_pending_images(
         read_executor.shutdown(wait=True, cancel_futures=True)
         infer_executor.shutdown(wait=True, cancel_futures=True)
         upsert_executor.shutdown(wait=True, cancel_futures=True)
+        for target_store in bulk_mode_stores:
+            target_store.set_bulk_indexing_mode(False)
 
     summary = emit_index_progress(_pending_image_count(), completed=True)
     logger.info(

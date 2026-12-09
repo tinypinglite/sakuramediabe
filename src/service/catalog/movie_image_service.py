@@ -24,7 +24,7 @@ from PIL import Image as PillowImage
 from PIL import UnidentifiedImageError
 
 from src.common.errors import ImageDownloadError
-from src.common.image_store import read_image_bytes
+from src.common.image_store import read_image_bytes, write_pack
 from src.common.media_paths import (
     media_image_root_path,
     movie_asset_relative_dir,
@@ -85,6 +85,8 @@ class ImagePersistTask:
     relative_path: str
     absolute_path: Path
     plot_index: int | None = None
+    # 新片直打包路径直接落临时 assets.zip，不写散文件；persist_prepared_images 据此校验包存在。
+    staged_pack_path: Path | None = None
 
 
 @dataclass
@@ -165,18 +167,32 @@ def detect_split_points(image, center_range: int = 100) -> tuple[int, int]:
     return left_point, right_point
 
 
-def split_cover_image(
-    image_bytes: bytes, output_image_path: Path, center_range: int = 100
-) -> bool:
+_PILLOW_SAVE_FORMAT_BY_EXT: dict[str, str] = {
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".png": "PNG",
+    ".webp": "WEBP",
+    ".gif": "GIF",
+    ".avif": "AVIF",
+}
+
+
+def split_cover_image_bytes(
+    image_bytes: bytes,
+    extension: str,
+    center_range: int = 100,
+    *,
+    log_target: str = "<memory>",
+) -> bytes | None:
     try:
         with PillowImage.open(BytesIO(image_bytes)) as source:
             image = source.convert("RGB")
     except (UnidentifiedImageError, OSError):
         logger.warning(
             "Thin cover split skipped because cover image cannot be decoded output={}",
-            str(output_image_path),
+            log_target,
         )
-        return False
+        return None
     try:
         left_point, right_point = detect_split_points(
             image, center_range=center_range
@@ -184,24 +200,48 @@ def split_cover_image(
     except Exception as exc:
         logger.warning(
             "Thin cover split point detection failed output={} detail={}",
-            str(output_image_path),
+            log_target,
             exc,
         )
-        return False
+        return None
     if left_point == -1 and right_point == -1:
-        logger.info("Thin cover split points not found output={}", str(output_image_path))
-        return False
-    output_image_path.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("Thin cover split points not found output={}", log_target)
+        return None
     width, height = image.size
     cropped = image.crop((right_point, 0, width, height))
+    normalized_ext = extension.lower()
+    image_format = _PILLOW_SAVE_FORMAT_BY_EXT.get(normalized_ext, "JPEG")
     save_kwargs = (
-        {"quality": 95}
-        if output_image_path.suffix.lower() in {".jpg", ".jpeg", ".webp"}
-        else {}
+        {"quality": 95} if normalized_ext in {".jpg", ".jpeg", ".webp"} else {}
     )
+    buffer = BytesIO()
     try:
-        cropped.save(output_image_path, **save_kwargs)
+        cropped.save(buffer, format=image_format, **save_kwargs)
     except (OSError, ValueError) as exc:
+        logger.warning(
+            "Thin cover split failed to encode output={} detail={}",
+            log_target,
+            exc,
+        )
+        return None
+    return buffer.getvalue()
+
+
+def split_cover_image(
+    image_bytes: bytes, output_image_path: Path, center_range: int = 100
+) -> bool:
+    cropped_bytes = split_cover_image_bytes(
+        image_bytes,
+        output_image_path.suffix,
+        center_range=center_range,
+        log_target=str(output_image_path),
+    )
+    if cropped_bytes is None:
+        return False
+    output_image_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        output_image_path.write_bytes(cropped_bytes)
+    except OSError as exc:
         logger.warning(
             "Thin cover split failed to write output={} detail={}",
             str(output_image_path),
@@ -559,6 +599,132 @@ class MovieImageService:
                 except Exception as exc:
                     logger.warning("元数据未引用图片清理失败 detail={}", exc)
 
+    @contextmanager
+    def prepare_packed_metadata_images(
+        self,
+        movie_number: str,
+        cover: str | None,
+        plots: Sequence[str],
+        *,
+        generate_thin_cover: bool = True,
+    ):
+        """新片入库专用：内存中校验与裁薄封面并直接写出 assets.zip.tmp，跳过散文件落盘与二次打包。"""
+        movie_dir = _movie_asset_dir(movie_number)
+        pack_path = image_pack_service.movie_asset_pack_path(movie_dir)
+        scope_dir = media_image_root_path() / movie_dir
+        has_existing_assets = pack_path.exists() or bool(
+            image_pack_service._loose_asset_files(scope_dir, pack_path)
+        )
+        if has_existing_assets:
+            with self.prepare_metadata_images(
+                movie_number,
+                cover,
+                plots,
+                generate_thin_cover=generate_thin_cover,
+            ) as (cover_task, plot_tasks, thin):
+                yield (
+                    cover_task,
+                    plot_tasks,
+                    thin,
+                    lambda: image_pack_service.rebuild_movie_asset_pack(movie_dir),
+                )
+            return
+
+        token = uuid4().hex
+        cover_task, plot_tasks = _build_movie_image_tasks(
+            movie_number, cover, list(dict.fromkeys(plots)), token=token
+        )
+        tasks = [task for task in (cover_task, *plot_tasks) if task is not None]
+        raw_by_relative: dict[str, bytes] = {}
+        pack_entries: dict[str, bytes] = {}
+        for task in tasks:
+            content = Path(task.image_url).read_bytes()
+            with PillowImage.open(BytesIO(content)) as image:
+                image.load()
+            raw_by_relative[task.relative_path] = content
+            pack_entries[Path(task.relative_path).name] = content
+
+        if generate_thin_cover:
+            cover_bytes = (
+                raw_by_relative.get(cover_task.relative_path)
+                if cover_task is not None
+                else None
+            )
+            cover_ext = (
+                Path(cover_task.relative_path).suffix
+                if cover_task is not None
+                else None
+            )
+            thin_bytes: bytes | None = None
+            thin_task: ImagePersistTask | None = None
+            if cover_bytes is not None and not should_skip_thin_cover_crop(movie_number):
+                candidate = _build_generated_thin_cover_task(
+                    movie_number, cover_ext or ".jpg", token=token
+                )
+                thin_bytes = split_cover_image_bytes(
+                    cover_bytes,
+                    Path(candidate.relative_path).suffix,
+                    log_target=candidate.relative_path,
+                )
+                if thin_bytes is not None:
+                    thin_task = candidate
+                    pack_entries[Path(candidate.relative_path).name] = thin_bytes
+            if thin_task is not None:
+                thin = ThinCoverResolution(generated_task=thin_task)
+            else:
+                thin = ThinCoverResolution(
+                    selected_plot_index=_select_portrait_plot_index(
+                        (int(task.plot_index), raw_by_relative[task.relative_path])
+                        for task in plot_tasks
+                        if task.plot_index is not None
+                    )
+                )
+        else:
+            thin = ThinCoverResolution()
+
+        tmp_path: Path | None = None
+        committed = False
+        created_fresh_pack = False
+        if pack_entries:
+            tmp_path = pack_path.with_name(f"{pack_path.name}.tmp-{uuid4().hex}")
+            try:
+                write_pack(tmp_path, sorted(pack_entries.items()))
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            for staged_task in (*tasks, thin.generated_task):
+                if staged_task is not None:
+                    staged_task.staged_pack_path = tmp_path
+
+        def commit_pack() -> None:
+            nonlocal committed, created_fresh_pack
+            if tmp_path is None:
+                return
+            if pack_path.exists() or image_pack_service._loose_asset_files(
+                scope_dir, pack_path
+            ):
+                # 进入 persist_lock 前若同目录并发出现了已有资产，退回增量合包避免整包覆盖。
+                scope_dir.mkdir(parents=True, exist_ok=True)
+                for entry_name, data in pack_entries.items():
+                    (scope_dir / entry_name).write_bytes(data)
+                tmp_path.unlink(missing_ok=True)
+                committed = True
+                image_pack_service.rebuild_movie_asset_pack(movie_dir)
+                return
+            os.replace(tmp_path, pack_path)
+            committed = True
+            created_fresh_pack = True
+
+        try:
+            yield cover_task, plot_tasks, thin, commit_pack
+        except BaseException:
+            if created_fresh_pack:
+                pack_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if tmp_path is not None and not committed:
+                tmp_path.unlink(missing_ok=True)
+
     def persist_image(
         self,
         owner_type: str,
@@ -592,12 +758,17 @@ class MovieImageService:
         for image_task in image_tasks:
             if image_task is None:
                 continue
-            if not image_task.absolute_path.exists():
+            has_local_artifact = (
+                image_task.staged_pack_path.is_file()
+                if image_task.staged_pack_path is not None
+                else image_task.absolute_path.exists()
+            )
+            if not has_local_artifact:
                 logger.warning(
                     "Persist image skipped because local file is missing image_type={} url={} target={}",
                     image_task.image_type,
                     image_task.image_url,
-                    str(image_task.absolute_path),
+                    str(image_task.staged_pack_path or image_task.absolute_path),
                 )
                 continue
             persistable_paths.append(image_task.relative_path)

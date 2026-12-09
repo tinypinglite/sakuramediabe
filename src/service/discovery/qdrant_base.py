@@ -214,8 +214,10 @@ class QdrantDenseVectorStore:
     # 后台 HNSW rebuild 默认会用满所有 CPU 核，这里显式限死并发，避免索引任务把宿主机拖垮。
     MAX_OPTIMIZATION_THREADS = 1
     HNSW_MAX_INDEXING_THREADS = 2
-    # 提高触发阈值降低 rebuild 频率，代价是“未索引区”变大、部分搜索走暴力扫描。
-    INDEXING_THRESHOLD = 50000
+    # 单位为 KB（200 MB）：避免小批量增量频繁触发大段合并重写，同时控制未索引暴力扫描上限。
+    INDEXING_THRESHOLD = 200000
+    # 限制单个段体积（KB，500 MB），避免增量合并把数 GB 老段整块拖出重写 HNSW。
+    MAX_SEGMENT_SIZE = 500000
 
     def __init__(
         self,
@@ -264,6 +266,7 @@ class QdrantDenseVectorStore:
                 optimizers_config=models.OptimizersConfigDiff(
                     max_optimization_threads=self.MAX_OPTIMIZATION_THREADS,
                     indexing_threshold=self.INDEXING_THRESHOLD,
+                    max_segment_size=self.MAX_SEGMENT_SIZE,
                 ),
                 # 非索引 payload 落盘，避免普通元数据常驻内存。
                 on_disk_payload=True,
@@ -315,6 +318,8 @@ class QdrantDenseVectorStore:
                 optimizers_patch["max_optimization_threads"] = self.MAX_OPTIMIZATION_THREADS
             if getattr(optimizer_cfg, "indexing_threshold", None) != self.INDEXING_THRESHOLD:
                 optimizers_patch["indexing_threshold"] = self.INDEXING_THRESHOLD
+            if getattr(optimizer_cfg, "max_segment_size", None) != self.MAX_SEGMENT_SIZE:
+                optimizers_patch["max_segment_size"] = self.MAX_SEGMENT_SIZE
 
         hnsw_patch: dict[str, Any] = {}
         if (
@@ -338,6 +343,46 @@ class QdrantDenseVectorStore:
                 self.collection_name,
                 exc,
             )
+
+    def restore_runtime_config(self) -> None:
+        """若集合存在且运行参数偏离目标值（如异常中断遗留 indexing_threshold=0），自动修正回默认配置。"""
+        try:
+            with self._conn.borrow_client() as client:
+                if not self._has_collection(client=client):
+                    return
+                self._apply_runtime_config(client=client)
+        except Exception as exc:
+            logger.warning(
+                "Qdrant runtime config restore failed collection={} detail={}",
+                self.collection_name,
+                exc,
+            )
+
+    def set_bulk_indexing_mode(self, enabled: bool) -> None:
+        """大批量建库/重建期临时关闭后台建图（indexing_threshold=0），结束后恢复以削减合并写放大。"""
+        if not self._has_collection():
+            return
+        threshold = 0 if enabled else self.INDEXING_THRESHOLD
+        max_attempts = 1 if enabled else 2
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with self._conn.borrow_client() as client:
+                    client.update_collection(
+                        collection_name=self.collection_name,
+                        optimizers_config=models.OptimizersConfigDiff(
+                            indexing_threshold=threshold
+                        ),
+                    )
+                return
+            except Exception as exc:
+                if attempt < max_attempts:
+                    continue
+                logger.warning(
+                    "Qdrant bulk indexing mode toggle failed collection={} enabled={} detail={}",
+                    self.collection_name,
+                    enabled,
+                    exc,
+                )
 
     @staticmethod
     def _get_vector_params(collection_info: Any) -> Any | None:

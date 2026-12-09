@@ -94,7 +94,7 @@ class Movie(TimestampedMixin, BaseModel):
         max_length=64, null=True, verbose_name="互动数来源"
     )
     stats_updated_at = peewee.DateTimeField(
-        null=True, index=True, verbose_name="互动数更新时间"
+        null=True, verbose_name="互动数更新时间"
     )
     heat_version = peewee.CharField(
         max_length=128, null=True, verbose_name="热度公式版本"
@@ -302,7 +302,13 @@ Movie.add_index(
         Movie,
         (Movie.cover_image_search_index_status, Movie.id),
         name="movie_cover_image_search_index_status_id",
-        where=Movie.cover_image.is_null(False),
+        where=Movie.cover_image.is_null(False)
+        & Movie.cover_image_search_index_status.in_(
+            (
+                Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
+                Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            )
+        ),
     )
 )
 
@@ -336,10 +342,22 @@ class MoviePlotImage(BaseModel):
 
     class Meta:
         table_name = "movie_plot_image"
-        indexes = (
-            (("movie", "image"), True),
-            (("image_search_index_status", "id"), False),
-        )
+        indexes = ((("movie", "image"), True),)
+
+
+MoviePlotImage.add_index(
+    peewee.ModelIndex(
+        MoviePlotImage,
+        (MoviePlotImage.image_search_index_status, MoviePlotImage.id),
+        name="movieplotimage_image_search_index_status_id",
+        where=MoviePlotImage.image_search_index_status.in_(
+            (
+                MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+                MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_FAILED,
+            )
+        ),
+    )
+)
 
 
 class Subtitle(TimestampedMixin, BaseModel):

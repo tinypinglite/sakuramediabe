@@ -14,7 +14,8 @@ pending 的 BackgroundTaskRun 行即队列元素，四个原语：
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from datetime import timedelta
 from typing import Any
 
@@ -31,6 +32,70 @@ QUEUE_MUTEX_PREFIX = "aps:"
 DEFAULT_LEASE_SECONDS = 300
 LEASE_EXPIRED_ERROR_MESSAGE = "任务租约过期，执行进程已中断，任务按失败回收"
 INTERRUPTED_ERROR_MESSAGE = "任务执行进程重启，执行已中断"
+
+
+class LaneWakeup:
+    """按 lane 维护单调版本号唤醒信号，避免多 worker 线程清空 Event 造成信号丢失。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._version = 0
+
+    def snapshot(self) -> int:
+        with self._cond:
+            return self._version
+
+    def notify(self) -> None:
+        with self._cond:
+            self._version += 1
+            self._cond.notify_all()
+
+    def wait_for_change(
+        self,
+        seen_version: int,
+        *,
+        timeout: float,
+        stop_event: threading.Event,
+    ) -> None:
+        with self._cond:
+            if self._version != seen_version or stop_event.is_set():
+                return
+            self._cond.wait(timeout=timeout)
+
+
+_DEFAULT_LANE = "default"
+_LANE_WAKEUPS_LOCK = threading.Lock()
+_LANE_WAKEUPS: dict[str, LaneWakeup] = {}
+_LANE_RESOLVER: Callable[[str], str] | None = None
+
+
+def register_lane_resolver(resolver: Callable[[str], str]) -> None:
+    """由调度注册表在启动期注入 task_key -> lane 解析器，避免 service 反向依赖 scheduler。"""
+    global _LANE_RESOLVER
+    _LANE_RESOLVER = resolver
+
+
+def get_lane_wakeup(lane: str) -> LaneWakeup:
+    with _LANE_WAKEUPS_LOCK:
+        wakeup = _LANE_WAKEUPS.get(lane)
+        if wakeup is None:
+            wakeup = LaneWakeup()
+            _LANE_WAKEUPS[lane] = wakeup
+        return wakeup
+
+
+def notify_lane_work(task_key: str) -> None:
+    """唤醒负责该 task_key 的 worker 领取道；未注册解析器时默认唤醒 default 道。"""
+    lane = _LANE_RESOLVER(task_key) if _LANE_RESOLVER is not None else _DEFAULT_LANE
+    get_lane_wakeup(lane).notify()
+
+
+def wake_all_lanes() -> None:
+    """唤醒所有已创建的 lane（供 worker 停机快速退出使用）。"""
+    with _LANE_WAKEUPS_LOCK:
+        wakeups = tuple(_LANE_WAKEUPS.values())
+    for wakeup in wakeups:
+        wakeup.notify()
 
 
 class TaskQueueConflictError(RuntimeError):

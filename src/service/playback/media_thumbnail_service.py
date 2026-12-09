@@ -13,6 +13,7 @@ from typing import Any
 from loguru import logger
 from peewee import fn
 
+from src.common.media_paths import media_thumbnail_temp_root
 from src.common.runtime_time import utc_now_for_db
 from src.config.optional_services import image_search_enabled
 from src.i18n import translate
@@ -83,6 +84,19 @@ def _pending_or_due_condition(now):
             Media.thumbnail_next_retry_at.is_null(True)
             | (Media.thumbnail_next_retry_at <= now)
         )
+    )
+
+
+def has_pending_thumbnails() -> bool:
+    """只读探测是否存在待生成或重试到期的媒体缩略图，供定时门控跳过空转。"""
+    return (
+        Media.select(Media.id)
+        .where(
+            Media.valid == True,
+            _missing_thumbnail_condition(),
+            _pending_or_due_condition(utc_now_for_db()),
+        )
+        .exists()
     )
 
 
@@ -201,10 +215,24 @@ def minimum_acceptable_count(expected_count: int) -> int:
 
 def _generate_artifacts(media: Media, progress_callback=None) -> int:
     handle = media_handle_for(media)
-    with tempfile.TemporaryDirectory(prefix=f"media-thumbnails-{media.id}-") as workspace_name:
+    try:
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(handle.library)
+    except ProviderOperationError as exc:
+        if exc.code != "unavailable" or not exc.retryable:
+            raise
+        raise ThumbnailGenerationDeferred(
+            "媒体提供方暂不可用",
+            error_code=exc.code,
+            max_deferred_attempts=MAX_DEFERRED_ATTEMPTS,
+            deferred_backoff_base_seconds=DEFERRED_BACKOFF_BASE_SECONDS,
+        ) from exc
+    temp_root = media_thumbnail_temp_root()
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f"media-thumbnails-{media.id}-", dir=temp_root
+    ) as workspace_name:
         workspace = Path(workspace_name)
         try:
-            storage = MEDIA_PROVIDER_REGISTRY.storage_for(handle.library)
             # 第三方或未更新提供方可能尚未声明 progress_callback 参数。
             progress_kwargs = (
                 {"progress_callback": progress_callback}
@@ -618,6 +646,7 @@ __all__ = [
     "count_media_states",
     "force_reset_media_thumbnails",
     "generate_pending_thumbnails",
+    "has_pending_thumbnails",
     "minimum_acceptable_count",
     "reset_terminal_media",
 ]

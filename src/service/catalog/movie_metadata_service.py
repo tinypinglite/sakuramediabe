@@ -135,11 +135,11 @@ class CatalogImportService:
             image_service=self.image_service,
             lookup=self.actor_lookup,
         )
-        with self.image_service.prepare_metadata_images(
+        with self.image_service.prepare_packed_metadata_images(
             detail.movie_number,
             detail.cover_image_path,
             detail.plot_image_paths,
-        ) as (cover, plots, thin):
+        ) as (cover, plots, thin, commit_pack):
             try:
                 with self.persist_lock or nullcontext(), get_database().atomic():
                     existing = find_movie_by_number(detail.movie_number)
@@ -165,14 +165,12 @@ class CatalogImportService:
                     apply_thin_cover_resolution(
                         self.image_service, movie, None, thin, by_index
                     )
+                    commit_pack()
             except IntegrityError:
                 existing = find_movie_by_number(detail.movie_number)
                 if existing is None:
                     raise
                 return existing, False
-        image_pack_service.rebuild_movie_asset_pack(
-            _movie_asset_dir(movie.movie_number)
-        )
         logger.info(
             "Catalog import finished movie_id={} movie_number={} source={}",
             movie.id,

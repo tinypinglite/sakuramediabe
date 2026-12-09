@@ -183,6 +183,9 @@ def _validate_staged(
         raise RuntimeError("media_transfer_provider_invalid_size")
 
 
+_PROGRESS_SAVE_INTERVAL_SECONDS = 2.0
+
+
 def _save_progress(
     task_id: int,
     summary: dict[str, Any],
@@ -199,6 +202,32 @@ def _save_progress(
     ).where(BackgroundTaskRun.id == task_id).execute()
     if reporter is not None:
         reporter.summary = summary
+
+
+def _persist_progress(
+    task_id: int,
+    summary: dict[str, Any],
+    *,
+    completed: int,
+    reporter=None,
+    throttle_state: dict[str, Any] | None = None,
+    force: bool = True,
+) -> None:
+    files = summary.get("files") or []
+    summary["unexecuted_media_ids"] = [item["media_id"] for item in files[completed:]]
+    if reporter is not None:
+        reporter.summary = summary
+    if throttle_state is not None and not force:
+        now = time.monotonic()
+        if now - throttle_state["last_saved_at"] < _PROGRESS_SAVE_INTERVAL_SECONDS:
+            throttle_state["dirty_completed"] = completed
+            return
+        throttle_state["last_saved_at"] = now
+        throttle_state["dirty_completed"] = None
+    elif throttle_state is not None:
+        throttle_state["last_saved_at"] = time.monotonic()
+        throttle_state["dirty_completed"] = None
+    _save_progress(task_id, summary, completed=completed, reporter=reporter)
 
 
 def _record_issue(
@@ -293,6 +322,7 @@ def _transfer_single_media(
     target_storage,
     summary: dict[str, Any],
     reporter,
+    throttle_state: dict[str, Any] | None = None,
 ) -> None:
     """在单媒体锁内执行一条媒体的两阶段迁移（stage → switch → finalize → cleanup）。"""
     with ExitStack() as item_scope:
@@ -302,7 +332,14 @@ def _transfer_single_media(
             )
         except MediaOperationBusy:
             _record_issue(summary, index, media_id=media_id, reason_code="media_busy")
-            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            _persist_progress(
+                task_id,
+                summary,
+                completed=index + 1,
+                reporter=reporter,
+                throttle_state=throttle_state,
+                force=True,
+            )
             logger.info(
                 "Media storage transfer skipped busy media task_run_id={} media_id={}",
                 task_id,
@@ -315,7 +352,14 @@ def _transfer_single_media(
             _record_issue(
                 summary, index, media_id=media_id, reason_code="media_unavailable"
             )
-            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            _persist_progress(
+                task_id,
+                summary,
+                completed=index + 1,
+                reporter=reporter,
+                throttle_state=throttle_state,
+                force=True,
+            )
             return
 
         original = media_handle_for(media)
@@ -404,9 +448,23 @@ def _transfer_single_media(
             )
             if _is_batch_fatal(exc):
                 _mark_remaining_unexecuted(summary, index + 1)
-                _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+                _persist_progress(
+                    task_id,
+                    summary,
+                    completed=index + 1,
+                    reporter=reporter,
+                    throttle_state=throttle_state,
+                    force=True,
+                )
                 raise _BatchFatalError(phase_reason) from exc
-            _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            _persist_progress(
+                task_id,
+                summary,
+                completed=index + 1,
+                reporter=reporter,
+                throttle_state=throttle_state,
+                force=True,
+            )
             return
 
         if skipped_not_available:
@@ -416,6 +474,14 @@ def _transfer_single_media(
                 reason_code="target_not_available",
                 target_committed=False,
             )
+            _persist_progress(
+                task_id,
+                summary,
+                completed=index + 1,
+                reporter=reporter,
+                throttle_state=throttle_state,
+                force=True,
+            )
         else:
             summary["transferred_count"] += 1
             summary["files"][index].update(
@@ -423,7 +489,14 @@ def _transfer_single_media(
                 reason_code=None,
                 target_committed=True,
             )
-        _save_progress(task_id, summary, completed=index + 1, reporter=reporter)
+            _persist_progress(
+                task_id,
+                summary,
+                completed=index + 1,
+                reporter=reporter,
+                throttle_state=throttle_state,
+                force=False,
+            )
 
 
 def list_candidates(
@@ -488,6 +561,9 @@ def enqueue(
         )
         task.result_summary = summary
         task.save(only=[BackgroundTaskRun.result_summary])
+    from src.service.system.task_queue_service import notify_lane_work
+
+    notify_lane_work(MEDIA_TRANSFER_TASK_KEY)
     return MediaStorageTransferAcceptedResponse(
         task_run_id=task.id, task_key=task.task_key, state=task.state
     )
@@ -530,6 +606,10 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
                 request.target_library_id,
                 len(request.media_ids),
             )
+            throttle_state: dict[str, Any] = {
+                "last_saved_at": float("-inf"),
+                "dirty_completed": None,
+            }
             for index, media_id in enumerate(request.media_ids):
                 _transfer_single_media(
                     task_id=task_id,
@@ -541,6 +621,16 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     target_storage=target_storage,
                     summary=summary,
                     reporter=reporter,
+                    throttle_state=throttle_state,
+                )
+            if throttle_state["dirty_completed"] is not None:
+                _persist_progress(
+                    task_id,
+                    summary,
+                    completed=throttle_state["dirty_completed"],
+                    reporter=reporter,
+                    throttle_state=throttle_state,
+                    force=True,
                 )
         if (
             summary.get("transferred_count", 0) == 0
@@ -604,17 +694,33 @@ def recover_interrupted_transfers() -> dict[str, int]:
             continue
         summary["files"] = files
         target_library_id = (run.params or {}).get("target_library_id")
-        pending_media_id = files[first_pending]["media_id"]
-        media = Media.get_or_none(Media.id == pending_media_id)
-        if media is not None and media.library_id == target_library_id:
+        # 进度按时间节流，连续成功项中只有最后一条已切目标库的 pending 项可能未完成源清理。
+        switched_indices: list[int] = []
+        for idx in range(first_pending, len(files)):
+            if files[idx].get("status") != "pending":
+                break
+            media = Media.get_or_none(Media.id == files[idx]["media_id"])
+            if media is not None and media.library_id == target_library_id:
+                switched_indices.append(idx)
+            else:
+                break
+        if switched_indices:
+            for idx in switched_indices[:-1]:
+                summary["transferred_count"] = summary.get("transferred_count", 0) + 1
+                files[idx].update(
+                    status="transferred",
+                    reason_code=None,
+                    target_committed=True,
+                )
+            last_idx = switched_indices[-1]
             _record_issue(
                 summary,
-                first_pending,
-                media_id=pending_media_id,
+                last_idx,
+                media_id=files[last_idx]["media_id"],
                 reason_code="cleanup_unconfirmed",
                 switched=True,
             )
-            completed = first_pending + 1
+            completed = last_idx + 1
         else:
             summary["reason_code"] = "interrupted"
             completed = first_pending

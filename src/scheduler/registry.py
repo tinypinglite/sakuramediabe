@@ -47,6 +47,7 @@ from src.service.playback import (
 )
 from src.service.system import activity_cleanup_service
 from src.service.system.plugin_test_service import PluginTestService
+from src.service.system.task_queue_service import register_lane_resolver
 from src.service.transfers.downloads import auto_download_service, sync_service
 
 # ---------------------------------------------------------------------------
@@ -75,7 +76,57 @@ LANE_CONCURRENCY: dict[str, int] = {
 def _run_library_import(reporter, params: dict[str, Any]) -> dict:
     from src.service.transfers.imports import task_service as import_task_service
 
-    return import_task_service.execute(reporter, params)
+    result = import_task_service.execute(reporter, params)
+    if isinstance(result, dict) and (
+        int(result.get("imported_count") or 0) > 0
+        or result.get("media_id") is not None
+    ):
+        from src.service.system.job_service import trigger_pipeline_job
+
+        trigger_pipeline_job(
+            JOB_REGISTRY_BY_KEY.get(
+                media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY
+            )
+        )
+    return result
+
+
+def _run_download_task_sync(_reporter, _params: dict[str, Any]) -> dict[str, object]:
+    result = sync_service.sync_all_clients()
+    if int(result.get("completed_count") or 0) > 0:
+        from src.service.system.job_service import trigger_pipeline_job
+
+        trigger_pipeline_job(JOB_REGISTRY_BY_KEY.get("download_task_auto_import"))
+    return result
+
+
+def _run_media_thumbnail_generation(
+    reporter, _params: dict[str, Any]
+) -> dict[str, Any]:
+    result = media_thumbnail_service.generate_pending_thumbnails(reporter=reporter)
+    if isinstance(result, dict) and (
+        int(result.get("generated_thumbnails") or 0) > 0
+        or int(result.get("adopted_thumbnails") or 0) > 0
+    ):
+        from src.service.system.job_service import trigger_pipeline_job
+
+        trigger_pipeline_job(JOB_REGISTRY_BY_KEY.get("image_search_index"))
+    return result
+
+
+def _should_record_download_task_sync(result: Any) -> bool:
+    return isinstance(result, dict) and (
+        int(result.get("state_changed_count") or 0) > 0
+        or int(result.get("removed_count") or 0) > 0
+        or int(result.get("failed_count") or 0) > 0
+    )
+
+
+def _should_record_download_auto_import(result: Any) -> bool:
+    return isinstance(result, dict) and (
+        int(result.get("queued_count") or 0) > 0
+        or int(result.get("recovered_count") or 0) > 0
+    )
 
 
 def _recover_library_imports() -> dict[str, int]:
@@ -199,7 +250,10 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="sync-download-tasks",
         cli_help="执行一次下载任务状态同步",
         cron_setting="download_task_sync_cron",
-        handler=lambda _reporter, _params: sync_service.sync_all_clients(),
+        handler=_run_download_task_sync,
+        should_enqueue=sync_service.has_syncable_download_tasks,
+        scheduled_mode="lightweight_poll",
+        should_record_run=_should_record_download_task_sync,
     ),
     JobDefinition(
         task_key="download_task_auto_import",
@@ -208,6 +262,9 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="执行一次已完成下载自动导入",
         cron_setting="download_task_auto_import_cron",
         handler=lambda _reporter, _params: sync_service.enqueue_auto_imports(),
+        should_enqueue=sync_service.has_pending_auto_imports,
+        scheduled_mode="lightweight_poll",
+        should_record_run=_should_record_download_auto_import,
     ),
     JobDefinition(
         task_key=media_maintenance_service.MEDIA_FILE_HASH_BACKFILL_TASK_KEY,
@@ -265,9 +322,8 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="generate-media-thumbnails",
         cli_help="执行一次媒体缩略图生成",
         cron_setting="media_thumbnail_cron",
-        handler=lambda reporter, _params: media_thumbnail_service.generate_pending_thumbnails(
-            reporter=reporter,
-        ),
+        handler=_run_media_thumbnail_generation,
+        should_enqueue=media_thumbnail_service.has_pending_thumbnails,
     ),
     JobDefinition(
         task_key=media_maintenance_service.MEDIA_THUMBNAIL_PACK_BACKFILL_TASK_KEY,
@@ -309,6 +365,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
             progress_callback=reporter.progress_callback,
             reset=params.get("reset") is True,
         ),
+        should_enqueue=image_search_index_service.has_pending_images,
     ),
     JobDefinition(
         task_key="movie_similarity_recompute",
@@ -316,8 +373,10 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="recompute-movie-similarities",
         cli_help="执行一次影片相似度全量重算",
         cron_setting="movie_similarity_recompute_cron",
-        handler=lambda reporter, _params: recommendation_service.recompute_all(
+        params_schema=recommendation_service.MovieSimilarityRecomputeParams,
+        handler=lambda reporter, params: recommendation_service.recompute_all(
             progress_callback=reporter.progress_callback,
+            force=bool((params or {}).get("force", False)),
         ),
     ),
     JobDefinition(
@@ -490,6 +549,14 @@ def all_task_definitions() -> tuple[JobDefinition, ...]:
 
 def get_task_definition(task_key: str) -> JobDefinition | None:
     return JOB_REGISTRY_BY_KEY.get(task_key) or QUEUE_TASK_REGISTRY.get(task_key)
+
+
+def _resolve_task_lane(task_key: str) -> str:
+    definition = get_task_definition(task_key)
+    return definition.lane if definition is not None else LANE_DEFAULT
+
+
+register_lane_resolver(_resolve_task_lane)
 
 
 def lane_task_keys(lane: str) -> set[str]:

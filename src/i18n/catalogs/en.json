@@ -391,6 +391,7 @@
   "tasks.movie_similarity_recompute.progress.starting": "Starting movie similarity index build",
   "tasks.movie_similarity_recompute.progress.indexed": "Indexed {indexed}/{total}",
   "tasks.movie_similarity_recompute.progress.completed": "Movie similarity index build completed",
+  "tasks.movie_similarity_recompute.progress.skipped": "Catalog unchanged, skipped movie similarity index rebuild",
   "tasks.image_search_index.progress.resetting": "Stage 1/2 · Resetting old index · Clearing image search index",
   "tasks.image_search_index.progress.reset_completed": "Stage 1/2 · Resetting old index · Done · {thumbnails} thumbnails · {plot_images} plot images · {cover_images} cover images",
   "tasks.image_search_index.progress.counting_pending": "Stage {stage}/{stages} · Building image search index · Counting pending images",

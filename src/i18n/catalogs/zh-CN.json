@@ -159,6 +159,7 @@
   "tasks.movie_similarity_recompute.progress.starting": "开始构建影片相似度索引",
   "tasks.movie_similarity_recompute.progress.indexed": "已索引 {indexed}/{total}",
   "tasks.movie_similarity_recompute.progress.completed": "影片相似度索引构建完成",
+  "tasks.movie_similarity_recompute.progress.skipped": "片库未变化，跳过影片相似度索引重建",
   "tasks.image_search_index.progress.resetting": "阶段 1/2 · 重置旧索引 · 正在清空图像搜索索引",
   "tasks.image_search_index.progress.reset_completed": "阶段 1/2 · 重置旧索引 · 已完成 · 缩略图 {thumbnails} 张 · 剧情图 {plot_images} 张 · 封面图 {cover_images} 张",
   "tasks.image_search_index.progress.counting_pending": "阶段 {stage}/{stages} · 构建图像搜索索引 · 正在统计待处理图片",

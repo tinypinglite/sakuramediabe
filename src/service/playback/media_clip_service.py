@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
-from shutil import move
 from tempfile import TemporaryDirectory
 
 from loguru import logger
@@ -249,13 +249,21 @@ def create_clip(
         )
 
         relative_path = _clip_relative_path(movie_number, clip.id)
-        target_path = media_clip_root_path() / relative_path
+        clip_root = media_clip_root_path()
+        target_path = clip_root / relative_path
         try:
-            with TemporaryDirectory(prefix=f"media-clip-{media.id}-") as workspace_name:
+            try:
+                media_handle = media_handle_for(media)
+                storage = MEDIA_PROVIDER_REGISTRY.storage_for(media_handle.library)
+            except ProviderUnavailableError as exc:
+                raise ApiError(503, "provider_not_installed", "媒体提供方未安装") from exc
+            except ProviderOperationError as exc:
+                raise provider_error(exc, include_details=False) from exc
+            temp_root = clip_root / ".tmp"
+            temp_root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=f"media-clip-{media.id}-", dir=temp_root) as workspace_name:
                 workspace = Path(workspace_name)
                 try:
-                    media_handle = media_handle_for(media)
-                    storage = MEDIA_PROVIDER_REGISTRY.storage_for(media_handle.library)
                     artifact = storage.create_clip(
                         media=media_handle,
                         start_offset_seconds=start,
@@ -276,7 +284,7 @@ def create_clip(
                     raise RuntimeError("clip_output_empty")
                 probe = media_metadata_probe_service.probe_file(source_path)
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                move(str(source_path), str(target_path))
+                os.replace(source_path, target_path)
             clip.file_path = relative_path
             clip.file_size_bytes = file_size
             clip.duration_seconds = probe.duration_seconds or (end - start)

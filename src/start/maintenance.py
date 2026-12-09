@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import shutil
+
 from loguru import logger
 
+from src.common import media_clip_root_path
+from src.common.media_paths import media_thumbnail_temp_root
 from src.model import SchemaMigration
 from src.start.migrations.runner import (
     DROP_IMAGE_DERIVED_SIZES_MIGRATION_NAME,
@@ -36,6 +40,9 @@ _DROP_COLUMN_COMPACTIONS = (
 )
 
 
+_STALE_TEMP_PREFIXES = ("media-clip-", "media-thumbnails-")
+
+
 def run_startup_maintenance(database) -> None:
     """迁移/建表之后的维护入口；单步失败只告警，不阻断服务启动。"""
     for step in (ensure_autovacuum_settings, compact_dropped_column_tables):
@@ -43,6 +50,31 @@ def run_startup_maintenance(database) -> None:
             step(database)
         except Exception as exc:
             logger.warning("Startup maintenance step {} failed: {}", step.__name__, exc)
+
+
+def cleanup_stale_temp_workspaces(_database=None) -> int:
+    """清理异常退出遗留在 .tmp 下的缩略图与剪辑工作目录。"""
+    removed = 0
+    candidate_roots = {
+        media_clip_root_path() / ".tmp",
+        media_thumbnail_temp_root(),
+    }
+    for temp_root in candidate_roots:
+        if not temp_root.is_dir():
+            continue
+        for entry in temp_root.iterdir():
+            if not entry.is_dir() or not entry.name.startswith(_STALE_TEMP_PREFIXES):
+                continue
+            try:
+                shutil.rmtree(entry)
+                removed += 1
+            except OSError as exc:
+                logger.warning(
+                    "Remove stale temp workspace failed path={} detail={}", entry, exc
+                )
+    if removed:
+        logger.info("Cleaned stale temp workspaces count={}", removed)
+    return removed
 
 
 def ensure_autovacuum_settings(database) -> None:

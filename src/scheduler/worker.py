@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 
 from loguru import logger
 
@@ -26,11 +27,12 @@ from src.scheduler.registry import (
     non_default_lane_task_keys,
     recover_business_states,
 )
-from src.service.system import task_queue_service
+from src.service.system import job_service, task_queue_service
 from src.service.system.activity import task_execution, task_runs
 from src.service.system.task_queue_service import DEFAULT_LEASE_SECONDS
 
-CLAIM_POLL_INTERVAL_SECONDS = 1.0
+# 进程内新任务通过 LaneWakeup 毫秒级即时唤醒；此处 15s 仅作为跨进程 CLI 插队兜底。
+CLAIM_POLL_INTERVAL_SECONDS = 15.0
 
 
 class TaskWorker:
@@ -82,6 +84,7 @@ class TaskWorker:
 
     def stop(self) -> None:
         self._stop.set()
+        task_queue_service.wake_all_lanes()
 
     # ------------------------------------------------------------------ claim
 
@@ -90,7 +93,9 @@ class TaskWorker:
         # default 道排除专属道任务；专属道只领取本道任务。
         include_task_keys = None if lane == LANE_DEFAULT else lane_task_keys(lane)
         exclude_task_keys = non_default_lane_task_keys() if lane == LANE_DEFAULT else None
+        lane_wakeup = task_queue_service.get_lane_wakeup(lane)
         while not self._stop.is_set():
+            wakeup_version = lane_wakeup.snapshot()
             try:
                 task_run = task_queue_service.claim_next(
                     lease_seconds=self._lease_seconds,
@@ -99,10 +104,14 @@ class TaskWorker:
                 )
             except Exception:
                 logger.exception("Task worker claim failed")
-                self._stop.wait(self._poll_interval * 5)
+                self._stop.wait(min(self._poll_interval, 5.0))
                 continue
             if task_run is None:
-                self._stop.wait(self._poll_interval)
+                lane_wakeup.wait_for_change(
+                    wakeup_version,
+                    timeout=self._poll_interval,
+                    stop_event=self._stop,
+                )
                 continue
             self._execute(task_run)
 
@@ -125,13 +134,19 @@ class TaskWorker:
             return
         with self._lock:
             self._in_flight[task_run.id] = task_run.task_key
+        poll_lock = (
+            job_service.get_lightweight_poll_lock(definition.task_key)
+            if definition.scheduled_mode == "lightweight_poll"
+            else nullcontext()
+        )
         try:
-            task_execution.run_task(
-                func=func,
-                task_run_id=task_run.id,
-                log_task_name=definition.log_name,
-                notify_result=definition.notify_result,
-            )
+            with poll_lock:
+                task_execution.run_task(
+                    func=func,
+                    task_run_id=task_run.id,
+                    log_task_name=definition.log_name,
+                    notify_result=definition.notify_result,
+                )
         except Exception:
             # run_task 内部已把异常写入 task_run；这里只记 worker 层日志。
             logger.exception(

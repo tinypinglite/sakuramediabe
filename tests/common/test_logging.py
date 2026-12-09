@@ -132,3 +132,22 @@ def test_log_rotator_shifts_appends_ignores_sigterm_and_exports(tmp_path, monkey
     finally:
         archive.stream.close()
     assert "rotated-entry-5-" in exported
+
+
+def test_get_task_logger_tags_stderr_without_creating_per_task_log_file(
+    tmp_path, monkeypatch, capsys
+):
+    log_dir = tmp_path / "task-logs"
+    monkeypatch.setattr("src.common.logging.settings.scheduler.log_dir", str(log_dir))
+    app_logging.configure_logging()
+    try:
+        capsys.readouterr()
+        app_logging.get_task_logger("download-task-sync").info("task-tag-marker")
+        stderr = capsys.readouterr().err
+        matched = [line for line in stderr.splitlines() if "task-tag-marker" in line]
+        assert len(matched) == 1
+        assert "[task=download-task-sync]" in matched[0]
+        assert log_export_service._LOG_TIMESTAMP_PATTERN.match(matched[0])
+        assert not (log_dir / "download-task-sync.log").exists()
+    finally:
+        app_logging.configure_logging()

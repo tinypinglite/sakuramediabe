@@ -1055,3 +1055,33 @@ def test_movie_cover_image_search_index_status_migration_is_idempotent(clean_db)
     assert "cover_image_search_index_status" in columns
     indexes = {index.name for index in clean_db.get_indexes("movie")}
     assert "movie_cover_image_search_index_status_id" in indexes
+
+
+def test_write_amplification_indexes_migration_creates_partial_indexes_and_drops_stats_updated_at(
+    clean_db,
+):
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+    clean_db.execute_sql(
+        "CREATE INDEX IF NOT EXISTS movie_stats_updated_at ON movie (stats_updated_at)"
+    )
+
+    migration = _load_migration_module(
+        "20261210_01_optimize_write_amplification_indexes"
+    )
+    migration.migrate(clean_db)
+    migration.migrate(clean_db)
+
+    movie_indexes = {index.name: index.sql for index in clean_db.get_indexes("movie")}
+    assert "movie_stats_updated_at" not in movie_indexes
+    assert "WHERE" in (movie_indexes["movie_cover_image_search_index_status_id"] or "")
+
+    thumb_indexes = {
+        index.name: index.sql for index in clean_db.get_indexes("media_thumbnail")
+    }
+    assert "WHERE" in (thumb_indexes["mediathumbnail_image_search_index_status_id"] or "")
+
+    plot_indexes = {
+        index.name: index.sql for index in clean_db.get_indexes("movie_plot_image")
+    }
+    assert "WHERE" in (plot_indexes["movieplotimage_image_search_index_status_id"] or "")

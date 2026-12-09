@@ -1,6 +1,5 @@
 import logging
 import sys
-from pathlib import Path
 
 from loguru import logger
 
@@ -8,8 +7,6 @@ from src.config.config import settings
 
 _LOGURU_STDERR_SINK_ID: int | None = None
 _DEFAULT_LOGURU_SINK_REMOVED = False
-_TASK_SINKS: dict[tuple[str, str], int] = {}
-_TASK_LEVELS: dict[tuple[str, str], str] = {}
 _STDLIB_LOG_FORMAT = (
     "%(asctime)s | %(levelname)s | %(name)s:%(funcName)s:%(lineno)d - %(message)s"
 )
@@ -44,12 +41,14 @@ def get_logging_level_name() -> str:
     return normalized_level
 
 
-def _resolve_log_dir() -> Path:
-    path = Path(settings.scheduler.log_dir).expanduser()
-    if not path.is_absolute():
-        path = (Path.cwd() / path).resolve()
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _format_loguru_record(record: dict) -> str:
+    task_tag = " [task={extra[task]}]" if record["extra"].get("task") else ""
+    return (
+        "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
+        "<level>{level: <8}</level> | "
+        "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan>"
+        f"{task_tag} - <level>{{message}}</level>\n{{exception}}"
+    )
 
 
 def configure_logging() -> None:
@@ -92,32 +91,14 @@ def configure_logging() -> None:
 
     # diagnose=False：关闭 loguru 的“诊断模式”回溯，避免异常回溯里把途经栈帧的
     # 局部变量（如客户端凭据等）明文打进日志。
-    _LOGURU_STDERR_SINK_ID = logger.add(sys.stderr, level=level_name, diagnose=False)
+    _LOGURU_STDERR_SINK_ID = logger.add(
+        sys.stderr,
+        level=level_name,
+        format=_format_loguru_record,
+        diagnose=False,
+    )
 
 
 def get_task_logger(task_name: str):
-    log_dir = _resolve_log_dir()
-
-    sink_key = (str(log_dir), task_name)
-    level_name = get_logging_level_name()
-    if sink_key in _TASK_SINKS and _TASK_LEVELS.get(sink_key) != level_name:
-        logger.remove(_TASK_SINKS[sink_key])
-        del _TASK_SINKS[sink_key]
-        del _TASK_LEVELS[sink_key]
-
-    if sink_key not in _TASK_SINKS:
-        log_path = log_dir / f"{task_name}.log"
-        _TASK_SINKS[sink_key] = logger.add(
-            log_path,
-            level=level_name,
-            rotation="100 MB",
-            retention=3,
-            compression="gz",
-            filter=lambda record: record.get("extra", {}).get("task") == task_name,
-            enqueue=False,
-            # 关闭诊断回溯：定时任务里的客户端凭据等敏感局部变量
-            # 不允许因 logger.exception 被写入按任务分割的日志文件。
-            diagnose=False,
-        )
-        _TASK_LEVELS[sink_key] = level_name
+    """返回携带 task 标签的统一 logger；不再按任务单独落盘，统一经 stderr 汇入 app.log。"""
     return logger.bind(task=task_name)

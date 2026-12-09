@@ -268,3 +268,22 @@ def test_media_tag_retag_skips_video_and_manually_managed_media(test_db):
         .where(MediaMediaTag.media == media.id)
         .tuples()
     ) == {(manual_tag.id,)}
+
+
+def test_attach_matching_tags_replace_skips_writes_when_unchanged(test_db, monkeypatch):
+    movie = Movie.create(movie_number="RETAG-NOOP-001", title="noop")
+    library = MediaLibrary.create(name="lib-noop", provider_key="demo", provider_config={})
+    media = Media.create(movie=movie, library=library, file_name="RETAG-NOOP-001-4K.mp4")
+    tag = MediaTag.create(name="4K", include_terms=["4K"], exclude_terms=[], enabled=True)
+    rules = media_tag_service.load_active_rules()
+
+    first = media_tag_service.attach_matching_tags(media, rules, replace=True)
+    assert first == {tag.id}
+
+    def forbid_write(*_args, **_kwargs):
+        raise AssertionError("标签集合未变化时不应执行写库操作")
+
+    monkeypatch.setattr(MediaMediaTag, "delete", forbid_write)
+    monkeypatch.setattr(MediaMediaTag, "insert_many", forbid_write)
+    second = media_tag_service.attach_matching_tags(media, rules, replace=True)
+    assert second == {tag.id}

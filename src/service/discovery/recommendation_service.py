@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from collections import defaultdict
@@ -9,6 +10,7 @@ from collections.abc import Iterator, Sequence
 
 from loguru import logger
 from peewee import fn
+from pydantic import BaseModel, ConfigDict
 
 from src.common.errors import ApiError
 from src.config.optional_services import movie_similarity_enabled
@@ -33,6 +35,12 @@ SIM_TOP_N = 50
 INDEX_BATCH_SIZE = 1000
 # 每轮取多少部影片的特征；分段读取避免全量结果集常驻内存，也不需要长事务。
 FEATURE_PAGE_SIZE = 2000
+
+
+class MovieSimilarityRecomputeParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
 
 
 def _load_feature_document_frequencies(link_model, feature_field) -> dict[int, int]:
@@ -159,14 +167,106 @@ def _purge_orphan_collections(store: QdrantMovieSimilarityStore) -> int:
     return purged_count
 
 
+def _compute_catalog_feature_signature() -> tuple[int, str]:
+    """计算非合集影片与演员/标签关系的轻量聚合签名，用于判定是否可跳过全量重建。"""
+    movie_row = (
+        Movie.select(
+            fn.COUNT(Movie.id),
+            fn.COALESCE(fn.MAX(Movie.id), 0),
+            fn.COALESCE(fn.SUM(Movie.id), 0),
+        )
+        .where(Movie.is_collection == False)
+        .tuples()
+        .first()
+        or (0, 0, 0)
+    )
+    actor_row = (
+        MovieActor.select(
+            fn.COUNT(MovieActor.id),
+            fn.COALESCE(fn.MAX(MovieActor.id), 0),
+            fn.COALESCE(fn.SUM(MovieActor.id), 0),
+            fn.COALESCE(fn.SUM(MovieActor.actor), 0),
+        )
+        .join(Movie, on=(MovieActor.movie == Movie.id))
+        .where(Movie.is_collection == False)
+        .tuples()
+        .first()
+        or (0, 0, 0, 0)
+    )
+    tag_row = (
+        MovieTag.select(
+            fn.COUNT(MovieTag.id),
+            fn.COALESCE(fn.MAX(MovieTag.id), 0),
+            fn.COALESCE(fn.SUM(MovieTag.id), 0),
+            fn.COALESCE(fn.SUM(MovieTag.tag), 0),
+        )
+        .join(Movie, on=(MovieTag.movie == Movie.id))
+        .where(Movie.is_collection == False)
+        .tuples()
+        .first()
+        or (0, 0, 0, 0)
+    )
+    payload = (
+        f"m:{int(movie_row[0])}:{int(movie_row[1])}:{int(movie_row[2])}|"
+        f"a:{int(actor_row[0])}:{int(actor_row[1])}:{int(actor_row[2])}:{int(actor_row[3])}|"
+        f"t:{int(tag_row[0])}:{int(tag_row[1])}:{int(tag_row[2])}:{int(tag_row[3])}"
+    )
+    signature = hashlib.sha1(payload.encode("ascii")).hexdigest()[:12]
+    return int(movie_row[0] or 0), signature
+
+
+def _extract_collection_signature(
+    collection_name: str | None, prefix: str
+) -> str | None:
+    if not collection_name or not collection_name.startswith(prefix):
+        return None
+    suffix = collection_name[len(prefix) :]
+    signature, sep, tail = suffix.partition("_")
+    if not sep or len(signature) != 12 or not tail.isdigit():
+        return None
+    return signature
+
+
 def recompute_all(
     *,
     progress_callback=None,
     store: QdrantMovieSimilarityStore | None = None,
-) -> dict[str, int]:
-    """流式重建完整索引，成功后原子切换查询 alias。"""
+    force: bool = False,
+) -> dict[str, int | str]:
+    """流式重建完整索引，成功后原子切换查询 alias；片库特征未变化时默认跳过。"""
     resolved_store = store or get_qdrant_movie_similarity_store()
-    total_movies = int(Movie.select().where(Movie.is_collection == False).count())
+    total_movies, catalog_signature = _compute_catalog_feature_signature()
+    active_collection = resolved_store.get_alias_target()
+    if (
+        not force
+        and _extract_collection_signature(
+            active_collection, resolved_store.COLLECTION_PREFIX
+        )
+        == catalog_signature
+    ):
+        logger.info(
+            "Movie similarity recompute skipped: catalog unchanged total_movies={} signature={}",
+            total_movies,
+            catalog_signature,
+        )
+        skipped_stats: dict[str, int | str] = {
+            "status": "skipped",
+            "reason": "catalog_unchanged",
+            "total_movies": total_movies,
+            "indexed_movies": 0,
+            "actor_features": 0,
+            "tag_features": 0,
+        }
+        emit_progress(
+            progress_callback,
+            current=total_movies,
+            total=total_movies,
+            text_key="tasks.movie_similarity_recompute.progress.skipped",
+            summary_patch=skipped_stats,
+            force=True,
+        )
+        return skipped_stats
+
     logger.info("Movie similarity recompute started total_movies={}", total_movies)
     actor_df = _load_feature_document_frequencies(MovieActor, MovieActor.actor)
     tag_df = _load_feature_document_frequencies(MovieTag, MovieTag.tag)
@@ -185,7 +285,9 @@ def recompute_all(
     )
 
     _purge_orphan_collections(resolved_store)
-    collection_name = f"{resolved_store.COLLECTION_PREFIX}{time.time_ns()}"
+    collection_name = (
+        f"{resolved_store.COLLECTION_PREFIX}{catalog_signature}_{time.time_ns()}"
+    )
     resolved_store.create_collection(collection_name)
     batch: list[tuple[int, list[int], list[float]]] = []
 

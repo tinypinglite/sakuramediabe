@@ -709,3 +709,27 @@ def test_post_cleanup_progress_error_preserves_completed_items(move, monkeypatch
         "transferred",
         "transferred",
     ]
+
+
+def test_recover_interrupted_transfers_advances_across_throttled_switched_items(move):
+    second = add_following_media(move)
+    third = add_following_media(move)
+    run = enqueue(move, [move.media.id, second.id, third.id])
+    # 模拟第 1、2 项已切到目标库，但进度节流尚未把两者状态落盘前进程异常中止。
+    Media.update(library=move.target_lib.id).where(
+        Media.id.in_([move.media.id, second.id])
+    ).execute()
+    BackgroundTaskRun.update(state="failed").where(BackgroundTaskRun.id == run.id).execute()
+
+    result = Service.recover_interrupted_transfers()
+    assert result == {"interrupted_runs": 1}
+
+    persisted = BackgroundTaskRun.get_by_id(run.id).result_summary
+    assert persisted["transferred_count"] == 1
+    assert persisted["cleanup_incomplete_count"] == 1
+    assert persisted["unexecuted_media_ids"] == [third.id]
+    assert [item["status"] for item in persisted["files"]] == [
+        "transferred",
+        "cleanup_incomplete",
+        "unexecuted",
+    ]
