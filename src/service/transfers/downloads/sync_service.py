@@ -26,6 +26,9 @@ from src.service.transfers.imports import task_service as import_task_service
 # 连续缺席超过确认窗（同步每分钟一轮，5 分钟即连续 5 轮）才允许删除。
 REMOTE_MISS_CONFIRM_SECONDS = 5 * 60
 UNSEEN_TASK_GRACE_SECONDS = 15 * 60
+# 活跃任务的 remote_seen_at 刷新节流间隔：远小于 5 分钟确认窗（仍留足 ≥3 分钟缺席余量），
+# 避免无变化的活跃任务每分钟都触发写盘。
+REMOTE_SEEN_REFRESH_INTERVAL_SECONDS = 2 * 60
 # 任务超过该时长仍未完成（远端仍报 queued / downloading）即判为失败。每次同步都
 # 按 created_at 重新判定，远端状态无法把它覆盖回去；72 小时给慢速种子留足时间。
 TASK_TIMEOUT_SECONDS = 72 * 60 * 60
@@ -33,16 +36,22 @@ _SYNCABLE_STATES = ("queued", "downloading")
 
 
 def _mark_remote_seen(client_id: int, remote_ids: set[str], *, seen_at) -> None:
-    """批量刷新本轮快照中出现的任务的 remote_seen_at。
+    """批量刷新本轮快照中活跃任务的 remote_seen_at。
 
-    不走实例 save（避免逐任务写放大），也不触碰 updated_at——后者保留
-    "最近一次字段变化"语义，remote_seen_at 才承担"最近一次远端可见"。
+    只更新仍参与幽灵任务对账的 queued / downloading 行，不触碰已终态行，
+    并按节流窗跳过刚刷新过的行；同时不触碰 updated_at，保留"最近一次字段变化"语义。
     """
     if not remote_ids:
         return
+    refresh_cutoff = seen_at - timedelta(seconds=REMOTE_SEEN_REFRESH_INTERVAL_SECONDS)
     DownloadTask.update(remote_seen_at=seen_at).where(
         (DownloadTask.client == client_id)
+        & DownloadTask.state.in_(_SYNCABLE_STATES)
         & DownloadTask.remote_id.in_(tuple(sorted(remote_ids)))
+        & (
+            DownloadTask.remote_seen_at.is_null(True)
+            | (DownloadTask.remote_seen_at <= refresh_cutoff)
+        )
     ).execute()
 
 
@@ -107,15 +116,22 @@ def sync_client(client_id: int, *, provider_factory=None) -> DownloadClientSyncR
 
     synced_at = utc_now_for_db()
     timeout_cutoff = synced_at - timedelta(seconds=TASK_TIMEOUT_SECONDS)
+    validated_tasks = [validate_remote_download_task(item) for item in remote_tasks]
+    remote_ids: set[str] = {item.remote_id for item in validated_tasks}
+    existing_by_remote_id = (
+        {
+            task.remote_id: task
+            for task in DownloadTask.select().where(
+                (DownloadTask.client == client)
+                & DownloadTask.remote_id.in_(tuple(sorted(remote_ids)))
+            )
+        }
+        if remote_ids
+        else {}
+    )
     updated_count = unchanged_count = 0
-    remote_ids: set[str] = set()
-    for remote_task in remote_tasks:
-        remote_task = validate_remote_download_task(remote_task)
-        remote_ids.add(remote_task.remote_id)
-        task = DownloadTask.get_or_none(
-            (DownloadTask.client == client)
-            & (DownloadTask.remote_id == remote_task.remote_id)
-        )
+    for remote_task in validated_tasks:
+        task = existing_by_remote_id.get(remote_task.remote_id)
         if task is None:
             # 只跟踪宿主提交并已登记的任务，不把下载器里的外部任务带入自动导入链路。
             unchanged_count += 1
@@ -147,6 +163,9 @@ def sync_client(client_id: int, *, provider_factory=None) -> DownloadClientSyncR
                 setattr(task, field.name, value)
                 changed.append(field)
         if changed:
+            if state in _SYNCABLE_STATES:
+                task.remote_seen_at = synced_at
+                changed.append(DownloadTask.remote_seen_at)
             task.save(only=changed)
             updated_count += 1
         else:

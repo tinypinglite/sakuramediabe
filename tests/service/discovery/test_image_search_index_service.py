@@ -739,3 +739,44 @@ def test_index_pipeline_reads_packed_thumbnails_opening_zip_once(
         == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_SUCCESS
         for t in thumbnails
     )
+
+
+def test_pending_image_count_avoids_joining_image_table_and_excludes_non_jav_thumbnails(
+    test_db, monkeypatch, tmp_path
+):
+    from src.model import VideoItem
+
+    _prepare_images(tmp_path, thumbnail_count=2, plot_count=3, cover_count=1)
+    library = MediaLibrary.select().first()
+    # 非 JAV 媒体即便残留 PENDING 缩略图也不计入图搜待索引数。
+    non_jav_media = Media.create(
+        video_item=VideoItem.create(title="non-jav"),
+        library=library,
+        file_name="non-jav.mp4",
+    )
+    MediaThumbnail.create(
+        media=non_jav_media,
+        image=Image.create(origin="videos/thumb-0.jpg"),
+        offset=0,
+        image_search_index_status=MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+    )
+    # 已完成的剧情图与无封面的影片不计入。
+    movie = Movie.create(movie_number="NOCOV-001", title="no cover")
+    MoviePlotImage.create(
+        movie=movie,
+        image=Image.create(origin="movies/plot-done.jpg"),
+        image_search_index_status=MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS,
+    )
+
+    executed_sql: list[str] = []
+    real_execute_sql = test_db.execute_sql
+
+    def spy_execute_sql(sql, *args, **kwargs):
+        executed_sql.append(str(sql))
+        return real_execute_sql(sql, *args, **kwargs)
+
+    monkeypatch.setattr(test_db, "execute_sql", spy_execute_sql)
+
+    assert image_search_index_service._pending_image_count() == 6
+    assert len(executed_sql) == 3
+    assert all('"image"' not in sql.lower() for sql in executed_sql)

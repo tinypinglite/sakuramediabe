@@ -357,3 +357,30 @@ def test_claim_next_with_empty_include_task_keys_claims_nothing(test_db):
     )
 
     assert task_queue_service.claim_next(include_task_keys=set()) is None
+
+
+def test_enqueue_prechecks_mutex_without_attempting_conflicting_insert(test_db, monkeypatch):
+    from src.service.system.activity import task_runs
+
+    first = task_queue_service.enqueue(task_key="download_task_sync", trigger_type="scheduled")
+    assert first is not None
+
+    create_called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal create_called
+        create_called = True
+        raise AssertionError("should not attempt INSERT when mutex already exists")
+
+    monkeypatch.setattr(task_runs, "create_task_run", fail_if_called)
+
+    assert (
+        task_queue_service.enqueue(task_key="download_task_sync", trigger_type="scheduled")
+        is None
+    )
+    with pytest.raises(TaskQueueConflictError) as exc_info:
+        task_queue_service.enqueue(
+            task_key="download_task_sync", trigger_type="manual", conflict="raise"
+        )
+    assert exc_info.value.blocking_task_run_id == first.id
+    assert create_called is False

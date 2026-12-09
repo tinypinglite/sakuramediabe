@@ -37,6 +37,7 @@ from src.service.transfers.downloads import (
 from src.service.transfers.downloads.common import validate_remote_download_task
 from src.service.transfers.downloads.sync_service import (
     REMOTE_MISS_CONFIRM_SECONDS,
+    REMOTE_SEEN_REFRESH_INTERVAL_SECONDS,
     TASK_TIMEOUT_SECONDS,
 )
 from src.service.transfers.imports import import_service
@@ -435,3 +436,69 @@ def test_download_sync_skips_clients_without_active_tasks(test_db):
     )
     assert queried == [active.id] and result["total_clients"] == 1
     assert idle.id not in queried and completed.id not in queried
+
+
+def test_download_sync_skips_remote_seen_updates_for_terminal_and_recent_active_tasks(
+    test_db, monkeypatch
+):
+    _, client = _make_library_and_client()
+    base_now = datetime(2026, 12, 9, 10, 0, 0)
+    old_seen = base_now - timedelta(hours=1)
+    recent_seen = base_now - timedelta(seconds=REMOTE_SEEN_REFRESH_INTERVAL_SECONDS - 30)
+    stale_seen = base_now - timedelta(seconds=REMOTE_SEEN_REFRESH_INTERVAL_SECONDS + 10)
+
+    completed = _task(
+        client,
+        "done-task",
+        state="completed",
+        progress=1.0,
+        completed_source_ref={"id": "done"},
+        remote_seen_at=old_seen,
+    )
+    failed = _task(client, "failed-task", state="failed", progress=0.2, remote_seen_at=old_seen)
+    recent_active = _task(
+        client, "recent-active", state="downloading", progress=0.5, remote_seen_at=recent_seen
+    )
+    stale_active = _task(
+        client, "stale-active", state="downloading", progress=0.5, remote_seen_at=stale_seen
+    )
+    changed_active = _task(
+        client, "changed-active", state="downloading", progress=0.3, remote_seen_at=recent_seen
+    )
+
+    monkeypatch.setattr(sync_service, "utc_now_for_db", lambda: base_now)
+
+    executed_sql: list[str] = []
+    real_execute_sql = test_db.execute_sql
+
+    def spy_execute_sql(sql, *args, **kwargs):
+        executed_sql.append(str(sql))
+        return real_execute_sql(sql, *args, **kwargs)
+
+    monkeypatch.setattr(test_db, "execute_sql", spy_execute_sql)
+
+    result = _sync(
+        client.id,
+        (
+            _remote("done-task", state="completed", progress=1.0, completed_source_ref={"id": "done"}),
+            _remote("failed-task", state="failed", progress=0.2),
+            _remote("recent-active", state="downloading", progress=0.5),
+            _remote("stale-active", state="downloading", progress=0.5),
+            _remote("changed-active", state="downloading", progress=0.6),
+        ),
+    )
+    sync_sql = list(executed_sql)
+
+    assert (result.scanned_count, result.updated_count, result.unchanged_count) == (5, 1, 4)
+    # 终态任务绝不刷新 remote_seen_at。
+    assert DownloadTask.get_by_id(completed.id).remote_seen_at == old_seen
+    assert DownloadTask.get_by_id(failed.id).remote_seen_at == old_seen
+    # 节流窗内且无字段变化的活跃任务跳过写盘；超过节流窗或本轮发生字段更新的活跃任务刷新。
+    assert DownloadTask.get_by_id(recent_active.id).remote_seen_at == recent_seen
+    assert DownloadTask.get_by_id(stale_active.id).remote_seen_at == base_now
+    assert DownloadTask.get_by_id(changed_active.id).remote_seen_at == base_now
+    # 批量加载已有任务，不再逐条 SELECT download_task。
+    select_download_task_queries = [
+        sql for sql in sync_sql if sql.lstrip().upper().startswith("SELECT") and '"download_task"' in sql
+    ]
+    assert len(select_download_task_queries) == 1

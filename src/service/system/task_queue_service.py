@@ -66,6 +66,17 @@ def enqueue(
     if conflict not in ("skip", "raise"):
         raise ValueError(f"unsupported_conflict_policy: {conflict}")
     mutex_key = build_mutex_key(task_key)
+    # 先按唯一索引做只读预检，避免定时任务重叠触发时反复制造 UniqueViolation 回滚与 PG 报错日志；
+    # 并发竞态仍由下方唯一约束兜底。
+    blocking = task_runs.find_task_run_by_mutex_key(mutex_key)
+    if blocking is not None:
+        if conflict == "skip":
+            return None
+        raise TaskQueueConflictError(
+            task_key,
+            blocking.id,
+            blocking_task_run=blocking,
+        )
     try:
         return task_runs.create_task_run(
             task_key=task_key,

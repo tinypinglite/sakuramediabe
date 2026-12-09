@@ -217,11 +217,36 @@ def _pending_cover_image_query():
 
 
 def _pending_image_count() -> int:
-    return int(
-        _pending_thumbnail_query().count()
-        + _pending_plot_image_query().count()
-        + _pending_cover_image_query().count()
+    # 仅统计待索引条数时避免 JOIN 千万行级 image 表：外键 NOT NULL + CASCADE 保证关联行存在，
+    # 单表（缩略图仅连小表 media 过滤非 JAV）即可走索引计数，防止大表 Hash Join 溢写临时文件。
+    pending_thumbnails = (
+        MediaThumbnail.select()
+        .join(Media)
+        .where(
+            MediaThumbnail.image_search_index_status
+            == MediaThumbnail.IMAGE_SEARCH_INDEX_STATUS_PENDING,
+            Media.movie.is_null(False),
+        )
+        .count()
     )
+    pending_plot_images = (
+        MoviePlotImage.select()
+        .where(
+            MoviePlotImage.image_search_index_status
+            == MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_PENDING
+        )
+        .count()
+    )
+    pending_cover_images = (
+        Movie.select()
+        .where(
+            Movie.cover_image.is_null(False),
+            Movie.cover_image_search_index_status
+            == Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING,
+        )
+        .count()
+    )
+    return int(pending_thumbnails + pending_plot_images + pending_cover_images)
 
 
 def _normalize_image_payload(payload: bytes) -> bytes:
