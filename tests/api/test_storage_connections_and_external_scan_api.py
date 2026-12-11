@@ -460,6 +460,55 @@ def test_video_external_scan_reconcile_relink_folder_browse_and_readonly_delete(
     assert VideoItem.select().count() == 0
 
 
+def test_jav_external_scan_subscribes_existing_movie_and_clears_blacklist(
+    client, auth_headers, monkeypatch
+):
+    client.headers.update(auth_headers)
+    Movie.create(movie_number="MIDE-777", title="已屏蔽影片", is_blacklisted=True)
+    state = {
+        "entries_by_root": {
+            "r1": [
+                ExternalScanEntry(
+                    source_ref={"rel": "MIDE-777.mp4"},
+                    relative_path="MIDE-777.mp4",
+                    name="MIDE-777.mp4",
+                    kind="video",
+                    size_bytes=400_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="jav-bl",
+                ),
+            ]
+        },
+        "sidecar_bytes": {},
+        "delete_media_calls": 0,
+    }
+    _register_fake_bundle(monkeypatch, state)
+    conn_id = client.post(
+        "/storage-connections",
+        json={"name": "黑名单连接", "provider_key": "fakeext", "connection_config": {"token": "u3:s"}},
+    ).json()["id"]
+    lib_id = client.post(
+        "/media-libraries",
+        json={
+            "name": "黑名单JAV库",
+            "connection_id": conn_id,
+            "library_mode": "external_scan",
+            "content_kind": "jav",
+            "library_config": {
+                "scan_roots": [{"root_key": "r1", "root_ref": {"key": "r1"}, "display_path": "/jav"}]
+            },
+            "scan_settings": {"fallback_online_scrape": False},
+        },
+    ).json()["id"]
+
+    stats = external_scan_service.scan_library(lib_id)
+
+    assert stats["added"] == 1
+    movie = Movie.get(Movie.movie_number == "MIDE-777")
+    assert movie.is_subscribed is True
+    assert movie.is_blacklisted is False
+
+
 def test_jav_external_scan_nfo_unmatched_pool_and_zero_repeat_scrape(
     client, auth_headers, tmp_path, monkeypatch
 ):
@@ -555,6 +604,7 @@ def test_jav_external_scan_nfo_unmatched_pool_and_zero_repeat_scrape(
     assert stats1["unmatched_added"] == 2
     assert Movie.select().count() == 1
     assert Movie.get(Movie.movie_number == "SONE-100").title == "带NFO的影片"
+    assert Movie.get(Movie.movie_number == "SONE-100").is_subscribed is True
 
     # 未匹配媒体绝不进入全量缩略图队列！
     pending_counts = media_thumbnail_service.count_media_states()

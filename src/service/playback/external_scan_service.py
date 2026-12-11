@@ -624,6 +624,22 @@ def _resolve_jav_movie_for_entry(
         return None, candidate_number, nfo_fp, "metadata_fetch_failed", str(exc)
 
 
+def _subscribe_scanned_movie(movie: Movie) -> None:
+    """扫描入库的影片自动订阅，并解除黑名单；失败不影响扫描结果。"""
+    if movie.is_subscribed and not movie.is_blacklisted:
+        return
+    try:
+        from src.service.catalog import movie_subscription_service
+
+        movie_subscription_service.set_subscription(movie.movie_number, True)
+    except Exception as exc:
+        logger.warning(
+            "External scan subscription failed movie_number={} detail={}",
+            movie.movie_number,
+            exc,
+        )
+
+
 def _save_scan_summary(
     library: MediaLibrary, stats: dict[str, Any], *, update_scan_time: bool
 ) -> None:
@@ -1213,6 +1229,7 @@ def scan_library(
                                 media_tag_service.attach_matching_tags(
                                     media, tag_rules
                                 )
+                            _subscribe_scanned_movie(movie)
                             _compute_local_file_hash_if_fast(
                                 library=library, storage=storage, media=media
                             )
@@ -1311,6 +1328,7 @@ def scan_library(
                             )
                             media.save()
                             media_tag_service.attach_matching_tags(media, tag_rules)
+                        _subscribe_scanned_movie(movie)
                         if supports_sidecars and scan_cfg.get(
                             "import_sidecar_subtitles", True
                         ):
