@@ -859,7 +859,7 @@ def supports_download_quota(provider: object) -> TypeGuard[DownloadQuotaProvider
 
 
 def is_v21_connection_bundle(bundle: object) -> bool:
-    """判断 bundle 是否实现了 Host API 19 连接拆层协议。"""
+    """判断 bundle 是否实现了 Host API 20 连接拆层协议。"""
     return callable(getattr(bundle, "prepare_connection", None)) and hasattr(
         bundle, "connection_config_fields"
     )

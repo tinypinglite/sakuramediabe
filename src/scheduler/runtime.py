@@ -42,6 +42,9 @@ from src.service.system.language_service import task_language_scope
 
 BOOTSTRAP_ERROR_RETRY_SECONDS = 5
 BOOTSTRAP_ERROR_MAX_RETRIES = 3
+R18DEV_PLUGIN_ID = "sakuramedia_r18dev_metadata"
+R18DEV_DATASET_SYNC_TASK_KEY = "sakuramedia_r18dev_metadata_sync_dataset"
+R18DEV_DATASET_FILENAME = "r18dev.sqlite3"
 
 
 def _schedule_bootstrap_job(
@@ -147,6 +150,37 @@ def _bootstrap_movie_similarity_index(scheduler: BaseScheduler) -> None:
     )
 
 
+def _has_r18dev_dataset(db_path: Path) -> bool:
+    try:
+        return db_path.is_file() and db_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _bootstrap_r18dev_dataset_sync(scheduler: BaseScheduler) -> None:
+    """启用 R18.dev 插件且本地数据集缺失时，启动后自动安排一次同步。"""
+    try:
+        if R18DEV_DATASET_SYNC_TASK_KEY not in JOB_REGISTRY_BY_KEY:
+            return
+        db_path = (
+            Path(settings.plugins.root_dir).expanduser()
+            / R18DEV_PLUGIN_ID
+            / "data"
+            / R18DEV_DATASET_FILENAME
+        )
+        if _has_r18dev_dataset(db_path):
+            return
+        logger.info("首次部署检测：R18.dev 本地数据集缺失，安排一次启动同步 path={}", db_path)
+        _schedule_bootstrap_job(
+            scheduler,
+            R18DEV_DATASET_SYNC_TASK_KEY,
+            job_id="bootstrap_r18dev_dataset_sync",
+            should_enqueue=lambda: not _has_r18dev_dataset(db_path),
+        )
+    except Exception:
+        logger.exception("Skip bootstrap r18dev dataset sync due to unexpected error")
+
+
 def _build_scheduler_with_crons(
     scheduler_cls: type[BaseScheduler] = BlockingScheduler,
 ) -> tuple[BaseScheduler, list[str]]:
@@ -210,6 +244,7 @@ def prepare_scheduler_runtime(
     scheduler, cron_parts = _build_scheduler_with_crons(scheduler_cls=scheduler_cls)
     _bootstrap_gfriends_filetree_refresh(scheduler)
     _bootstrap_movie_similarity_index(scheduler)
+    _bootstrap_r18dev_dataset_sync(scheduler)
     try:
         cleanup_stale_temp_workspaces()
     except Exception as exc:

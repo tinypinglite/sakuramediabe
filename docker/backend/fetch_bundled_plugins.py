@@ -36,7 +36,7 @@ GITHUB_API_ROOT = "https://api.github.com"
 MARKET_REPO = "tinypinglite/sakuramedia-plugin-market"
 MARKET_INDEX_URL = "https://tinypinglite.github.io/sakuramedia-plugin-market/index.json"
 MIN_SUPPORTED_HOST_API_VERSION = 18
-SUPPORTED_HOST_API_VERSION = 19
+SUPPORTED_HOST_API_VERSION = 20
 HTTP_TIMEOUT_SECONDS = 60.0
 # index.latest.version 是纯版本号；市场仓的 Release tag 是 <plugin_id>-v<version>。
 _TAG_PATTERN = re.compile(r"^v(?P<version>[0-9][0-9A-Za-z.+-]*)$")
@@ -89,7 +89,12 @@ class ResolvedPlugin:
 # market release targets a supported Host API version.
 BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
     # 元数据源的顺序即首次启动的默认调用顺序：
-    # JavBus → JavLibrary → DMM / FANZA → AVMOO → JAV321 → FC2 → FC2CMADB → FC2DB → BestJavPorn。
+    # R18.dev → JavBus → JavLibrary → DMM / FANZA → AVMOO → JAV321 → FC2 → FC2CMADB → FC2DB。
+    BundledPluginSpec(
+        "sakuramedia_r18dev_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
     BundledPluginSpec(
         "sakuramedia_javbus_metadata",
         release_repo="tinypinglite/sakuramedia-open-plugins",
@@ -127,11 +132,6 @@ BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
     ),
     BundledPluginSpec(
         "sakuramedia_fc2db_metadata",
-        release_repo="tinypinglite/sakuramedia-open-plugins",
-        prefixed_tags=True,
-    ),
-    BundledPluginSpec(
-        "sakuramedia_bestjavporn_metadata",
         release_repo="tinypinglite/sakuramedia-open-plugins",
         prefixed_tags=True,
     ),

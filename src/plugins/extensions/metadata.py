@@ -19,7 +19,7 @@ from src.plugins.contracts import PluginExtension
 
 METADATA_SOURCE_EXTENSION_KEY = "catalog.metadata_source"
 METADATA_SOURCE_HOST_API_VERSION = 18
-METADATA_SOURCE_V2_HOST_API_VERSION = 19
+METADATA_SOURCE_V2_HOST_API_VERSION = 20
 
 MetadataField = Literal[
     "title",
@@ -356,7 +356,7 @@ class PluginMetadataSource(BaseModel):
     """按番号交付影片元数据，支持番号路由、字段能力声明、两阶段抓取与演员影片列表。
 
     - 旧协议（Host API 18）：仅提供 ``fetch_movie``；
-    - 新协议（Host API 19）：提供 ``fetch_metadata`` + ``download_image``，可与 ``fetch_movie`` 共存。
+    - 新协议（Host API 20）：提供 ``fetch_metadata`` + ``download_image``，可与 ``fetch_movie`` 共存。
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")

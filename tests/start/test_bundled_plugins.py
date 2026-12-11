@@ -162,6 +162,7 @@ def _plugin_zip(plugin_id: str, version: str) -> bytes:
 
 def test_bundled_plugin_order_and_minimal_set():
     assert [spec.plugin_id for spec in _FETCH_MODULE.BUNDLED_PLUGINS] == [
+        "sakuramedia_r18dev_metadata",
         "sakuramedia_javbus_metadata",
         "sakuramedia_javlibrary_metadata",
         "sakuramedia_dmm_metadata",
@@ -170,7 +171,6 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_fc2_metadata",
         "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_fc2db_metadata",
-        "sakuramedia_bestjavporn_metadata",
         "sakuramedia_local_provider",
         "sakuramedia_javdb_ranking",
         "sakuramedia_more_rank_movies",
@@ -182,6 +182,7 @@ def test_bundled_plugin_order_and_minimal_set():
         and spec.uses_prefixed_tags
     }
     assert open_plugin_ids == {
+        "sakuramedia_r18dev_metadata",
         "sakuramedia_javbus_metadata",
         "sakuramedia_javlibrary_metadata",
         "sakuramedia_dmm_metadata",
@@ -190,7 +191,6 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_fc2_metadata",
         "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_fc2db_metadata",
-        "sakuramedia_bestjavporn_metadata",
         "sakuramedia_local_provider",
     }
 
@@ -567,3 +567,100 @@ def test_javlibrary_upgrade_does_not_touch_bindings(tmp_path, isolated_settings)
     assert saved == []
     assert current.plugins.stats_source is None
     assert current.plugins.review_source is None
+
+
+class _R18DevFakeManager(_FakePluginManager):
+    def __init__(self, root_dir, *, installed_versions=None, on_install=None):
+        super().__init__(root_dir, installed_versions=installed_versions)
+        self._on_install = on_install
+
+    def install_zip(self, archive_path, *, sha256, enable):
+        self.install_calls.append((archive_path, sha256, enable))
+        if self._on_install is not None:
+            self._on_install("sakuramedia_r18dev_metadata")
+        return {"plugin_id": "sakuramedia_r18dev_metadata"}
+
+
+def _r18dev_bundle(tmp_path: Path) -> Path:
+    bundle_dir = tmp_path / "bundled"
+    bundle_dir.mkdir()
+    payload = b"r18dev archive"
+    (bundle_dir / "sakuramedia_r18dev_metadata-0.1.0.zip").write_bytes(payload)
+    entry = {
+        "plugin_id": "sakuramedia_r18dev_metadata",
+        "filename": "sakuramedia_r18dev_metadata-0.1.0.zip",
+        "version": "0.1.0",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    (bundle_dir / "official-plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": [entry]}), encoding="utf-8"
+    )
+    return bundle_dir
+
+
+def test_first_r18dev_install_promotes_to_front_of_enabled_sources(
+    tmp_path, isolated_settings
+):
+    current, _saved = isolated_settings
+    current.plugins.enabled = [
+        "sakuramedia_javbus_metadata",
+        "sakuramedia_dmm_metadata",
+    ]
+    manager = _R18DevFakeManager(
+        tmp_path / "plugins",
+        on_install=lambda plugin_id: current.plugins.enabled.append(plugin_id),
+    )
+
+    result = install_bundled_plugins(_r18dev_bundle(tmp_path), manager=manager)
+
+    assert result.installed == ("sakuramedia_r18dev_metadata",)
+    assert current.plugins.enabled == [
+        "sakuramedia_r18dev_metadata",
+        "sakuramedia_javbus_metadata",
+        "sakuramedia_dmm_metadata",
+    ]
+
+
+def test_first_r18dev_install_skips_write_when_already_first(
+    tmp_path, isolated_settings
+):
+    current, saved = isolated_settings
+    current.plugins.enabled = [
+        "sakuramedia_r18dev_metadata",
+        "sakuramedia_javbus_metadata",
+    ]
+
+    result = install_bundled_plugins(
+        _r18dev_bundle(tmp_path),
+        manager=_R18DevFakeManager(tmp_path / "plugins"),
+    )
+
+    assert result.installed == ("sakuramedia_r18dev_metadata",)
+    assert saved == []
+    assert current.plugins.enabled == [
+        "sakuramedia_r18dev_metadata",
+        "sakuramedia_javbus_metadata",
+    ]
+
+
+def test_r18dev_upgrade_keeps_existing_enabled_order(tmp_path, isolated_settings):
+    current, saved = isolated_settings
+    current.plugins.enabled = [
+        "sakuramedia_javbus_metadata",
+        "sakuramedia_r18dev_metadata",
+    ]
+    plugin_root = tmp_path / "plugins"
+    (plugin_root / "sakuramedia_r18dev_metadata").mkdir(parents=True)
+    manager = _R18DevFakeManager(
+        plugin_root,
+        installed_versions={"sakuramedia_r18dev_metadata": "0.0.9"},
+    )
+
+    result = install_bundled_plugins(_r18dev_bundle(tmp_path), manager=manager)
+
+    assert result.upgraded == ("sakuramedia_r18dev_metadata",)
+    assert saved == []
+    assert current.plugins.enabled == [
+        "sakuramedia_javbus_metadata",
+        "sakuramedia_r18dev_metadata",
+    ]

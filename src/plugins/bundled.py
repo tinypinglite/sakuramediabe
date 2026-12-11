@@ -6,6 +6,7 @@
 - 缺失时安装并启用；已安装时仅在镜像内版本更高时升级，保留 ``data/`` 与原有启停状态；
 - 同版本或已安装版本更高时跳过，不降级、不覆盖用户本地更新的代码；
 - 失败不阻断启动：单个插件失败只落盘记录，容器继续启动；
+- 首次安装内置 R18.dev 时，将其置顶到 ``plugins.enabled`` 首位作为默认首选元数据源（升级/重启不改动用户顺序）；
 - 首次安装内置 JavLibrary 时，把尚未绑定的互动数/评论来源默认绑定到它（已有绑定不覆盖）；
 - 索引本身缺失/损坏属于镜像产物问题，由调用方决定如何提示。
 """
@@ -28,6 +29,7 @@ from src.plugins.manifest import PLUGIN_ID_PATTERN
 BUNDLED_INDEX_NAME = "official-plugins.json"
 BUNDLED_FAILURES_FILENAME = "bundled-plugin-failures.json"
 DEFAULT_BUNDLE_DIR = Path("/app/bundled-plugins")
+DEFAULT_PRIMARY_METADATA_SOURCE = "sakuramedia_r18dev_metadata"
 DEFAULT_STATS_REVIEW_SOURCE = "sakuramedia_javlibrary_metadata"
 _SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -184,6 +186,23 @@ def _upgrade_entry(
         )
 
 
+def _promote_default_primary_metadata_source() -> None:
+    """首次装上内置 R18.dev 时置顶为默认首选元数据源；升级与重启不改动用户顺序。"""
+    enabled = settings.plugins.enabled
+    if enabled and enabled[0] == DEFAULT_PRIMARY_METADATA_SOURCE:
+        return
+    current = Settings.model_validate(settings.model_dump())
+    current.plugins.enabled = [
+        DEFAULT_PRIMARY_METADATA_SOURCE,
+        *(
+            plugin_id
+            for plugin_id in current.plugins.enabled
+            if plugin_id != DEFAULT_PRIMARY_METADATA_SOURCE
+        ),
+    ]
+    update_settings(current)
+
+
 def _bind_default_stats_review_sources() -> None:
     """互动数/评论是单来源能力：首次装上内置 JavLibrary 时，空着的绑定默认指向它。"""
     if settings.plugins.stats_source and settings.plugins.review_source:
@@ -249,6 +268,11 @@ def install_bundled_plugins(
             continue
         upgraded.append(entry.plugin_id)
 
+    if DEFAULT_PRIMARY_METADATA_SOURCE in installed:
+        try:
+            _promote_default_primary_metadata_source()
+        except Exception as exc:  # 置顶失败不能阻断容器启动，用户可在元数据源页手动调整顺序
+            failures[f"{DEFAULT_PRIMARY_METADATA_SOURCE}:priority"] = str(exc)
     if DEFAULT_STATS_REVIEW_SOURCE in installed:
         try:
             _bind_default_stats_review_sources()
@@ -268,6 +292,7 @@ __all__ = [
     "BUNDLED_FAILURES_FILENAME",
     "BUNDLED_INDEX_NAME",
     "DEFAULT_BUNDLE_DIR",
+    "DEFAULT_PRIMARY_METADATA_SOURCE",
     "DEFAULT_STATS_REVIEW_SOURCE",
     "BundledInstallResult",
     "BundledPluginEntry",

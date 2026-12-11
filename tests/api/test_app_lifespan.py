@@ -52,6 +52,10 @@ def _run_lifespan_with_embedded_scheduler(monkeypatch, *, enabled: bool):
         "src.scheduler.runtime._bootstrap_movie_similarity_index",
         lambda scheduler: None,
     )
+    monkeypatch.setattr(
+        "src.scheduler.runtime._bootstrap_r18dev_dataset_sync",
+        lambda scheduler: None,
+    )
 
     with TestClient(create_app()):
         pass

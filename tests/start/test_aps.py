@@ -16,8 +16,12 @@ from src.scheduler.registry import (
     non_default_lane_task_keys,
 )
 from src.scheduler.runtime import (
+    R18DEV_DATASET_FILENAME,
+    R18DEV_DATASET_SYNC_TASK_KEY,
+    R18DEV_PLUGIN_ID,
     _bootstrap_gfriends_filetree_refresh,
     _bootstrap_movie_similarity_index,
+    _bootstrap_r18dev_dataset_sync,
     _schedule_bootstrap_job,
     build_scheduler,
 )
@@ -360,6 +364,86 @@ def test_gfriends_bootstrap_explicit_params_preserve_force_false_and_cron_null_h
     assert calls == [False, True]
     assert BackgroundTaskRun.get_by_id(scheduled.id).state == "completed"
     assert BackgroundTaskRun.get_by_id(scheduled.id).mutex_key is None
+
+
+def test_r18dev_bootstrap_enqueues_startup_sync_when_dataset_missing(
+    test_db, monkeypatch, tmp_path
+):
+    calls: list[dict] = []
+    job_def = JobDefinition(
+        task_key=R18DEV_DATASET_SYNC_TASK_KEY,
+        log_name="r18dev-dataset-sync",
+        cli_name="sync-r18dev-dataset",
+        cli_help="检查并同步 R18.dev 离线元数据集",
+        default_cron="30 13 * * *",
+        handler=lambda _reporter, params: calls.append(params) or {"status": "updated"},
+        plugin_id=R18DEV_PLUGIN_ID,
+    )
+    monkeypatch.setattr("src.scheduler.runtime.ensure_database_ready", lambda: None)
+    monkeypatch.setattr(
+        "src.scheduler.runtime.settings.plugins.root_dir", str(tmp_path)
+    )
+    monkeypatch.setitem(JOB_REGISTRY_BY_KEY, R18DEV_DATASET_SYNC_TASK_KEY, job_def)
+
+    scheduler = build_scheduler()
+    _bootstrap_r18dev_dataset_sync(scheduler)
+
+    bootstrap_job = scheduler.get_job("bootstrap_r18dev_dataset_sync")
+    assert bootstrap_job is not None
+    bootstrap_job.func()
+    bootstrap_job.func()
+
+    queued_runs = list(
+        BackgroundTaskRun.select().where(
+            BackgroundTaskRun.task_key == R18DEV_DATASET_SYNC_TASK_KEY
+        )
+    )
+    assert len(queued_runs) == 1
+    assert queued_runs[0].trigger_type == "startup"
+    assert queued_runs[0].state == "pending"
+    assert queued_runs[0].task_name == "检查并同步 R18.dev 离线元数据集"
+
+    TaskWorker()._execute(task_queue_service.claim_next())
+    assert calls == [{}]
+    stored = BackgroundTaskRun.get_by_id(queued_runs[0].id)
+    assert stored.state == "completed"
+    assert stored.mutex_key is None
+
+
+def test_r18dev_bootstrap_skips_when_dataset_exists_or_plugin_unloaded(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        "src.scheduler.runtime.settings.plugins.root_dir", str(tmp_path)
+    )
+    monkeypatch.delitem(
+        JOB_REGISTRY_BY_KEY, R18DEV_DATASET_SYNC_TASK_KEY, raising=False
+    )
+
+    scheduler_unloaded = build_scheduler()
+    _bootstrap_r18dev_dataset_sync(scheduler_unloaded)
+    assert scheduler_unloaded.get_job("bootstrap_r18dev_dataset_sync") is None
+
+    db_path = tmp_path / R18DEV_PLUGIN_ID / "data" / R18DEV_DATASET_FILENAME
+    db_path.parent.mkdir(parents=True)
+    db_path.write_bytes(b"sqlite")
+    monkeypatch.setitem(
+        JOB_REGISTRY_BY_KEY,
+        R18DEV_DATASET_SYNC_TASK_KEY,
+        JobDefinition(
+            task_key=R18DEV_DATASET_SYNC_TASK_KEY,
+            log_name="r18dev-dataset-sync",
+            cli_name="sync-r18dev-dataset",
+            cli_help="检查并同步 R18.dev 离线元数据集",
+            default_cron="30 13 * * *",
+            handler=lambda _reporter, _params: {"status": "up_to_date"},
+            plugin_id=R18DEV_PLUGIN_ID,
+        ),
+    )
+
+    scheduler_ready = build_scheduler()
+    _bootstrap_r18dev_dataset_sync(scheduler_ready)
+    assert scheduler_ready.get_job("bootstrap_r18dev_dataset_sync") is None
 
 
 # ---------------------------------------------------------------------------
