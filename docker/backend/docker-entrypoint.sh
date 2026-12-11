@@ -79,38 +79,38 @@ bootstrap_data_dirs() {
 wait_for_database() {
     echo "Waiting for database to become ready..."
     # 显式等待 PostgreSQL 可连接：宿主机重启时容器间无启动顺序保证，避免应用先于数据库就绪导致迁移失败。
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" wait-db --timeout 120" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands wait-db --timeout 120" "${APP_USER}"
 }
 
 run_database_migrations() {
     echo "Running database migrations..."
     # 迁移必须以应用用户执行，保持运行期文件与日志权限一致。
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" migrate" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands migrate" "${APP_USER}"
 }
 
 bootstrap_default_data() {
     echo "Bootstrapping default account and system playlists..."
     # 默认数据初始化保持幂等，首装补齐账号/系统播放列表，老库重复执行会自动跳过。
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" initdb" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands initdb" "${APP_USER}"
 }
 
 install_bundled_plugins() {
     echo "Installing bundled official plugins..."
     # 镜像内置插件按版本同步：缺失时安装，镜像版本更高时升级；保留 data/ 与启停状态，不降级。
     # 单个插件失败只落盘记录，命令本身保持成功，不让内置插件阻断容器启动。
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" plugins install-bundled" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands plugins install-bundled" "${APP_USER}"
 }
 
 sync_plugin_dependencies() {
     echo "Syncing plugin dependencies..."
     # 必须在服务进程启动前串行执行：API 与调度器在同一个进程导入插件。
     # 单个插件失败由命令落盘并由加载器隔离，命令本身保持成功以便服务继续启动。
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" plugins sync-dependencies" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands plugins sync-dependencies" "${APP_USER}"
 }
 
 validate_plugin_installation() {
     echo "Validating plugin installation..."
-    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" \"${APP_ROOT}/cli.py\" plugins validate-installation" "${APP_USER}"
+    su -s /bin/bash -c "cd \"${APP_ROOT}\" && PYTHONPATH=\"${APP_ROOT}\" \"${PYTHON_BIN}\" -m src.start.commands plugins validate-installation" "${APP_USER}"
 }
 
 request_stop() {
@@ -144,7 +144,7 @@ start_server() {
         --reuid="${PUID:-1000}" \
         --regid="${PGID:-1000}" \
         --clear-groups \
-        "${PYTHON_BIN}" "${APP_ROOT}/cli.py" serve \
+        "${PYTHON_BIN}" -m src.start.commands serve \
         --host 0.0.0.0 \
         --port 8000 \
         --timeout-graceful-shutdown "${GRACEFUL_SHUTDOWN_TIMEOUT}" \

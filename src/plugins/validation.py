@@ -21,8 +21,7 @@ from pathlib import Path
 from src.config.config import Plugins
 from src.plugins.loader import PluginLoadError, check_plugin_dir
 
-# Nuitka 编译后的模块没有 runpy 需要的 code object，不能再用 ``python -m``；
-# 用 ``-c`` 显式调用入口，参数与 stdin 协议保持不变。
+# 直接通过 ``-c`` 显式调用入口，避免受包运行方式影响；参数与 stdin 协议保持不变。
 _CHILD_CODE = "from src.plugins.validation import main; raise SystemExit(main())"
 
 

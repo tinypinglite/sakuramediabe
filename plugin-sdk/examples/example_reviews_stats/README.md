@@ -15,7 +15,7 @@
 docker run --rm \
   -v "$PWD:/work/example_reviews_stats" \
   tinyping/sakuramediabe:v0.15.7 \
-  python /app/cli.py plugins check /work/example_reviews_stats
+  python -m src.start.commands plugins check /work/example_reviews_stats
 ```
 
 期望输出：`插件 example_reviews_stats 校验通过`。

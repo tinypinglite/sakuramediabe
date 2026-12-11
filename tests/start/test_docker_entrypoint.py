@@ -81,8 +81,8 @@ def _build_fake_bin(
         "#!/usr/bin/env bash\n"
         'printf \'su:%s\\n\' "$*" >> "$LOG_PATH"\n'
         'case "$*" in\n'
-        '  *\'cli.py" wait-db\'*) [ "${FAIL_WAIT_DB:-0}" = "1" ] && exit 1 ;;\n'
-        '  *\'cli.py" migrate\'*) [ "${FAIL_MIGRATE:-0}" = "1" ] && exit 1 ;;\n'
+        '  *"-m src.start.commands wait-db"*) [ "${FAIL_WAIT_DB:-0}" = "1" ] && exit 1 ;;\n'
+        '  *"-m src.start.commands migrate"*) [ "${FAIL_MIGRATE:-0}" = "1" ] && exit 1 ;;\n'
         "esac\n"
         "exit 0\n",
     )
@@ -164,25 +164,25 @@ def test_docker_entrypoint_runs_migrations_and_pipes_logs_to_app_log(tmp_path):
     assert [
         step
         for step in (
-            'cli.py" wait-db',
-            'cli.py" migrate',
-            'cli.py" initdb',
-            'cli.py" plugins install-bundled',
-            'cli.py" plugins sync-dependencies',
-            'cli.py" plugins validate-installation',
+            "-m src.start.commands wait-db",
+            "-m src.start.commands migrate",
+            "-m src.start.commands initdb",
+            "-m src.start.commands plugins install-bundled",
+            "-m src.start.commands plugins sync-dependencies",
+            "-m src.start.commands plugins validate-installation",
         )
         if any(step in line for line in su_lines)
     ]
     assert len(su_lines) == 6
-    assert 'cli.py" wait-db' in su_lines[0]
-    assert 'cli.py" migrate' in su_lines[1]
-    assert 'cli.py" initdb' in su_lines[2]
-    assert 'cli.py" plugins install-bundled' in su_lines[3]
-    assert 'cli.py" plugins sync-dependencies' in su_lines[4]
-    assert 'cli.py" plugins validate-installation' in su_lines[5]
+    assert "-m src.start.commands wait-db" in su_lines[0]
+    assert "-m src.start.commands migrate" in su_lines[1]
+    assert "-m src.start.commands initdb" in su_lines[2]
+    assert "-m src.start.commands plugins install-bundled" in su_lines[3]
+    assert "-m src.start.commands plugins sync-dependencies" in su_lines[4]
+    assert "-m src.start.commands plugins validate-installation" in su_lines[5]
     app_root = tmp_path / "app"
     assert (
-        f"setpriv:--reuid=1000 --regid=1000 --clear-groups python {app_root}/cli.py serve "
+        f"setpriv:--reuid=1000 --regid=1000 --clear-groups python -m src.start.commands serve "
         "--host 0.0.0.0 --port 8000 "
         "--timeout-graceful-shutdown 5 "
         f"--log-config {app_root}/src/api/uvicorn_config.json"

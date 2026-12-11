@@ -1,4 +1,4 @@
-"""独立调度器 CLI 入口（``cli.py aps``）。"""
+"""独立调度器 CLI 入口（``python -m src.start.commands aps``）。"""
 
 from __future__ import annotations
 

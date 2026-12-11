@@ -86,28 +86,6 @@ def _create_legacy_task_tables(database) -> None:
     )
 
 
-def test_migration_manifest_is_used_when_versions_dir_is_unavailable(
-    monkeypatch, tmp_path
-):
-    # Nuitka 编译产物没有 versions/*.py，只依赖构建期生成的 versions.json。
-    other_migration = "20260823_01_unify_movie_collection_owner"
-    manifest = tmp_path / "versions.json"
-    manifest.write_text(
-        json.dumps([other_migration, CONSOLIDATED_MIGRATION_NAME]),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        "src.start.migrations.runner.VERSIONS_MANIFEST", manifest
-    )
-
-    modules = _list_migration_modules()
-
-    assert [module.name for module in modules] == [
-        CONSOLIDATED_MIGRATION_NAME,
-        other_migration,
-    ]
-
-
 def test_download_selection_policy_migration_seeds_legacy_rules_idempotently(
     clean_db,
 ):

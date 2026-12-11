@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -11,8 +10,6 @@ from peewee import Database
 from src.model import SchemaMigration
 
 VERSIONS_DIR = Path(__file__).resolve().parent / "versions"
-# Nuitka 编译后没有 versions/*.py 文件；构建期生成模块名清单，运行时按清单导入。
-VERSIONS_MANIFEST = Path(__file__).resolve().parent / "versions.json"
 
 CONSOLIDATED_MIGRATION_NAME = "20260821_01_consolidate_task_runtime"
 DROP_MOVIE_EXTRA_MIGRATION_NAME = "20260925_01_drop_movie_extra"
@@ -39,14 +36,7 @@ class MigrationRunSummary:
 
 
 def _migration_names() -> list[str]:
-    """返回迁移模块名；源码开发扫描目录，编译产物读取构建期清单。"""
-    if VERSIONS_MANIFEST.is_file():
-        names = json.loads(VERSIONS_MANIFEST.read_text(encoding="utf-8"))
-        if not isinstance(names, list) or not all(
-            isinstance(name, str) and name for name in names
-        ):
-            raise ValueError("migration_manifest_invalid")
-        return sorted(names)
+    """扫描 versions 目录返回有序迁移模块名。"""
     return sorted(
         path.stem
         for path in VERSIONS_DIR.glob("*.py")

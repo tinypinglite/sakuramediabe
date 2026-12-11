@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
 
-  # Nuitka 需要目标架构的本地编译器，arm64 用原生 runner，不走 QEMU。
+  # log-rotator 与 C 扩展需要目标架构的本地编译器，arm64 用原生 runner，不走 QEMU。
   build:
     needs: validate
     strategy:

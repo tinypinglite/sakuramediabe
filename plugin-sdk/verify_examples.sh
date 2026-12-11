@@ -23,7 +23,7 @@ for example in examples/*/; do
   docker run --rm \
     -v "${work_dir}/${plugin_id}:/work/${plugin_id}" \
     "$IMAGE" \
-    python /app/cli.py plugins check "/work/${plugin_id}"
+    python -m src.start.commands plugins check "/work/${plugin_id}"
 done
 
 echo "全部示例校验通过。"

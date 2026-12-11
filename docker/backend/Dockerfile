@@ -4,33 +4,15 @@ WORKDIR /build
 COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# ── Stage 2: Nuitka 编译宿主 ──
-# 只编译 src 包；第三方依赖全部 nofollow，运行时从 site-packages 正常 import。
-FROM builder AS nuitka
+# ── Stage 2: 编译轻量日志轮转器 ──
+# 仅依赖 log_rotator.c，Python 源码改动不会触发重编。
+FROM python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee2590ab702b82250ab2385735a AS log-rotator
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc libc6-dev binutils \
+        gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir nuitka==4.3.5
 WORKDIR /build
-COPY src /build/src
-COPY docker/backend/gen_migration_manifest.py /opt/gen_migration_manifest.py
 COPY docker/backend/log_rotator.c /opt/log_rotator.c
 RUN gcc -O2 -Wall -Wextra -Werror -o /build/log-rotator /opt/log_rotator.c
-RUN python /opt/gen_migration_manifest.py \
-        /build/src/start/migrations/versions \
-        /build/src/start/migrations/versions.json
-ENV PYTHONPATH=/install/lib/python3.10/site-packages
-RUN NOFOLLOW="pydantic pydantic_settings pydantic_core fastapi starlette uvicorn httpx httpcore anyio sniffio loguru typing_extensions av PIL pillow_heif numpy qdrant_client peewee apscheduler toml tomli packaging bcrypt jose cryptography tqdm xmltodict multipart python_multipart psycopg2 opencc psutil certifi bs4 soupsieve portalocker qbittorrentapi libtorrent click" \
-    && FLAGS="" \
-    && for p in $NOFOLLOW; do FLAGS="$FLAGS --nofollow-import-to=$p"; done \
-    && python -m nuitka --mode=package src \
-        $FLAGS \
-        --output-dir=/build/nuitka-out \
-        --remove-output \
-        --assume-yes-for-downloads \
-        --file-reference-choice=runtime \
-        --jobs=2 \
-        --low-memory
 
 # ── Stage 3: 内置官方插件包（仅 CI 发布构建启用）──
 # SAKURAMEDIA_BUNDLED_PLUGINS 默认 0：本地手动 docker build 不下载任何插件，
@@ -118,7 +100,7 @@ RUN find /usr/local/lib/python3.10/site-packages \
 # 说明：wheel 里的 .so 已由上游 strip 过，runtime 也没有 binutils；这里不再做 strip。
 
 COPY docker/backend/docker-entrypoint.sh /docker-entrypoint.sh
-COPY --from=nuitka /build/log-rotator /usr/local/bin/log-rotator
+COPY --from=log-rotator /build/log-rotator /usr/local/bin/log-rotator
 RUN chmod +x /docker-entrypoint.sh /usr/local/bin/log-rotator \
     && groupadd --system app \
     && useradd --create-home --shell /bin/bash --gid app app
@@ -126,14 +108,9 @@ RUN chmod +x /docker-entrypoint.sh /usr/local/bin/log-rotator \
 COPY --from=gfriends /out /app/metadata-data
 # 内置插件包：本地构建为空目录（安装步骤跳过），CI 发布构建为已校验的 ZIP + 索引。
 COPY --from=bundled /bundled /app/bundled-plugins
-# 编译后的宿主包与运行时数据文件；镜像内不再包含 src 的 .py 源码。
-COPY --from=nuitka /build/nuitka-out/src.cpython-310-*.so /app/
-COPY --from=nuitka /build/src/i18n/catalogs/*.json /app/src/i18n/catalogs/
-COPY --from=nuitka /build/src/service/catalog/data/tag_names.csv /app/src/service/catalog/data/tag_names.csv
-COPY --from=nuitka /build/src/api/uvicorn_config.json /app/src/api/uvicorn_config.json
-COPY --from=nuitka /build/src/start/migrations/versions.json /app/src/start/migrations/versions.json
-COPY docker/backend/cli.py /app/cli.py
-RUN chmod -R a+rX /app/src /app/cli.py /app/bundled-plugins
+# 直接打包宿主源码与运行时数据文件。
+COPY src /app/src
+RUN chmod -R a+rX /app/src /app/bundled-plugins
 
 ARG SAKURAMEDIA_BACKEND_VERSION=v0.0.1
 ENV SAKURAMEDIA_BACKEND_VERSION=${SAKURAMEDIA_BACKEND_VERSION}

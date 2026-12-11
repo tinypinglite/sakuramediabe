@@ -14,7 +14,7 @@
 docker run --rm \
   -v "$PWD:/work/example_ranking_source" \
   tinyping/sakuramediabe:v0.15.7 \
-  python /app/cli.py plugins check /work/example_ranking_source
+  python -m src.start.commands plugins check /work/example_ranking_source
 ```
 
 期望输出：`插件 example_ranking_source 校验通过`。

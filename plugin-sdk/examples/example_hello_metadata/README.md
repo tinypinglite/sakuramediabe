@@ -15,7 +15,7 @@
 docker run --rm \
   -v "$PWD:/work/example_hello_metadata" \
   tinyping/sakuramediabe:v0.15.7 \
-  python /app/cli.py plugins check /work/example_hello_metadata
+  python -m src.start.commands plugins check /work/example_hello_metadata
 ```
 
 期望输出：`插件 example_hello_metadata 校验通过`。
