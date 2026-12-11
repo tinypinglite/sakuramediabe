@@ -89,7 +89,7 @@ class ResolvedPlugin:
 # market release targets a supported Host API version.
 BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
     # 元数据源的顺序即首次启动的默认调用顺序：
-    # JavBus → JavLibrary → DMM / FANZA → AVMOO → FC2 → FC2CMADB。
+    # JavBus → JavLibrary → DMM / FANZA → AVMOO → JAV321 → FC2 → FC2CMADB → FC2DB → BestJavPorn。
     BundledPluginSpec(
         "sakuramedia_javbus_metadata",
         release_repo="tinypinglite/sakuramedia-open-plugins",
@@ -111,12 +111,27 @@ BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
         prefixed_tags=True,
     ),
     BundledPluginSpec(
+        "sakuramedia_jav321_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
         "sakuramedia_fc2_metadata",
         release_repo="tinypinglite/sakuramedia-open-plugins",
         prefixed_tags=True,
     ),
     BundledPluginSpec(
         "sakuramedia_fc2cmadb_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_fc2db_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_bestjavporn_metadata",
         release_repo="tinypinglite/sakuramedia-open-plugins",
         prefixed_tags=True,
     ),

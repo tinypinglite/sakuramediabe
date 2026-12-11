@@ -166,8 +166,11 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_javlibrary_metadata",
         "sakuramedia_dmm_metadata",
         "sakuramedia_avmoo_metadata",
+        "sakuramedia_jav321_metadata",
         "sakuramedia_fc2_metadata",
         "sakuramedia_fc2cmadb_metadata",
+        "sakuramedia_fc2db_metadata",
+        "sakuramedia_bestjavporn_metadata",
         "sakuramedia_local_provider",
         "sakuramedia_javdb_ranking",
         "sakuramedia_more_rank_movies",
@@ -183,8 +186,11 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_javlibrary_metadata",
         "sakuramedia_dmm_metadata",
         "sakuramedia_avmoo_metadata",
+        "sakuramedia_jav321_metadata",
         "sakuramedia_fc2_metadata",
         "sakuramedia_fc2cmadb_metadata",
+        "sakuramedia_fc2db_metadata",
+        "sakuramedia_bestjavporn_metadata",
         "sakuramedia_local_provider",
     }
 
