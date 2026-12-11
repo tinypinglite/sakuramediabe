@@ -1,5 +1,5 @@
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 
 from src.api.routers._utils import (
     parse_csv_positive_ints,
@@ -37,6 +37,10 @@ from src.schema.catalog.movies import (
 )
 from src.schema.catalog.subtitles import MovieSubtitleListResource
 from src.schema.common.pagination import PageResponse
+from src.schema.system.movie_translation import (
+    MovieTranslateRequest,
+    MovieTranslateResultResource,
+)
 from src.service.catalog import (
     MovieListFilter,
     movie_metadata_service,
@@ -245,6 +249,24 @@ def create_movie_metadata_import(payload: MovieMetadataImportRequest):
 )
 def refresh_movie_metadata(movie_number: str):
     return movie_metadata_service.refresh_movie_metadata(movie_number)
+
+
+@router.post(
+    "/{movie_number}/translate",
+    response_model=MovieTranslateResultResource,
+)
+def translate_movie_text(
+    movie_number: str,
+    payload: MovieTranslateRequest | None = Body(default=None),
+):
+    from src.service.catalog import movie_translation_service
+
+    parsed = payload or MovieTranslateRequest()
+    return movie_translation_service.translate_single_movie(
+        movie_number,
+        force=parsed.force,
+        backfill_summary=parsed.backfill_summary,
+    )
 
 
 @router.put(

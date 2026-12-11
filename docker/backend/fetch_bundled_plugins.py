@@ -36,7 +36,7 @@ GITHUB_API_ROOT = "https://api.github.com"
 MARKET_REPO = "tinypinglite/sakuramedia-plugin-market"
 MARKET_INDEX_URL = "https://tinypinglite.github.io/sakuramedia-plugin-market/index.json"
 MIN_SUPPORTED_HOST_API_VERSION = 18
-SUPPORTED_HOST_API_VERSION = 21
+SUPPORTED_HOST_API_VERSION = 19
 HTTP_TIMEOUT_SECONDS = 60.0
 # index.latest.version 是纯版本号；市场仓的 Release tag 是 <plugin_id>-v<version>。
 _TAG_PATTERN = re.compile(r"^v(?P<version>[0-9][0-9A-Za-z.+-]*)$")
@@ -95,11 +95,31 @@ BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
         release_repo="tinypinglite/sakuramedia-open-plugins",
         prefixed_tags=True,
     ),
-    BundledPluginSpec("sakuramedia_javlibrary_metadata"),
-    BundledPluginSpec("sakuramedia_dmm_metadata"),
-    BundledPluginSpec("sakuramedia_avmoo_metadata"),
-    BundledPluginSpec("sakuramedia_fc2_metadata"),
-    BundledPluginSpec("sakuramedia_fc2cmadb_metadata"),
+    BundledPluginSpec(
+        "sakuramedia_javlibrary_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_dmm_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_avmoo_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_fc2_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_fc2cmadb_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
     BundledPluginSpec(
         "sakuramedia_local_provider",
         release_repo="tinypinglite/sakuramedia-open-plugins",

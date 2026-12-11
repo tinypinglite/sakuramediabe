@@ -1,7 +1,7 @@
-from src.common.movie_numbers import normalize_movie_number as normalize_movie_number, parse_movie_number_from_text as parse_movie_number_from_text
+from src.common.movie_numbers import MOVIE_NUMBER_KINDS as MOVIE_NUMBER_KINDS, MovieNumberKind as MovieNumberKind, classify_movie_number as classify_movie_number, normalize_movie_number as normalize_movie_number, parse_movie_number_from_text as parse_movie_number_from_text
 from src.plugins.context import PluginContext as PluginContext
 from src.plugins.contracts import HOST_API_VERSION as HOST_API_VERSION, MIN_SUPPORTED_HOST_API_VERSION as MIN_SUPPORTED_HOST_API_VERSION, PluginExtension as PluginExtension, PluginRegistration as PluginRegistration
-from src.plugins.extensions.metadata import METADATA_SOURCE_EXTENSION_KEY as METADATA_SOURCE_EXTENSION_KEY, PluginActorMoviePage as PluginActorMoviePage, PluginActorMovieQuery as PluginActorMovieQuery, PluginActorRef as PluginActorRef, PluginMetadataActor as PluginMetadataActor, PluginMetadataSource as PluginMetadataSource, PluginMovieMetadata as PluginMovieMetadata
+from src.plugins.extensions.metadata import ALL_METADATA_FIELDS as ALL_METADATA_FIELDS, METADATA_FIELD_GROUPS as METADATA_FIELD_GROUPS, METADATA_GROUP_FIELDS as METADATA_GROUP_FIELDS, METADATA_SOURCE_EXTENSION_KEY as METADATA_SOURCE_EXTENSION_KEY, MetadataField as MetadataField, MetadataFieldGroup as MetadataFieldGroup, PluginActorMoviePage as PluginActorMoviePage, PluginActorMovieQuery as PluginActorMovieQuery, PluginActorRef as PluginActorRef, PluginImageRef as PluginImageRef, PluginMetadataActor as PluginMetadataActor, PluginMetadataSource as PluginMetadataSource, PluginMovieMetadata as PluginMovieMetadata, PluginMovieMetadataDraft as PluginMovieMetadataDraft
 from src.plugins.extensions.ranking import PluginRankingBoard as PluginRankingBoard, PluginRankingSource as PluginRankingSource, RANKING_SOURCE_EXTENSION_KEY as RANKING_SOURCE_EXTENSION_KEY
 from src.plugins.extensions.reviews import PluginMovieReview as PluginMovieReview, PluginMovieReviewSource as PluginMovieReviewSource, REVIEWS_EXTENSION_KEY as REVIEWS_EXTENSION_KEY
 from src.plugins.extensions.stats import PluginMovieStatsField as PluginMovieStatsField, PluginMovieStatsSnapshot as PluginMovieStatsSnapshot, PluginMovieStatsSource as PluginMovieStatsSource, STATS_SOURCE_EXTENSION_KEY as STATS_SOURCE_EXTENSION_KEY
@@ -10,15 +10,22 @@ from src.plugins.types import ACTOR_SNAPSHOT_FIELDS as ACTOR_SNAPSHOT_FIELDS, Ac
 
 __all__ = [
     'ACTOR_SNAPSHOT_FIELDS',
+    'ALL_METADATA_FIELDS',
     'HOST_API_VERSION',
+    'METADATA_FIELD_GROUPS',
+    'METADATA_GROUP_FIELDS',
     'METADATA_SOURCE_EXTENSION_KEY',
     'MIN_SUPPORTED_HOST_API_VERSION',
+    'MOVIE_NUMBER_KINDS',
     'MOVIE_SNAPSHOT_FIELDS',
     'RANKING_SOURCE_EXTENSION_KEY',
     'REVIEWS_EXTENSION_KEY',
     'STATS_SOURCE_EXTENSION_KEY',
     'ActorPage',
     'ActorSnapshot',
+    'MetadataField',
+    'MetadataFieldGroup',
+    'MovieNumberKind',
     'MoviePage',
     'MovieQueryFilters',
     'MovieSnapshot',
@@ -34,6 +41,7 @@ __all__ = [
     'PluginDownloadTarget',
     'PluginDownloadTask',
     'PluginExtension',
+    'PluginImageRef',
     'PluginImportBatch',
     'PluginImportStatus',
     'PluginLibrary',
@@ -42,6 +50,7 @@ __all__ = [
     'PluginMetadataActor',
     'PluginMetadataSource',
     'PluginMovieMetadata',
+    'PluginMovieMetadataDraft',
     'PluginMovieReview',
     'PluginMovieReviewSource',
     'PluginMovieStatsField',
@@ -58,6 +67,7 @@ __all__ = [
     'PluginVideoSnapshot',
     'ProviderOperationError',
     'TagSnapshot',
+    'classify_movie_number',
     'normalize_movie_number',
     'parse_movie_number_from_text',
 ]

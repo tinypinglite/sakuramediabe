@@ -180,6 +180,11 @@ def test_bundled_plugin_order_and_minimal_set():
     }
     assert open_plugin_ids == {
         "sakuramedia_javbus_metadata",
+        "sakuramedia_javlibrary_metadata",
+        "sakuramedia_dmm_metadata",
+        "sakuramedia_avmoo_metadata",
+        "sakuramedia_fc2_metadata",
+        "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_local_provider",
     }
 

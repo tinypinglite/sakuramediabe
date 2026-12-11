@@ -36,6 +36,7 @@ from src.model import (
     MediaTag,
     MediaThumbnail,
     MediaThumbnailArchive,
+    MetadataSourceSettings,
     MomentCollection,
     MomentCollectionItem,
     MomentRecommendation,
@@ -45,6 +46,8 @@ from src.model import (
     MovieRating,
     MovieSeries,
     MovieTag,
+    MovieTranslation,
+    MovieTranslationSettings,
     Playlist,
     PlaylistMovie,
     RankingItem,
@@ -77,6 +80,9 @@ ALL_MODELS = [
     MovieTag,
     MoviePlotImage,
     MovieRating,
+    MovieTranslation,
+    MovieTranslationSettings,
+    MetadataSourceSettings,
     RatingDimension,
     Subtitle,
     VideoItem,
@@ -125,6 +131,12 @@ def create_tables():
     fresh_install = "movie" not in database.get_tables()
     # 新版只以当前 Peewee 模型为准，不再尝试修复旧库结构或迁移历史字段。
     database.create_tables(ALL_MODELS, safe=True)
+    from src.service.catalog.metadata_source_settings_service import (
+        seed_default_metadata_source_settings,
+    )
+    from src.service.catalog.movie_translation_settings_service import (
+        seed_default_movie_translation_settings,
+    )
     from src.service.playback.strm_export_settings_service import (
         seed_default_strm_export_settings,
     )
@@ -134,6 +146,8 @@ def create_tables():
 
     seed_default_selection_policy(database, fresh_install=fresh_install)
     seed_default_strm_export_settings(database)
+    seed_default_metadata_source_settings(database)
+    seed_default_movie_translation_settings(database)
     return database
 
 

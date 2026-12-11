@@ -91,6 +91,70 @@ class TestParseMovieNumberFromText:
         assert parse_movie_number_from_text("010116_01.mp4") == "010116_01"
         assert parse_movie_number_from_text("020317-01-10musume-1080p.mp4") == "020317-01"
 
+    def test_platform_digit_prefix_is_stripped(self):
+        # MGS 素人前缀与 DMM/渠道数字前缀统一剥离，对齐 JavDB 规范形态。
+        assert parse_movie_number_from_text("259LUXU-077.mp4") == "LUXU-077"
+        assert parse_movie_number_from_text("[259LUXU-077] xxx") == "LUXU-077"
+        assert parse_movie_number_from_text("345simm_729") == "SIMM-729"
+        assert parse_movie_number_from_text("200GANA-2800") == "GANA-2800"
+        assert parse_movie_number_from_text("300MIUM-100") == "MIUM-100"
+        assert parse_movie_number_from_text("229SCUTE-1014") == "SCUTE-1014"
+        assert parse_movie_number_from_text("001HMNF-063.mp4") == "HMNF-063"
+        assert parse_movie_number_from_text("107SYBI-010.mp4") == "SYBI-010"
+        assert parse_movie_number_from_text("118ABP-821.mp4") == "ABP-821"
+        assert parse_movie_number_from_text("118CHN-037.mp4") == "CHN-037"
+        assert parse_movie_number_from_text("259SM-001") == "SM-001"
+
+    def test_narrow_digit_prefix_allowlist_is_kept(self):
+        # 仅保留少数数字确实属于番号本体的特例系列（TMA 年度 ID、91CM）。
+        assert parse_movie_number_from_text("24ID-062") == "24ID-062"
+        assert parse_movie_number_from_text("30id-007") == "30ID-007"
+        assert parse_movie_number_from_text("14ID-009") == "14ID-009"
+        assert parse_movie_number_from_text("91CM-245") == "91CM-245"
+        assert parse_movie_number_from_text("ID-062") == "ID-062"
+
+    def test_site_date_and_year_prefix_is_stripped(self):
+        # 含 10-12 月日期与年份前缀同样剥离。
+        assert parse_movie_number_from_text("0602meyd-424") == "MEYD-424"
+        assert parse_movie_number_from_text("0602meyd424") == "MEYD-424"
+        assert parse_movie_number_from_text("1015meyd-424") == "MEYD-424"
+        assert parse_movie_number_from_text("1225ssis-001") == "SSIS-001"
+        assert parse_movie_number_from_text("2024ssis-001") == "SSIS-001"
+
+    def test_video_params_do_not_hijack_movie_number(self):
+        # 视频参数与相对路径标签不能反杀排在前面的正牌番号。
+        assert parse_movie_number_from_text("IPX-473_60fps_1080p.mp4") == "IPX-473"
+        assert parse_movie_number_from_text("IPX-473 [60FPS_1080P].mp4") == "IPX-473"
+        assert parse_movie_number_from_text("ABP-821_10bit_265.mp4") == "ABP-821"
+        assert parse_movie_number_from_text("SSIS-001.mp4 60fps_1080p/SSIS-001.mp4") == "SSIS-001"
+
+    def test_legacy_series_rules_require_left_boundary(self):
+        # SM/LAF/MISM 等老系列规则不能从更长的字母串里截尾，同时兼容日期前缀粘连。
+        assert parse_movie_number_from_text("VOSM-051") == "VOSM-051"
+        assert parse_movie_number_from_text("ESM-019") == "ESM-019"
+        assert parse_movie_number_from_text("SOMSM-006") == "SOMSM-006"
+        assert parse_movie_number_from_text("SM-051") == "SM-051"
+        assert parse_movie_number_from_text("0602mkbd-s143.mp4") == "MKBD-S143"
+        assert parse_movie_number_from_text("0602s2mbd-007.mp4") == "S2MBD-007"
+
+    def test_3dsvr_keeps_leading_three(self):
+        assert parse_movie_number_from_text("3DSVR-1846") == "3DSVR-1846"
+        assert parse_movie_number_from_text("3DSVR-0123") == "3DSVR-0123"
+        assert parse_movie_number_from_text("13dsvr01846") == "3DSVR-1846"
+        assert parse_movie_number_from_text("13dsvr00817") == "3DSVR-817"
+        assert parse_movie_number_from_text("4k2.me3dsvr-1846.mp4") == "3DSVR-1846"
+        assert parse_movie_number_from_text("dsvr01846") == "DSVR-1846"
+        assert parse_movie_number_from_text("DSVR00054") == "DSVR-054"
+        assert parse_movie_number_from_text("DSVR0374") == "DSVR-0374"
+        assert parse_movie_number_from_text("DSVR012345") == ""
+        assert parse_movie_number_from_text("SODSVR-0003") == "SODSVR-0003"
+
+    def test_3d_disc_series_keep_written_prefix(self):
+        assert parse_movie_number_from_text("3D-MCB3DBD-25") == "3D-MCB3DBD-25"
+        assert parse_movie_number_from_text("MCB3DBD-25") == "MCB3DBD-25"
+        assert parse_movie_number_from_text("3D-CW3D2DBD-29") == "3D-CW3D2DBD-29"
+        assert parse_movie_number_from_text("SM3D2DBD-06.mp4") == "SM3D2DBD-06"
+
     def test_unparseable_returns_empty(self):
         assert parse_movie_number_from_text("random words") == ""
         assert parse_movie_number_from_text("") == ""

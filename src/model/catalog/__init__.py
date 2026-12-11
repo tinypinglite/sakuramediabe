@@ -1,8 +1,30 @@
 from .actors import Actor
 from .images import Image
+from .metadata_settings import MetadataSourceSettings
 from .movies import Movie, MovieActor, MoviePlotImage, MovieSeries, MovieTag, Subtitle
 from .ratings import MovieRating, RatingDimension
 from .tags import Tag
+from .translation import (
+    BACKFILL_STATUS_EXHAUSTED,
+    BACKFILL_STATUS_FAILED,
+    BACKFILL_STATUS_FOUND,
+    BACKFILL_STATUS_NOT_FOUND,
+    BACKFILL_STATUS_PENDING,
+    BACKFILL_STATUS_SKIPPED,
+    DEFAULT_TRANSLATION_API_TYPE,
+    DEFAULT_TRANSLATION_BASE_URL,
+    DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
+    DEFAULT_TRANSLATION_MODEL,
+    DEFAULT_TRANSLATION_REASONING_EFFORT,
+    DEFAULT_TRANSLATION_TIMEOUT_SECONDS,
+    TRANSLATION_STATUS_EXHAUSTED,
+    TRANSLATION_STATUS_FAILED,
+    TRANSLATION_STATUS_PENDING,
+    TRANSLATION_STATUS_SKIPPED,
+    TRANSLATION_STATUS_TRANSLATED,
+    MovieTranslation,
+    MovieTranslationSettings,
+)
 from .view_history import (
     VIEW_HISTORY_ENTITY_ACTOR,
     VIEW_HISTORY_ENTITY_MOVIE,
@@ -11,17 +33,37 @@ from .view_history import (
 )
 
 __all__ = [
+    "BACKFILL_STATUS_EXHAUSTED",
+    "BACKFILL_STATUS_FAILED",
+    "BACKFILL_STATUS_FOUND",
+    "BACKFILL_STATUS_NOT_FOUND",
+    "BACKFILL_STATUS_PENDING",
+    "BACKFILL_STATUS_SKIPPED",
+    "DEFAULT_TRANSLATION_API_TYPE",
+    "DEFAULT_TRANSLATION_BASE_URL",
+    "DEFAULT_TRANSLATION_MIN_RELEASE_YEAR",
+    "DEFAULT_TRANSLATION_MODEL",
+    "DEFAULT_TRANSLATION_REASONING_EFFORT",
+    "DEFAULT_TRANSLATION_TIMEOUT_SECONDS",
+    "TRANSLATION_STATUS_EXHAUSTED",
+    "TRANSLATION_STATUS_FAILED",
+    "TRANSLATION_STATUS_PENDING",
+    "TRANSLATION_STATUS_SKIPPED",
+    "TRANSLATION_STATUS_TRANSLATED",
     "VIEW_HISTORY_ENTITY_ACTOR",
     "VIEW_HISTORY_ENTITY_MOVIE",
     "VIEW_HISTORY_MAX_ENTRIES",
     "Actor",
     "Image",
+    "MetadataSourceSettings",
     "Movie",
     "MovieActor",
     "MoviePlotImage",
     "MovieRating",
     "MovieSeries",
     "MovieTag",
+    "MovieTranslation",
+    "MovieTranslationSettings",
     "RatingDimension",
     "Subtitle",
     "Tag",

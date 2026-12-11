@@ -462,5 +462,14 @@
   "tasks.download_resource_batch_redownload.title": "Batch redownload to {client_name} ({count})",
   "tasks.download_resource_batch_redownload.progress.running": "Batch redownload · Processed {current}/{total} · Submitted {submitted} · Skipped {skipped} · Failed {failed}",
   "tasks.download_resource_batch_redownload.progress.quota_paused": "Client quota exhausted, paused early · Submitted {submitted} · Remaining {remaining}",
-  "tasks.download_resource_batch_redownload.skip.existing_media": "Skipped because valid media already exists"
+  "tasks.download_resource_batch_redownload.skip.existing_media": "Skipped because valid media already exists",
+  "tasks.movie_summary_backfill.name": "Movie summary backfill",
+  "tasks.movie_summary_backfill.progress.starting": "Movie summary backfill · Scanning movies without summaries",
+  "tasks.movie_summary_backfill.progress.running": "Movie summary backfill · Processed {current}/{total} · Found {found} · Not found {not_found} · Failed {failed}",
+  "tasks.movie_summary_backfill.progress.completed": "Movie summary backfill completed · Total {total} · Found {found} · Not found {not_found} · Failed {failed}",
+  "tasks.movie_translation_sync.name": "Movie title and summary translation",
+  "tasks.movie_translation_sync.progress.disabled": "Movie translation is disabled, skipped scheduled run",
+  "tasks.movie_translation_sync.progress.starting": "Movie title and summary translation · Scanning pending movies",
+  "tasks.movie_translation_sync.progress.running": "Movie title and summary translation · Processed {current}/{total} · Translated fields {translated} · Failed {failed}",
+  "tasks.movie_translation_sync.progress.completed": "Movie title and summary translation completed · Total {total} · Translated fields {translated} · Failed {failed}"
 }

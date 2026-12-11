@@ -38,6 +38,8 @@ MANUAL_MOVIE_FIELD_OWNER = MANUAL_FIELD_OWNER
 MANUAL_ACTOR_FIELD_OWNER = MANUAL_FIELD_OWNER
 HOST_METADATA_FIELD_OWNER = "host:metadata"
 NFO_FIELD_OWNER = "host:nfo"
+TRANSLATION_FIELD_OWNER = "host:translation"
+LEGACY_TRANSLATE_PLUGIN_OWNER = "plugin:sakuramedia_movie_scrape_translate"
 
 
 def _plugin_owner(plugin_id: str) -> str:
@@ -196,6 +198,49 @@ def update_movie_host_unowned(movie_id: int, fields: dict[str, Any]) -> int:
         params,
     )
     return cursor.rowcount
+
+
+def update_movie_host_translation(
+    movie_id: int,
+    fields: dict[str, str],
+    *,
+    allow_takeover_legacy_plugin: bool = False,
+) -> bool:
+    """内置翻译写回标题/简介并记为 host:translation；永不覆盖人工或 NFO 归属。"""
+    allowed_fields = frozenset({"title", "summary"})
+    if not fields or (set(fields) - allowed_fields):
+        raise ValueError("内置翻译仅允许写回 title 或 summary")
+    _validate_movie_fields(fields)
+
+    allowed_owners = [TRANSLATION_FIELD_OWNER]
+    if allow_takeover_legacy_plugin:
+        allowed_owners.append(LEGACY_TRANSLATE_PLUGIN_OWNER)
+
+    owner_placeholders = ", ".join("%s" for _ in allowed_owners)
+    assignments = ", ".join(f"{name} = %s" for name in fields)
+    owner_conditions = " AND ".join(
+        f"(field_owners->>%s IS NULL OR field_owners->>%s IN ({owner_placeholders}))"
+        for _ in fields
+    )
+    owner_payload = json.dumps(
+        {name: TRANSLATION_FIELD_OWNER for name in fields}, ensure_ascii=False
+    )
+    params: list[Any] = [*fields.values(), owner_payload, movie_id]
+    for name in fields:
+        params.extend((name, name, *allowed_owners))
+    cursor = Movie._meta.database.execute_sql(
+        f"""
+        UPDATE {Movie._meta.table_name}
+        SET {assignments},
+            field_owners = field_owners || %s::jsonb,
+            mutation_revision = mutation_revision + 1,
+            updated_at = now()
+        WHERE id = %s
+          AND {owner_conditions}
+        """,
+        params,
+    )
+    return cursor.rowcount == 1
 
 
 def update_movie_host_manual(movie_ids: list[int], fields: dict[str, Any]) -> int:

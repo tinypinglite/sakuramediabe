@@ -229,5 +229,14 @@
   "tasks.download_resource_batch_redownload.title": "批量重新下载到 {client_name}（{count}项）",
   "tasks.download_resource_batch_redownload.progress.running": "批量重新下载 · 已处理 {current}/{total} · 已提交 {submitted} · 跳过 {skipped} · 失败 {failed}",
   "tasks.download_resource_batch_redownload.progress.quota_paused": "下载器配额已用尽，提前暂停 · 已提交 {submitted} · 剩余 {remaining}",
-  "tasks.download_resource_batch_redownload.skip.existing_media": "已有可用媒体，已跳过"
+  "tasks.download_resource_batch_redownload.skip.existing_media": "已有可用媒体，已跳过",
+  "tasks.movie_summary_backfill.name": "影片存量简介补全",
+  "tasks.movie_summary_backfill.progress.starting": "影片存量简介补全 · 正在扫描缺失简介影片",
+  "tasks.movie_summary_backfill.progress.running": "影片存量简介补全 · 已处理 {current}/{total} · 补齐 {found} · 未收录 {not_found} · 失败 {failed}",
+  "tasks.movie_summary_backfill.progress.completed": "影片存量简介补全完成 · 共 {total} 部 · 补齐 {found} · 未收录 {not_found} · 失败 {failed}",
+  "tasks.movie_translation_sync.name": "影片标题与简介翻译",
+  "tasks.movie_translation_sync.progress.disabled": "影片翻译未启用，已跳过本轮定时任务",
+  "tasks.movie_translation_sync.progress.starting": "影片标题与简介翻译 · 正在扫描待翻译影片",
+  "tasks.movie_translation_sync.progress.running": "影片标题与简介翻译 · 已处理 {current}/{total} · 已翻译字段 {translated} · 失败 {failed}",
+  "tasks.movie_translation_sync.progress.completed": "影片标题与简介翻译完成 · 共 {total} 部 · 已翻译字段 {translated} · 失败 {failed}"
 }

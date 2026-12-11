@@ -169,25 +169,25 @@ class PluginTestService:
         *,
         movie_number: str,
     ) -> PluginTestResultResource:
-        with MetadataSourceService.fetch_plugin(
+        summary = MetadataSourceService.test_plugin_metadata(
             registration.plugin_id, movie_number
-        ) as (detail, _source):
-            return PluginTestResultResource(
-                capability="metadata",
-                status="ok",
-                movie_number=movie_number,
-                duration_ms=0,
-                metadata=PluginTestMetadataSummary(
-                    movie_number=detail.movie_number,
-                    title=detail.title,
-                    release_date=detail.release_date,
-                    duration_minutes=detail.duration_minutes,
-                    actor_count=len(detail.actors),
-                    tag_count=len(detail.tags),
-                    image_count=1 + len(detail.plot_image_paths),
-                    source_url=detail.source_url,
-                ),
-            )
+        )
+        return PluginTestResultResource(
+            capability="metadata",
+            status="ok",
+            movie_number=movie_number,
+            duration_ms=0,
+            metadata=PluginTestMetadataSummary(
+                movie_number=summary["movie_number"],
+                title=summary["title"],
+                release_date=summary["release_date"],
+                duration_minutes=summary["duration_minutes"],
+                actor_count=summary["actor_count"],
+                tag_count=summary["tag_count"],
+                image_count=summary["image_count"],
+                source_url=summary["source_url"],
+            ),
+        )
 
     @staticmethod
     def _find_extension(registration: PluginRegistration, key: str):

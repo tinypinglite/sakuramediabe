@@ -57,6 +57,19 @@ class MetadataSourceResource(SchemaModel):
     display_name: str
     # 插件声明了 fetch_actor_movies，会参与订阅演员影片同步。
     supports_actor_movies: bool = False
+    # 番号路由与字段能力声明（Host API 19；未声明的旧插件按不限番号、全字段展示）。
+    supported_number_kinds: list[str] | None = None
+    supported_prefixes: list[str] = Field(default_factory=list)
+    excluded_prefixes: list[str] = Field(default_factory=list)
+    provided_fields: list[str] = Field(default_factory=list)
+
+
+class MetadataSourceFieldPrioritiesRequest(SchemaModel):
+    field_priorities: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class MetadataSourceFieldPrioritiesResource(SchemaModel):
+    field_priorities: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class MetadataSourceOrderRequest(SchemaModel):

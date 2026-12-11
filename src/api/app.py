@@ -72,6 +72,7 @@ from src.api.routers.system.indexer_settings import router as indexer_settings_r
 from src.api.routers.system.jobs import router as jobs_router
 from src.api.routers.system.logs import router as logs_router
 from src.api.routers.system.metadata_sources import router as metadata_sources_router
+from src.api.routers.system.movie_translation import router as movie_translation_router
 from src.api.routers.system.plugins import router as plugins_router
 from src.api.routers.system.status import router as status_router
 from src.api.routers.transfers.download_selection import (
@@ -178,6 +179,7 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router)
     app.include_router(logs_router)
     app.include_router(metadata_sources_router)
+    app.include_router(movie_translation_router)
     app.include_router(account_router)
     app.include_router(auth_router)
     app.include_router(indexer_settings_router)

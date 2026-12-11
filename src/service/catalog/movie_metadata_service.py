@@ -33,6 +33,7 @@ from src.service.catalog import (
     image_pack_service,
     movie_query_service,
     movie_service,
+    movie_translation_service,
 )
 from src.service.catalog.actor_resolution_service import ActorLookupIndex
 from src.service.catalog.movie_image_service import (
@@ -44,10 +45,7 @@ from src.service.catalog.movie_image_service import (
     delete_plot_image_vectors,
     refresh_movie_thin_cover,
 )
-from src.service.catalog.ownership_gateway import (
-    MANUAL_MOVIE_FIELD_OWNER,
-    update_movie_host_unowned,
-)
+from src.service.catalog.ownership_gateway import update_movie_host_unowned
 from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceService,
@@ -164,6 +162,11 @@ class CatalogImportService:
                     by_index = _attach_plot_images(movie, self.image_service, plots)
                     apply_thin_cover_resolution(
                         self.image_service, movie, None, thin, by_index
+                    )
+                    movie_translation_service.record_imported_movie_source_text(
+                        movie,
+                        raw_title=detail.title,
+                        raw_summary=detail.summary,
                     )
                     commit_pack()
             except IntegrityError:
@@ -452,6 +455,11 @@ def _refresh_movie_records(
             if detail.director_name:
                 protected_fields["director_name"] = detail.director_name
             update_movie_host_unowned(locked.id, protected_fields)
+            movie_translation_service.sync_refreshed_movie_source_text(
+                locked,
+                raw_title=detail.title,
+                raw_summary=detail.summary,
+            )
 
             if actors and locked_owners.get(MOVIE_ACTOR_LIST_FIELD) is None:
                 MovieActor.delete().where(MovieActor.movie == locked.id).execute()

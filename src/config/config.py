@@ -180,6 +180,8 @@ class Scheduler(BaseModel):
     # 空跑只查 DB 不读盘，30 分钟一次足够；有新导入时缩略图会在同一活跃窗口内跟上。
     media_thumbnail_cron: str = "*/30 * * * *"
     strm_export_sync_cron: str = "0 6 * * *"
+    movie_summary_backfill_cron: str = "0 4 * * *"
+    movie_translation_cron: str = "30 4 * * *"
     image_search_index_cron: str = "*/5 * * * *"
     movie_similarity_recompute_cron: str = "30 3 * * *"
     moment_recommendation_generate_cron: str = "0 4 * * *"

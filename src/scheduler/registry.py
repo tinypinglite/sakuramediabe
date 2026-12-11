@@ -21,6 +21,7 @@ from src.service.catalog import (
     image_pack_service,
     movie_stats_sync_service,
     movie_subscription_service,
+    movie_translation_service,
     subscribed_actor_movie_sync_service,
     tag_service,
 )
@@ -434,6 +435,30 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         manual_only=True,
         handler=lambda reporter, _params: image_pack_service.backfill(
             reporter=reporter,
+        ),
+    ),
+    JobDefinition(
+        task_key=movie_translation_service.MOVIE_SUMMARY_BACKFILL_TASK_KEY,
+        log_name="movie-summary-backfill",
+        cli_name="backfill-movie-summaries",
+        cli_help="按元数据源简介能力为存量缺失简介影片补齐原文简介",
+        cron_setting="movie_summary_backfill_cron",
+        params_schema=movie_translation_service.MovieNumberOptionalParams,
+        handler=lambda reporter, params: movie_translation_service.run_summary_backfill(
+            reporter=reporter,
+            params=params,
+        ),
+    ),
+    JobDefinition(
+        task_key=movie_translation_service.MOVIE_TRANSLATION_SYNC_TASK_KEY,
+        log_name="movie-translation-sync",
+        cli_name="translate-movies",
+        cli_help="每日按优先级翻译影片标题与简介",
+        cron_setting="movie_translation_cron",
+        params_schema=movie_translation_service.MovieNumberOptionalParams,
+        handler=lambda reporter, params: movie_translation_service.run_translation_sync(
+            reporter=reporter,
+            params=params,
         ),
     ),
     JobDefinition(

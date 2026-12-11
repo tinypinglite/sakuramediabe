@@ -10,7 +10,9 @@ Emby.Plugins.JavScraper / MDC）的通用做法：
 - 特例系列（FC2 / HEYZO / Tokyo-Hot / heydouga 等）优先于通用规则；
 - 容易误伤的短系列（N/K）放在通用规则之后；
 - 通用规则保留片商补零形态（026 保持 026），只折叠成对的前导 00
-  （SSIS00123 -> SSIS-123，ADN00277 -> ADN-277）。
+  （SSIS00123 -> SSIS-123，ADN00277 -> ADN-277）；
+- 默认剥离平台数字前缀（如 259LUXU-077 -> LUXU-077），仅保留少数数字属于番号本体的
+  特例系列（如 24ID-062、91CM-245）。
 
 匹配顺序即优先级，先命中先返回。修改规则时同步维护
 ``tests/common/test_movie_number_corpus.py`` 里的回归语料。
@@ -19,8 +21,16 @@ Emby.Plugins.JavScraper / MDC）的通用做法：
 import re
 from collections.abc import Callable
 from re import Match, Pattern
+from typing import Literal
 
 Formatter = Callable[[Match[str]], str]
+MovieNumberKind = Literal["standard", "fc2", "uncensored_numeric", "other"]
+MOVIE_NUMBER_KINDS: tuple[MovieNumberKind, ...] = (
+    "standard",
+    "fc2",
+    "uncensored_numeric",
+    "other",
+)
 
 
 def _joined(joiner: str) -> Formatter:
@@ -41,6 +51,20 @@ def _letter_number(match: Match[str]) -> str:
     # z/Z 后缀参与番号本体（JavDB 同时存在 IBW-478 与 IBW-478z 两条记录）。
     suffix = (match.group(3) or "").upper()
     return f"{match.group(1).upper()}-{_trim_pair_zeros(match.group(2))}{suffix}"
+
+
+def _three_d_svr(match: Match[str]) -> str:
+    # DMM cid 形态 13dsvr01846 / 13dsvr00817 带补零；3DSVR-0123 这类四位带零的原样保留。
+    digits = _trim_pair_zeros(match.group(1))
+    if len(digits) == 5 and digits.startswith("0"):
+        digits = digits[1:]
+    return f"3DSVR-{digits}"
+
+
+def _three_d_disc(match: Match[str]) -> str:
+    # 3D- 前缀写了就保留（JavDB 同时存在 3D-MCB3DBD-25 与 CW3D2DBD-32 两种形态）。
+    prefix = "3D-" if match.group(1) else ""
+    return f"{prefix}{match.group(2).upper()}-{match.group(3)}"
 
 
 # (正则, 取值函数)。按顺序取第一条命中的规则，返回值即大写的番号查找键。
@@ -75,20 +99,33 @@ MOVIE_NUMBER_PATTERNS: list[tuple[Pattern[str], Formatter]] = [
         re.compile(r"(?<![a-zA-Z0-9])(RED\d{3}|SKY\d{3}|EX\d{4})(?!\d)", re.IGNORECASE),
         _joined(""),
     ),
-    (re.compile(r"(DSVR)0(\d{3,4})", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(XXX)-(AV)-(\d+)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(LAFB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(MISM)-(\d+)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(MKB?D?)-(S\d{2,3})(?!\d)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(S2MB?D?)[-_]?(\d{2,3})(?!\d)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(CWPB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(SMB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
-    (re.compile(r"(MCDV)-(\d+)", re.IGNORECASE), _joined("-")),
+    # 3DSVR 的 3 是系列名的一部分（含 DMM cid 13dsvr01846），必须先于 DSVR 规则。
+    (
+        re.compile(r"(?<![a-zA-Z])3DSVR[-_]?(\d{3,5})(?!\d)", re.IGNORECASE),
+        _three_d_svr,
+    ),
+    (re.compile(r"(?<![a-zA-Z])(DSVR)0([1-9]\d{3})(?!\d)", re.IGNORECASE), _joined("-")),
+    # 以下老系列规则必须有字母左边界：VOSM-051 / ESM-019 / SOMSM-006 不能被截成 SM-xxx；
+    # 左侧允许数字，兼容站点日期前缀粘连（如 0602mkbd-s143）及 MGS 厂牌数字前缀（259SM-001 -> SM-001）。
+    (re.compile(r"(?<![a-zA-Z])(XXX)-(AV)-(\d+)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(LAFB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(MISM)-(\d+)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(MKB?D?)-(S\d{2,3})(?!\d)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(S2MB?D?)[-_]?(\d{2,3})(?!\d)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(CWPB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(SMB?D?)-(\d+)", re.IGNORECASE), _joined("-")),
+    (re.compile(r"(?<![a-zA-Z])(MCDV)-(\d+)", re.IGNORECASE), _joined("-")),
     # TMA 的 T28/T38 系列（番号形态很乱，需要单独识别）。
     (re.compile(r"(?<![a-zA-Z0-9])(T[23]8)[-_]?(\d{3})(?!\d)", re.IGNORECASE), _joined("-")),
+    # 3D 光盘系列：3D- 前缀写了就保留。
     (
-        re.compile(r"(?<![a-zA-Z0-9])(MK3D2DBD|MCB3DBD)[-_]?(\d{1,3})(?!\d)", re.IGNORECASE),
-        _joined("-"),
+        re.compile(
+            r"(?<![a-zA-Z0-9])(?:(3D)[-_])?"
+            r"(MK3D2DBD|MCB3DBD|CW3D2DBD|CW3D2BD|CW3DBD|SM3D2DBD|SM3DBD|S3DBD)"
+            r"[-_]?(\d{1,3})(?!\d)",
+            re.IGNORECASE,
+        ),
+        _three_d_disc,
     ),
     # IBW 的 z 后缀参与番号本体（JavDB 存 IBW-411z）。
     (
@@ -99,6 +136,15 @@ MOVIE_NUMBER_PATTERNS: list[tuple[Pattern[str], Formatter]] = [
     # 捕获进组原样保留、拼接符为空串，绝不转写。
     (re.compile(r"(?<!\d)(\d{6})([-_])(\d{2,3})(?!\d)"), _joined("")),
     (re.compile(r"(?<![a-zA-Z0-9])9([a-zA-Z]{3,5})(\d{2,3})(?!\d)"), _joined("-")),
+    # 极少数数字属于番号本体的特例系列（TMA 年度 ID 系列 14ID/23ID-30ID、国产 91CM）；
+    # 不泛化匹配任意数字前缀，避免破坏 JavDB 无前缀的 MGS 素人片、DMM 渠道前缀及 60fps_1080p 等参数标签。
+    (
+        re.compile(
+            r"(?<![a-zA-Z0-9])((?:14|2[3-9]|30)ID|91CM)[-_](\d{2,4})(?!\d)",
+            re.IGNORECASE,
+        ),
+        _joined("-"),
+    ),
     # 通用字母番号：右侧不允许再跟数字，避免截断更长的数字段；左侧不允许紧跟字母，
     # 允许数字（站点日期前缀直接粘番号的发布习惯，如 0602meyd424）。
     (re.compile(r"(?<![a-zA-Z])([a-zA-Z]{2,10})[-_](\d{2,5})([zZ]?)(?!\d)"), _letter_number),
@@ -111,12 +157,12 @@ MOVIE_NUMBER_PATTERNS: list[tuple[Pattern[str], Formatter]] = [
 # 域名/站点水印：主机名只允许字母数字（不含 ``-``，避免把 ``n1335-kan224.com`` 的
 # 番号前缀一起吃掉）；TLD 后允许紧跟 ``_``、``]`` 等非字母数字字符
 # （hjd2048.com_ABP821 必须整段剥掉而不是让 hjd2048 冒充番号），也允许直接粘住
-# 带分隔符的番号（4k2.meabf-391.mp4）；但后面是更长单词时不算边界
+# 带分隔符的番号（4k2.meabf-391.mp4、4k2.me3dsvr-1846.mp4）；但后面是更长单词时不算边界
 # （x.memories123 的 me 不能被剥掉）。
 _DOMAIN_PATTERN = re.compile(
     r"(?:[a-zA-Z0-9]+\.)+"
     r"(?:com|cn|net|org|gov|edu|me|la|cc|tv|info|xyz|vip|one|app|biz|top|pw|io|co|jp|site|online)"
-    r"(?=[^a-zA-Z0-9]|[a-zA-Z]{2,10}[-_]\d{2,5}|$)",
+    r"(?=[^a-zA-Z0-9]|(?:3dsvr|[a-zA-Z]{2,10})[-_]\d{2,5}|$)",
     re.IGNORECASE,
 )
 
@@ -205,6 +251,64 @@ def movie_number_lookup_values(value: str) -> list[str]:
             if variant not in candidates:
                 candidates.append(variant)
     return candidates
+
+
+_OTHER_NUMBER_PREFIXES: tuple[str, ...] = (
+    "HEYZO-",
+    "HEYDOUGA-",
+    "91CM-",
+    "XXX-AV-",
+    "LAFBD-",
+    "LAFB-",
+    "LAF-",
+    "MKBD-",
+    "MKB-",
+    "MKD-",
+    "S2MBD-",
+    "S2MB-",
+    "S2M-",
+    "CWPBD-",
+    "CWPB-",
+    "CWP-",
+    "SMBD-",
+    "SMB-",
+    "SMD-",
+    "MCDV-",
+    "3D-",
+    "MK3D2DBD-",
+    "MCB3DBD-",
+    "CW3D2DBD-",
+    "CW3D2BD-",
+    "CW3DBD-",
+    "SM3D2DBD-",
+    "SM3DBD-",
+    "S3DBD-",
+)
+_OTHER_NUMBER_PATTERNS: tuple[Pattern[str], ...] = (
+    re.compile(r"^(?:RED\d{3}|SKY\d{3}|EX\d{4})$"),
+    re.compile(r"^[NK]\d{4}$"),
+)
+_STANDARD_NUMBER_PATTERN = re.compile(
+    r"^(?:3DSVR|T[23]8|(?:14|2[3-9]|30)ID|(?:\d{2,3})?[A-Z]{2,10})-\d{1,6}[A-Z]?$"
+)
+
+
+def classify_movie_number(value: str) -> MovieNumberKind:
+    """按宿主归一化后的番号判定大类，用于元数据源路由。"""
+    normalized = normalize_movie_number(value)
+    if not normalized:
+        return "other"
+    if normalized.startswith("FC2-") or normalized == "FC2":
+        return "fc2"
+    if re.fullmatch(r"\d+[-_]\d+", normalized):
+        return "uncensored_numeric"
+    if any(normalized.startswith(prefix) for prefix in _OTHER_NUMBER_PREFIXES):
+        return "other"
+    if any(pattern.fullmatch(normalized) for pattern in _OTHER_NUMBER_PATTERNS):
+        return "other"
+    if _STANDARD_NUMBER_PATTERN.fullmatch(normalized):
+        return "standard"
+    return "other"
 
 
 def subtitle_matches_movie_number(subtitle_name: str, movie_number: str) -> bool:

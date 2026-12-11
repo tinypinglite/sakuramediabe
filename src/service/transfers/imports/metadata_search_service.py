@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -71,45 +72,70 @@ def _plugin_candidate(
 
 
 def search_by_number(movie_number: str) -> ImportMetadataSearchResponse:
-    """从全部启用元数据插件搜索候选影片与封面预览。"""
+    """按番号路由并发从适用元数据插件收集候选影片与封面预览（不下载剧照）。"""
     normalized_number = normalize_movie_number(movie_number)
     if not normalized_number:
         raise ApiError(422, "invalid_movie_number", "番号不能为空")
 
     search_id = uuid4().hex
     search_root = media_image_root_path() / SEARCH_ASSET_DIR / search_id
+    routed_sources = list(MetadataSourceService.routed_plugin_sources(normalized_number))
     candidates: list[ImportMetadataCandidateResource] = []
     source_errors: list[ImportMetadataSourceErrorResource] = []
-    for plugin_id, plugin_name, plugin_name_i18n, _source in (
-        MetadataSourceService.enabled_plugin_sources()
-    ):
+
+    def _query_one(
+        index: int,
+        plugin_id: str,
+        plugin_name: str,
+        plugin_name_i18n: dict[str, str],
+    ) -> tuple[ImportMetadataCandidateResource | None, ImportMetadataSourceErrorResource | None]:
         display_name = resolve_text(plugin_name, plugin_name_i18n)
         try:
             with MetadataSourceService.fetch_plugin(
-                plugin_id, normalized_number
+                plugin_id, normalized_number, include_plots=False
             ) as (detail, source):
-                candidates.append(
-                    _plugin_candidate(
-                        plugin_id, detail, source, search_root, len(candidates)
-                    )
+                return (
+                    _plugin_candidate(plugin_id, detail, source, search_root, index),
+                    None,
                 )
         except MetadataNotFoundError:
-            continue
+            return None, None
         except Exception as exc:
-            source_errors.append(
-                ImportMetadataSourceErrorResource(
-                    source=plugin_id,
-                    source_name=display_name,
-                    reason="metadata_fetch_failed",
-                    detail=str(exc),
-                )
-            )
             logger.warning(
                 "Manual metadata search plugin failed plugin={} movie_number={} detail={}",
                 plugin_id,
                 normalized_number,
                 exc,
             )
+            return (
+                None,
+                ImportMetadataSourceErrorResource(
+                    source=plugin_id,
+                    source_name=display_name,
+                    reason="metadata_fetch_failed",
+                    detail=str(exc),
+                ),
+            )
+
+    if len(routed_sources) == 1:
+        plugin_id, plugin_name, plugin_name_i18n, _source = routed_sources[0]
+        candidate, error = _query_one(0, plugin_id, plugin_name, plugin_name_i18n)
+        if candidate is not None:
+            candidates.append(candidate)
+        if error is not None:
+            source_errors.append(error)
+    elif routed_sources:
+        with ThreadPoolExecutor(max_workers=min(len(routed_sources), 6)) as pool:
+            futures = [
+                pool.submit(_query_one, idx, pid, pname, pname_i18n)
+                for idx, (pid, pname, pname_i18n, _source) in enumerate(routed_sources)
+            ]
+            for future in futures:
+                candidate, error = future.result()
+                if candidate is not None:
+                    candidates.append(candidate)
+                if error is not None:
+                    source_errors.append(error)
 
     if not candidates:
         shutil.rmtree(search_root, ignore_errors=True)

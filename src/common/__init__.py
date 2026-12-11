@@ -24,6 +24,9 @@ _EXPORTS: dict[str, str] = {
     "configure_logging": ".logging",
     "get_logging_level_name": ".logging",
     "get_task_logger": ".logging",
+    "MOVIE_NUMBER_KINDS": ".movie_numbers",
+    "MovieNumberKind": ".movie_numbers",
+    "classify_movie_number": ".movie_numbers",
     "movie_number_lookup_values": ".movie_numbers",
     "normalize_movie_number": ".movie_numbers",
     "parse_movie_number_from_text": ".movie_numbers",
@@ -40,6 +43,8 @@ _EXPORTS: dict[str, str] = {
 }
 
 __all__ = [
+    "MOVIE_NUMBER_KINDS",
+    "MovieNumberKind",
     "build_signed_clip_url",
     "build_signed_image_url",
     "build_signed_media_url",
@@ -47,6 +52,7 @@ __all__ = [
     "build_signed_subtitle_url",
     "build_strm_actor_url",
     "build_strm_media_url",
+    "classify_movie_number",
     "configure_logging",
     "get_logging_level_name",
     "get_runtime_timezone",
