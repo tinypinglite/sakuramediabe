@@ -6,6 +6,7 @@ from dataclasses import asdict
 from typing import Any
 from uuid import uuid4
 
+from loguru import logger
 from peewee import JOIN, Case, fn
 
 from src.common.errors import ApiError
@@ -344,15 +345,21 @@ def _library_stats(
     video_cover = Image.alias()
     for lib in libraries:
         cover_rows = (
-            Media.select(Media.id, movie_cover, video_cover)
+            Media.select(Media, Movie, movie_cover, VideoItem, video_cover)
             .join(Movie, JOIN.LEFT_OUTER, on=(Media.movie == Movie.movie_number))
-            .join(movie_cover, JOIN.LEFT_OUTER, on=(Movie.cover_image == movie_cover.id))
+            .join(
+                movie_cover,
+                JOIN.LEFT_OUTER,
+                on=(Movie.cover_image == movie_cover.id),
+                attr="cover_image",
+            )
             .switch(Media)
             .join(VideoItem, JOIN.LEFT_OUTER)
             .join(
                 video_cover,
                 JOIN.LEFT_OUTER,
                 on=(VideoItem.cover_image == video_cover.id),
+                attr="cover_image",
             )
             .where(
                 Media.library == lib.id,
@@ -617,8 +624,20 @@ def _create_legacy_managed_library(
                 account_key=account_key,
             )
         else:
-            connection.connection_config = conn_cfg
-            connection.save(only=[StorageConnection.connection_config, StorageConnection.updated_at])
+            merged_conn_cfg, merged_account_key = (
+                storage_connection_service._prepare_connection_config(
+                    bundle, conn_merged, connection
+                )
+            )
+            connection.connection_config = merged_conn_cfg
+            connection.account_key = merged_account_key
+            connection.save(
+                only=[
+                    StorageConnection.connection_config,
+                    StorageConnection.account_key,
+                    StorageConnection.updated_at,
+                ]
+            )
         try:
             lib_cfg = _prepare_managed_library_config(
                 bundle=bundle,
@@ -896,6 +915,17 @@ def create_library(payload: MediaLibraryCreateRequest) -> MediaLibraryResource:
         scan_settings=scan_settings,
         default_view_mode=payload.default_view_mode,
     )
+    if library_mode == LIBRARY_MODE_EXTERNAL_SCAN:
+        from src.service.playback import external_scan_service
+
+        try:
+            external_scan_service.enqueue_scan(library.id, trigger_type="auto")
+        except Exception as exc:
+            logger.warning(
+                "Auto-enqueue initial external scan failed library_id={} detail={}",
+                library.id,
+                exc,
+            )
     return _to_library_resource(library)
 
 
@@ -988,7 +1018,10 @@ def update_library(
                     submitted_config=raw_cfg,
                     previous_library=library,
                 )
-            elif is_v21_connection_bundle(bundle) and config_submitted_key == "provider_config":
+            elif is_v21_connection_bundle(bundle) and (
+                config_submitted_key == "provider_config"
+                or payload.auth_session_id is not None
+            ):
                 # 兼容旧客户端通过 PATCH /media-libraries/{id} 一并提交连接凭据与库目录。
                 conn_keys = {f.key for f in bundle.connection_config_fields}
                 lib_keys = {
@@ -1059,7 +1092,7 @@ def update_library(
                     error_code="invalid_media_library_provider_config",
                 )
                 merged = merge_preserved_provider_config(
-                    validated, library.library_config, fields
+                    validated, library.effective_provider_config, fields
                 )
                 try:
                     prepared = bundle.prepare_library(
@@ -1068,11 +1101,39 @@ def update_library(
                     )
                 except ProviderOperationError as exc:
                     raise provider_error(exc, include_details=False) from exc
-                library.library_config = dict(prepared.provider_config)
-                if prepared.account_key != library.connection.account_key:
-                    conn = library.connection
+                conn = library.connection
+                existing_conn_keys = set((conn.connection_config or {}).keys())
+                prepared_cfg = dict(prepared.provider_config)
+                if existing_conn_keys:
+                    conn_updates = {
+                        k: v for k, v in prepared_cfg.items() if k in existing_conn_keys
+                    }
+                    lib_updates = {
+                        k: v for k, v in prepared_cfg.items() if k not in existing_conn_keys
+                    }
+                    conn.connection_config = {
+                        **dict(conn.connection_config or {}),
+                        **conn_updates,
+                    }
                     conn.account_key = prepared.account_key
-                    conn.save(only=[StorageConnection.account_key, StorageConnection.updated_at])
+                    conn.save(
+                        only=[
+                            StorageConnection.connection_config,
+                            StorageConnection.account_key,
+                            StorageConnection.updated_at,
+                        ]
+                    )
+                    library.library_config = lib_updates
+                else:
+                    library.library_config = prepared_cfg
+                    if prepared.account_key != conn.account_key:
+                        conn.account_key = prepared.account_key
+                        conn.save(
+                            only=[
+                                StorageConnection.account_key,
+                                StorageConnection.updated_at,
+                            ]
+                        )
 
         library.save()
         if config_updated:

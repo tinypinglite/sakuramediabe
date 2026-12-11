@@ -64,8 +64,8 @@ def test_split_storage_connections_and_external_scan_migrations(test_db):
           ('光鸭主库', 'guangyapan', %s, 'gy-9', '2025-03-01 00:00:00', '2025-03-01 00:00:00')
         """,
         (
-            json.dumps({"device_cookie": "old-cookie", "account_uid": "uid-1", "media_root_path": "/m1", "media_root_cid": "11"}),
-            json.dumps({"device_cookie": "new-cookie", "account_uid": "uid-1", "media_root_path": "/m2", "media_root_cid": "22"}),
+            json.dumps({"web_cookie": "UID=legacy_web", "device_app": "wechatmini", "device_cookie": "old-cookie", "account_uid": "uid-1", "media_root_path": "/m1", "media_root_cid": "11"}),
+            json.dumps({"web_cookie": "", "device_cookie": "new-cookie", "account_uid": "uid-1", "media_root_path": "/m2", "media_root_cid": "22"}),
             json.dumps({"media_root_path": "/mnt/a", "manual_import_root_path": "/mnt/in_a"}),
             json.dumps({"media_root_path": "/mnt/b", "manual_import_root_path": "/mnt/in_b"}),
             json.dumps({"refresh_token": "gy.token", "account_uid": "gy-9", "media_root_path": "/gm", "media_root_id": "g1"}),
@@ -103,3 +103,7 @@ def test_split_storage_connections_and_external_scan_migrations(test_db):
     assert "device_cookie" not in json.loads(lib_map["115老库"][4])
     assert json.loads(lib_map["115老库"][4])["media_root_path"] == "/m1"
     assert "refresh_token" not in json.loads(lib_map["光鸭主库"][4])
+    cloud115_cfg = json.loads(by_provider["cloud115"][3])
+    assert cloud115_cfg["device_cookie"] == "new-cookie"
+    assert cloud115_cfg["web_cookie"] == "UID=legacy_web"
+    assert cloud115_cfg["device_app"] == "wechatmini"

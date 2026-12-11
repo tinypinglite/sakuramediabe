@@ -37,7 +37,7 @@ router = APIRouter(
 def browse_library_folders(
     library_id: int,
     path: str = Query(default=""),
-    include_descendant_items: bool = Query(default=False),
+    include_descendant_items: bool | None = Query(default=None),
     subfolder: str | None = Query(default=None),
     query: str | None = Query(default=None),
     sort: str | None = Query(default=None),

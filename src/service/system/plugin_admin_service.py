@@ -61,7 +61,7 @@ _RESTART_SCHEDULED = False
 
 
 class PluginInUseError(ValueError):
-    """媒体提供方插件仍被已有媒体库引用。"""
+    """媒体提供方插件仍被已有媒体库或存储连接引用。"""
 
     def __init__(
         self,
@@ -71,6 +71,7 @@ class PluginInUseError(ValueError):
         library_ids: list[int],
         media_count: int,
         download_client_count: int,
+        storage_connection_count: int = 0,
     ) -> None:
         self.details = {
             "plugin_id": plugin_id,
@@ -78,12 +79,24 @@ class PluginInUseError(ValueError):
             "library_ids": library_ids,
             "media_count": media_count,
             "download_client_count": download_client_count,
+            "storage_connection_count": storage_connection_count,
         }
-        super().__init__(
-            f"插件仍被 {len(library_ids)} 个媒体库引用"
-            f"（{media_count} 个媒体、{download_client_count} 个下载客户端），无法删除；"
-            "请先迁移或删除相关媒体库。"
-        )
+        if not library_ids and storage_connection_count > 0:
+            super().__init__(
+                f"插件仍被 {storage_connection_count} 个存储连接引用，无法删除；"
+                "请先删除相关存储连接。"
+            )
+        else:
+            conn_part = (
+                f"{storage_connection_count} 个存储连接、"
+                if storage_connection_count > 0
+                else ""
+            )
+            super().__init__(
+                f"插件仍被 {conn_part}{len(library_ids)} 个媒体库引用"
+                f"（{media_count} 个媒体、{download_client_count} 个下载客户端），无法删除；"
+                "请先迁移或删除相关媒体库与存储连接。"
+            )
 
 
 class PluginBindingInUseError(ValueError):
@@ -141,12 +154,12 @@ def _ensure_plugin_not_in_use(manager: PluginManager, plugin_id: str) -> None:
             MediaLibrary.provider_key.in_(provider_keys)
         )
     )
-    has_connections = (
+    storage_connection_count = (
         StorageConnection.select(StorageConnection.id)
         .where(StorageConnection.provider_key.in_(provider_keys))
-        .exists()
+        .count()
     )
-    if not libraries and not has_connections:
+    if not libraries and storage_connection_count == 0:
         return
     library_ids = [int(library.id) for library in libraries]
     media_count = (
@@ -167,6 +180,7 @@ def _ensure_plugin_not_in_use(manager: PluginManager, plugin_id: str) -> None:
         library_ids=library_ids,
         media_count=media_count,
         download_client_count=download_client_count,
+        storage_connection_count=storage_connection_count,
     )
 
 

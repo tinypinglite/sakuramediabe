@@ -804,10 +804,39 @@ def scan_library(
             if not media.valid:
                 updates["valid"] = True
                 stats["revived"] += 1
+            file_replaced = bool(
+                (entry.external_file_id and media.external_file_id != entry.external_file_id)
+                or (entry.size_bytes and media.file_size_bytes != entry.size_bytes)
+            )
+            if file_replaced:
+                try:
+                    reindexed = storage.index_external_media(
+                        entry=entry, probe_metadata=True
+                    )
+                    updates["storage_ref"] = dict(reindexed.storage_ref)
+                    if reindexed.size_bytes:
+                        updates["file_size_bytes"] = reindexed.size_bytes
+                    if reindexed.duration_seconds is not None:
+                        updates["duration_seconds"] = reindexed.duration_seconds
+                    if reindexed.video_info is not None:
+                        updates["video_info"] = reindexed.video_info
+                    if reindexed.resolution is not None:
+                        updates["resolution"] = reindexed.resolution
+                    if reindexed.external_file_id:
+                        updates["external_file_id"] = reindexed.external_file_id
+                    updates["file_hash"] = None
+                    updates["thumbnail_generation_state"] = Media.THUMBNAIL_STATE_PENDING
+                except Exception as exc:
+                    logger.warning(
+                        "External scan P1 re-index failed media_id={} path={} detail={}",
+                        media.id,
+                        entry.relative_path,
+                        exc,
+                    )
             if entry.external_file_id and media.external_file_id != entry.external_file_id:
-                updates["external_file_id"] = entry.external_file_id
+                updates.setdefault("external_file_id", entry.external_file_id)
             if entry.size_bytes and media.file_size_bytes != entry.size_bytes:
-                updates["file_size_bytes"] = entry.size_bytes
+                updates.setdefault("file_size_bytes", entry.size_bytes)
             hashes = normalize_content_hashes(entry)
             for h_key, h_val in hashes.items():
                 if getattr(media, h_key) != h_val:
@@ -849,6 +878,16 @@ def scan_library(
             old_name = media.file_name
             reindexed = storage.index_external_media(entry=entry, probe_metadata=False)
             folder = _folder_of(target_rel)
+            dir_sidecars = sidecars_by_dir.get((target_root_key, folder)) or DirSidecarIndex()
+            nfo_fp = compute_nfo_fingerprint(
+                load_nfo_for_entry(
+                    video_entry=entry,
+                    sidecars=dir_sidecars,
+                    read_bytes=lambda _e, _l: None,
+                )[0]
+                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                else None
+            )
             updates = {
                 "scan_root_key": target_root_key,
                 "relative_path": target_rel,
@@ -865,7 +904,7 @@ def scan_library(
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
-                and old_name != entry.name
+                and (old_name != entry.name or nfo_fp != media.nfo_fingerprint)
             ):
                 rematch_queue.append((media, target_root_key, entry))
 
@@ -902,6 +941,16 @@ def scan_library(
             old_name = media.file_name
             reindexed = storage.index_external_media(entry=entry, probe_metadata=False)
             folder = _folder_of(target_rel)
+            dir_sidecars = sidecars_by_dir.get((target_root_key, folder)) or DirSidecarIndex()
+            nfo_fp = compute_nfo_fingerprint(
+                load_nfo_for_entry(
+                    video_entry=entry,
+                    sidecars=dir_sidecars,
+                    read_bytes=lambda _e, _l: None,
+                )[0]
+                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                else None
+            )
             updates = {
                 "scan_root_key": target_root_key,
                 "relative_path": target_rel,
@@ -919,7 +968,7 @@ def scan_library(
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
-                and old_name != entry.name
+                and (old_name != entry.name or nfo_fp != media.nfo_fingerprint)
             ):
                 rematch_queue.append((media, target_root_key, entry))
 

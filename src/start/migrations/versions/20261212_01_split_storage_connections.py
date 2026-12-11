@@ -53,7 +53,9 @@ def _has_column(database, table: str, column: str) -> bool:
         """
         SELECT 1
         FROM information_schema.columns
-        WHERE table_name = %s AND column_name = %s
+        WHERE table_schema = current_schema()
+          AND table_name = %s
+          AND column_name = %s
         LIMIT 1
         """,
         (table, column),
@@ -66,7 +68,9 @@ def _has_constraint(database, table: str, constraint_name: str) -> bool:
         """
         SELECT 1
         FROM information_schema.table_constraints
-        WHERE table_name = %s AND constraint_name = %s
+        WHERE table_schema = current_schema()
+          AND table_name = %s
+          AND constraint_name = %s
         LIMIT 1
         """,
         (table, constraint_name),
@@ -179,10 +183,17 @@ def migrate(database) -> None:
         )
 
     for (kind, provider_key, _scope), members in groups.items():
-        # 按 updated_at DESC 排序，首条拥有最新凭据。
-        first_id, first_name, _, first_cfg, account_key = members[0]
+        # 按 updated_at DESC 排序：从旧到新合并非空连接字段，最新值优先同时保留旧库互补字段。
+        first_id, first_name, _, _, account_key = members[0]
         conn_keys = _CONNECTION_CONFIG_KEYS.get(provider_key, frozenset())
-        conn_cfg = {k: v for k, v in first_cfg.items() if k in conn_keys}
+        conn_cfg: dict[str, object] = {}
+        for _, _, _, member_cfg, _ in reversed(members):
+            for k in conn_keys:
+                if k not in member_cfg:
+                    continue
+                val = member_cfg[k]
+                if val not in (None, "") or k not in conn_cfg:
+                    conn_cfg[k] = val
 
         connection_id: int | None = None
         if account_key is not None:
@@ -215,6 +226,29 @@ def migrate(database) -> None:
             connection_id = int(cursor.fetchone()[0])
             if account_key is not None:
                 existing_by_account[(provider_key, account_key)] = connection_id
+        elif conn_cfg:
+            # 复用已有连接时补齐其中缺失或为空的连接字段，避免丢弃老库凭据。
+            existing_row = database.execute_sql(
+                "SELECT connection_config FROM storage_connection WHERE id = %s",
+                (connection_id,),
+            ).fetchone()
+            if existing_row is not None:
+                existing_cfg = _load_json_dict(existing_row[0])
+                merged_existing = dict(existing_cfg)
+                changed = False
+                for k, v in conn_cfg.items():
+                    if v not in (None, "") and merged_existing.get(k) in (None, ""):
+                        merged_existing[k] = v
+                        changed = True
+                if changed:
+                    database.execute_sql(
+                        """
+                        UPDATE storage_connection
+                        SET connection_config = %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s
+                        """,
+                        (json.dumps(merged_existing, ensure_ascii=False), connection_id),
+                    )
 
         for lib_id, _, _, cfg, _ in members:
             lib_cfg = {k: v for k, v in cfg.items() if k not in conn_keys}

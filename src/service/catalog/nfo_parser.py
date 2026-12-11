@@ -77,25 +77,35 @@ def _extract_uniqueid(root: ET.Element) -> str | None:
     return default_val or preferred
 
 
+def _sanitize_movie_number(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned or len(cleaned) > 255 or "/" in cleaned or "\\" in cleaned:
+        return None
+    return cleaned
+
+
 def _extract_movie_number(
     root: ET.Element, *, fallback_number: str | None = None
 ) -> str | None:
-    num = _first_text(root, "num")
+    num = _sanitize_movie_number(_first_text(root, "num"))
     if num:
         return num
-    uniqueid = _extract_uniqueid(root)
+    uniqueid = _sanitize_movie_number(_extract_uniqueid(root))
     if uniqueid and not _PURE_DIGITS.fullmatch(uniqueid):
         return uniqueid
-    raw_id = _first_text(root, "id")
+    raw_id = _sanitize_movie_number(_first_text(root, "id"))
     if raw_id and not _PURE_DIGITS.fullmatch(raw_id):
         return raw_id
-    if fallback_number and fallback_number.strip():
-        return fallback_number.strip()
+    fallback_clean = _sanitize_movie_number(fallback_number)
+    if fallback_clean:
+        return fallback_clean
     # 兜底尝试从 title / sorttitle 中提取番号。
     for candidate_tag in ("sorttitle", "title", "originaltitle"):
         candidate = _first_text(root, candidate_tag)
         if candidate:
-            parsed = parse_movie_number_from_text(candidate)
+            parsed = _sanitize_movie_number(parse_movie_number_from_text(candidate))
             if parsed:
                 return parsed
     return None

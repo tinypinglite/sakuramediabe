@@ -495,6 +495,7 @@ def _delete_media_record(
         .where(MediaThumbnail.media == media)
         .tuples()
     ]
+    preview_image_id = media.preview_image_id
     obsolete_image_paths: set[str] = set()
     migration_result: media_state_migration_service.MediaStateMigrationResult | None = None
 
@@ -522,8 +523,12 @@ def _delete_media_record(
                 [movie_id], media_replacement=True
             )
 
-        if thumbnail_image_ids:
-            for image in Image.select().where(Image.id.in_(thumbnail_image_ids)):
+        orphan_image_ids: set[int] = set(thumbnail_image_ids)
+        if preview_image_id is not None:
+            orphan_image_ids.add(preview_image_id)
+
+        if orphan_image_ids:
+            for image in Image.select().where(Image.id.in_(orphan_image_ids)):
                 obsolete_image_paths |= image_cleanup_service.delete_image_record_if_unused(image)
 
     image_cleanup_service.delete_obsolete_image_files(obsolete_image_paths)

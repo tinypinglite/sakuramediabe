@@ -370,37 +370,58 @@ def import_movie_from_nfo(
         if actors:
             field_owners[MOVIE_ACTOR_LIST_FIELD] = NFO_FIELD_OWNER
 
+    def _cleanup_packed_images() -> None:
+        packed_images = [
+            img for img in (cover_img, thin_img, *plot_imgs) if img is not None
+        ]
+        if not packed_images:
+            return
+        from src.service.catalog import image_cleanup_service
+
+        obsolete_paths: set[str] = set()
+        for img in packed_images:
+            obsolete_paths |= image_cleanup_service.delete_image_record_if_unused(img)
+        image_cleanup_service.delete_obsolete_image_files(obsolete_paths)
+
     try:
         with get_database().atomic():
             existing = find_movie_by_number(parsed.movie_number)
             if existing is not None:
-                return existing, False
-            movie = Movie.create(
-                movie_number=parsed.movie_number,
-                title=parsed.title,
-                summary=parsed.summary,
-                release_date=parsed.release_date,
-                duration_minutes=parsed.duration_minutes,
-                maker_name=parsed.maker_name,
-                director_name=parsed.director_name,
-                series_name=parsed.series_name,
-                cover_image=cover_img,
-                thin_cover_image=thin_img,
-                metadata_source={"source": "nfo", "library_id": str(library_id)},
-                field_owners=field_owners,
-            )
-            for actor in actors:
-                MovieActor.get_or_create(movie=movie, actor=actor)
-            for tag_name in parsed.tags:
-                tag, _ = Tag.get_or_create(name=resolve_tag_name(tag_name))
-                MovieTag.get_or_create(movie=movie, tag=tag)
-            for plot_img in plot_imgs:
-                MoviePlotImage.create(movie=movie, image=plot_img)
-            return movie, True
+                created_movie = None
+            else:
+                movie = Movie.create(
+                    movie_number=parsed.movie_number,
+                    title=parsed.title,
+                    summary=parsed.summary,
+                    release_date=parsed.release_date,
+                    duration_minutes=parsed.duration_minutes,
+                    maker_name=parsed.maker_name,
+                    director_name=parsed.director_name,
+                    series_name=parsed.series_name,
+                    cover_image=cover_img,
+                    thin_cover_image=thin_img,
+                    metadata_source={"source": "nfo", "library_id": str(library_id)},
+                    field_owners=field_owners,
+                )
+                for actor in actors:
+                    MovieActor.get_or_create(movie=movie, actor=actor)
+                for tag_name in parsed.tags:
+                    tag, _ = Tag.get_or_create(name=resolve_tag_name(tag_name))
+                    MovieTag.get_or_create(movie=movie, tag=tag)
+                for plot_img in plot_imgs:
+                    MoviePlotImage.create(movie=movie, image=plot_img)
+                return movie, True
+        _cleanup_packed_images()
+        assert existing is not None
+        return existing, False
     except IntegrityError:
+        _cleanup_packed_images()
         existing = find_movie_by_number(parsed.movie_number)
         if existing is not None:
             return existing, False
+        raise
+    except Exception:
+        _cleanup_packed_images()
         raise
 
 

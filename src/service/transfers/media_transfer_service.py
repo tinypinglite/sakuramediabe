@@ -88,6 +88,12 @@ def _validated_source(media_ids: list[int]) -> tuple[list[Media], MediaLibrary]:
     medias = [source_rows[media_id] for media_id in media_ids]
     if any(not media.valid for media in medias):
         raise ApiError(422, "media_transfer_source_invalid", "源媒体包含无效文件")
+    if any(media.match_status != Media.MATCH_STATUS_MATCHED for media in medias):
+        raise ApiError(
+            422,
+            "media_transfer_source_unmatched",
+            "未匹配或已忽略的媒体不支持跨库迁移，请先完成番号匹配",
+        )
     source_library_ids = {media.library_id for media in medias}
     if len(source_library_ids) != 1:
         raise ApiError(
@@ -403,6 +409,11 @@ def _transfer_single_media(
                             file_name=staged.file_name,
                             file_size_bytes=staged.size_bytes,
                             import_source_identity=None,
+                            scan_root_key=None,
+                            relative_path=None,
+                            folder_path=None,
+                            external_file_id=None,
+                            nfo_fingerprint=None,
                             updated_at=utc_now_for_db(),
                         )
                         .where(

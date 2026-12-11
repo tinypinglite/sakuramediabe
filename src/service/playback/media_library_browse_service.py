@@ -11,6 +11,7 @@ from peewee import JOIN
 from src.common import build_signed_media_url
 from src.common.errors import ApiError
 from src.model import (
+    LIBRARY_CONTENT_KIND_JAV,
     LIBRARY_MODE_EXTERNAL_SCAN,
     Image,
     LibraryFolderMeta,
@@ -209,7 +210,11 @@ def _load_library_medias(library: MediaLibrary) -> list[Media]:
         .where(
             Media.library == library.id,
             Media.valid == True,
-            Media.match_status != Media.MATCH_STATUS_IGNORED,
+            (
+                Media.match_status == Media.MATCH_STATUS_MATCHED
+                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                else Media.match_status != Media.MATCH_STATUS_IGNORED
+            ),
         )
         .order_by(Media.created_at.desc(), Media.id.desc())
     )
@@ -219,7 +224,7 @@ def browse_folders(
     library_id: int,
     *,
     path: str = "",
-    include_descendant_items: bool = False,
+    include_descendant_items: bool | None = None,
     subfolder: str | None = None,
     query: str | None = None,
     sort: str | None = None,
@@ -322,8 +327,19 @@ def browse_folders(
             )
         )
 
-    # 选择展示的视频条目集合
-    if include_descendant_items:
+    # 选择展示的视频条目集合：未显式指定 include_descendant_items 时，
+    # 单层分季目录（所有子目录均为叶子目录）自动默认聚合全部子孙视频。
+    is_leaf_season_level = (
+        bool(current_path)
+        and bool(subfolders)
+        and all(sf.child_folder_count == 0 for sf in subfolders)
+    )
+    effective_include_descendants = (
+        is_leaf_season_level
+        if include_descendant_items is None
+        else include_descendant_items
+    )
+    if effective_include_descendants:
         if sub_filter == DIRECT_SUBFOLDER_SENTINEL:
             selected = direct_medias
         elif sub_filter:
@@ -529,8 +545,14 @@ def upsert_folder_meta(
     cover_img: ImageResource | None = None
     if existing.cover_image_id is not None:
         cover_img = ImageResource.from_attributes_model(existing.cover_image)
-    elif cover_media is not None:
-        cover_img, _ = _cover_for_media(cover_media)
+    else:
+        resolved_cover_media = cover_media
+        if resolved_cover_media is None and existing.cover_media_id is not None:
+            resolved_cover_media = Media.get_or_none(
+                Media.id == existing.cover_media_id
+            )
+        if resolved_cover_media is not None:
+            cover_img, _ = _cover_for_media(resolved_cover_media)
     return LibraryFolderMetaResource(
         folder_path=existing.folder_path,
         display_name=existing.display_name,

@@ -250,20 +250,25 @@ def space_usage_for(connection: StorageConnection) -> StorageSpaceUsage | None:
                 connection_handle_for(connection)
             )
             usage = ops.get_space_usage()
-        else:
-            # 兼容 v18–v20 旧插件与仅 mock storage_for 的调用路径：借该连接下第一条库查空间。
-            first_library = (
+        if usage is None:
+            # 本地连接未配置 allowed_root_path 或兼容 v18–v20 旧插件时，回退借该连接下首个托管库查容量。
+            candidate_libraries = list(
                 MediaLibrary.select()
                 .where(MediaLibrary.connection == connection.id)
                 .order_by(MediaLibrary.id.asc())
-                .first()
             )
-            if first_library is not None:
+            candidate_libraries.sort(
+                key=lambda item: (0 if item.library_mode == "managed" else 1, item.id)
+            )
+            for candidate_library in candidate_libraries:
                 storage = MEDIA_PROVIDER_REGISTRY.storage_for(
-                    library_handle_for(first_library)
+                    library_handle_for(candidate_library)
                 )
                 if supports_space_usage(storage):
-                    usage = storage.get_space_usage()
+                    fallback_usage = storage.get_space_usage()
+                    if isinstance(fallback_usage, StorageSpaceUsage):
+                        usage = fallback_usage
+                        break
     except (ProviderOperationError, ProviderUnavailableError):
         return None
     except Exception as exc:

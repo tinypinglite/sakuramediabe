@@ -600,3 +600,124 @@ def test_jav_external_scan_nfo_unmatched_pool_and_zero_repeat_scrape(
     assert create_resp.json()["movie_number"] == "MIDE-777"
     assert client.get(f"/media-libraries/{lib_id}/unmatched").json()["total"] == 0
     assert client.get("/movies", params={"library_id": lib_id}).json()["total"] == 2
+
+    # JAV 文件夹浏览仅展示 matched，不混入 unmatched/ignored
+    folders_jav = client.get(f"/media-libraries/{lib_id}/folders").json()
+    assert folders_jav["total_descendant_items"] == 2  # SONE-100 + 转正的 MIDE-777
+
+    # 建库自动触发首次扫描入队验证 + 封面查询非空验证
+    lib_detail = client.get(f"/media-libraries/{lib_id}").json()
+    assert lib_detail["id"] == lib_id
+    # 给 SONE-100 绑封面后 preview_covers 应非空
+    from src.model import BackgroundTaskRun, Image
+
+    img = Image.create(origin="movies/sone100/cover.jpg", small="movies/sone100/cover.jpg", medium="movies/sone100/cover.jpg", large="movies/sone100/cover.jpg")
+    Movie.update(cover_image=img.id).where(Movie.movie_number == "SONE-100").execute()
+    lib_detail_with_cover = client.get(f"/media-libraries/{lib_id}").json()
+    assert len(lib_detail_with_cover["preview_covers"]) == 1
+    assert BackgroundTaskRun.select().where(
+        BackgroundTaskRun.task_key == external_scan_service.EXTERNAL_LIBRARY_SCAN_TASK_KEY,
+        BackgroundTaskRun.mutex_key == f"external_scan_lib:{lib_id}",
+    ).exists()
+
+    # P1 同路径替换文件（external_file_id 变更）时必须刷新 storage_ref
+    state["entries_by_root"]["r1"][0] = ExternalScanEntry(
+        source_ref={"rel": "SONE-100/SONE-100.mp4", "replaced_id": "f1-replaced"},
+        relative_path="SONE-100/SONE-100.mp4",
+        name="SONE-100.mp4",
+        kind="video",
+        size_bytes=600_000_000,
+        modified_at=datetime(2025, 6, 1),
+        external_file_id="ext-f1-replaced",
+        content_sha1="e" * 40,
+    )
+    external_scan_service.scan_library(lib_id)
+    refreshed_media = Media.get(Media.movie == "SONE-100")
+    assert refreshed_media.external_file_id == "ext-f1-replaced"
+    assert refreshed_media.storage_ref["ext_id"] == "ext-f1-replaced"
+    assert refreshed_media.file_size_bytes == 600_000_000
+
+
+def test_leaf_season_auto_descendants_folder_meta_and_orphan_video_cleanup(
+    client, auth_headers, monkeypatch
+):
+    client.headers.update(auth_headers)
+    from src.model import Image, VideoItem
+    from src.service.playback import external_scan_service
+
+    state = {
+        "entries_by_root": {
+            "r1": [
+                ExternalScanEntry(
+                    source_ref={"rel": "番剧A/第一季/ep01.mp4"},
+                    relative_path="番剧A/第一季/ep01.mp4",
+                    name="ep01.mp4",
+                    kind="video",
+                    size_bytes=1024,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="ev1",
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "番剧A/第二季/ep02.mp4"},
+                    relative_path="番剧A/第二季/ep02.mp4",
+                    name="ep02.mp4",
+                    kind="video",
+                    size_bytes=2048,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="ev2",
+                ),
+            ]
+        },
+        "delete_media_calls": 0,
+    }
+    _register_fake_bundle(monkeypatch, state)
+
+    conn_id = client.post(
+        "/storage-connections",
+        json={"name": "视频连接2", "provider_key": "fakeext", "connection_config": {"token": "u4:s"}},
+    ).json()["id"]
+    lib_id = client.post(
+        "/media-libraries",
+        json={
+            "name": "视频分季库",
+            "connection_id": conn_id,
+            "library_mode": "external_scan",
+            "content_kind": "video",
+            "library_config": {
+                "scan_roots": [{"root_key": "r1", "root_ref": {"key": "r1"}, "display_path": "/v"}]
+            },
+        },
+    ).json()["id"]
+    external_scan_service.scan_library(lib_id)
+
+    # 不传 include_descendant_items 进入叶子分季目录「番剧A」，后端自动返回全部子孙视频
+    season_browse = client.get(
+        f"/media-libraries/{lib_id}/folders", params={"path": "番剧A"}
+    ).json()
+    assert len(season_browse["subfolders"]) == 2
+    assert season_browse["items"]["total"] == 2
+
+    # 设置目录封面后仅改 display_name，响应仍保留 cover_image
+    media_v1 = Media.get(Media.file_name == "ep01.mp4")
+    cover = Image.create(origin="v/c1.jpg", small="v/c1.jpg", medium="v/c1.jpg", large="v/c1.jpg")
+    VideoItem.update(cover_image=cover.id).where(VideoItem.id == media_v1.video_item_id).execute()
+    set_cover = client.put(
+        f"/media-libraries/{lib_id}/folder-meta",
+        json={"folder_path": "番剧A", "cover_media_id": media_v1.id},
+    )
+    assert set_cover.status_code == 200
+    assert set_cover.json()["cover_image"] is not None
+    rename_only = client.put(
+        f"/media-libraries/{lib_id}/folder-meta",
+        json={"folder_path": "番剧A", "display_name": "番剧A别名"},
+    )
+    assert rename_only.status_code == 200
+    assert rename_only.json()["display_name"] == "番剧A别名"
+    assert rename_only.json()["cover_image"] is not None
+
+    # 删除外部普通视频 Media 应同步清理孤立 VideoItem 且绝不删外部原片
+    assert VideoItem.select().count() == 2
+    del_resp = client.delete(f"/media/{media_v1.id}")
+    assert del_resp.status_code == 204
+    assert VideoItem.select().count() == 1
+    assert state["delete_media_calls"] == 0

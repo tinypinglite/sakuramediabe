@@ -10,10 +10,12 @@ from peewee import JOIN
 
 from src.common import build_signed_media_url
 from src.common.errors import ApiError
+from src.common.movie_numbers import parse_movie_number_from_text
 from src.common.runtime_time import utc_now_for_db
 from src.model import (
     LIBRARY_CONTENT_KIND_JAV,
     Actor,
+    BackgroundTaskRun,
     Image,
     Media,
     MediaLibrary,
@@ -177,7 +179,25 @@ def search_metadata(
     return metadata_search_service.search_by_number(movie_number)
 
 
-def _bind_media_to_movie(media: Media, movie: Movie) -> None:
+def _trigger_thumbnail_pipeline() -> None:
+    try:
+        from src.service.playback import media_thumbnail_service
+        from src.service.system import task_queue_service
+
+        task_queue_service.enqueue(
+            task_key=media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY,
+            trigger_type="scheduled",
+            conflict="skip",
+        )
+    except Exception as exc:
+        logger.warning("Trigger thumbnail pipeline after unmatched bind failed detail={}", exc)
+
+
+def _bind_media_to_movie(
+    media: Media, movie: Movie, *, trigger_thumbnails: bool = True
+) -> None:
+    from src.service.playback import media_thumbnail_storage
+
     tag_rules = media_tag_service.load_active_rules()
     with get_database().atomic():
         media.movie = movie
@@ -189,6 +209,9 @@ def _bind_media_to_movie(media: Media, movie: Movie) -> None:
         media.thumbnail_generation_state = Media.THUMBNAIL_STATE_PENDING
         media.save()
         media_tag_service.attach_matching_tags(media, tag_rules)
+        media_thumbnail_storage.adopt_for_media(media)
+    if trigger_thumbnails and media.thumbnail_generation_state == Media.THUMBNAIL_STATE_PENDING:
+        _trigger_thumbnail_pipeline()
 
 
 def match_media(
@@ -338,10 +361,30 @@ def update_status(
     return UnmatchedStatusUpdateResponse(updated_count=int(updated))
 
 
+def _active_retry_run_for_library(library_id: int) -> BackgroundTaskRun | None:
+    return (
+        BackgroundTaskRun.select()
+        .where(
+            BackgroundTaskRun.task_key == EXTERNAL_LIBRARY_UNMATCHED_RETRY_TASK_KEY,
+            BackgroundTaskRun.mutex_key == f"external_unmatched_retry:{library_id}",
+            BackgroundTaskRun.state.in_(("pending", "running")),
+        )
+        .order_by(BackgroundTaskRun.id.desc())
+        .first()
+    )
+
+
 def enqueue_retry(
     library_id: int, *, media_ids: list[int] | None = None
 ) -> MediaLibraryScanAcceptedResponse:
     library = _require_jav_scan_library(library_id)
+    existing = _active_retry_run_for_library(library.id)
+    if existing is not None:
+        return MediaLibraryScanAcceptedResponse(
+            task_run_id=existing.id,
+            task_key=existing.task_key,
+            state=existing.state,
+        )
     scope_key = external_scan_connection_scope_key(
         connection_id=library.connection_id
     )
@@ -349,6 +392,7 @@ def enqueue_retry(
         task_key=EXTERNAL_LIBRARY_UNMATCHED_RETRY_TASK_KEY,
         task_name=f"重试未匹配媒体 · {library.name}",
         trigger_type="manual",
+        mutex_key=f"external_unmatched_retry:{library.id}",
         scope_key=scope_key,
         params={
             "library_id": library.id,
@@ -364,6 +408,8 @@ def enqueue_retry(
 
 def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
     library = _require_jav_scan_library(int(params["library_id"]))
+    scan_cfg = dict(library.scan_settings or {})
+    fallback_online = bool(scan_cfg.get("fallback_online_scrape", True))
     media_ids = params.get("media_ids")
     query = Media.select().where(
         Media.library == library.id,
@@ -383,7 +429,15 @@ def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
     }
     with CatalogImportService() as catalog_import:
         for idx, media in enumerate(medias, start=1):
-            candidate_number = media.parsed_movie_number
+            candidate_number = (
+                media.parsed_movie_number
+                or parse_movie_number_from_text(media.file_name)
+                or (
+                    parse_movie_number_from_text(media.relative_path)
+                    if media.relative_path
+                    else ""
+                )
+            )
             if not candidate_number:
                 stats["failed"] += 1
             else:
@@ -391,19 +445,25 @@ def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     existing = find_movie_by_number(candidate_number)
                     if existing is not None:
                         movie = existing
-                    else:
+                    elif fallback_online:
                         movie, _ = MetadataSourceService.import_by_number(
                             candidate_number, catalog_import
                         )
-                    with media_operation_lock(MEDIA_LOCK, media.id):
-                        fresh = Media.get_or_none(Media.id == media.id)
-                        if (
-                            fresh is not None
-                            and fresh.match_status == Media.MATCH_STATUS_UNMATCHED
-                        ):
-                            _bind_media_to_movie(fresh, movie)
-                            stats["matched"] += 1
-                            stats["matched_media_added"] += 1
+                    else:
+                        stats["failed"] += 1
+                        movie = None
+                    if movie is not None:
+                        with media_operation_lock(MEDIA_LOCK, media.id):
+                            fresh = Media.get_or_none(Media.id == media.id)
+                            if (
+                                fresh is not None
+                                and fresh.match_status == Media.MATCH_STATUS_UNMATCHED
+                            ):
+                                _bind_media_to_movie(
+                                    fresh, movie, trigger_thumbnails=False
+                                )
+                                stats["matched"] += 1
+                                stats["matched_media_added"] += 1
                 except Exception as exc:
                     stats["failed"] += 1
                     logger.warning(
@@ -419,6 +479,8 @@ def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     text=f"重试未匹配 {idx}/{len(medias)}（成功 {stats['matched']} · 失败 {stats['failed']}）",
                     summary_patch=stats,
                 )
+    if stats["matched_media_added"] > 0:
+        _trigger_thumbnail_pipeline()
     return stats
 
 

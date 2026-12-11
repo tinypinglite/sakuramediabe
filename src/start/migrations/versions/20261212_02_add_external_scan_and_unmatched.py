@@ -10,7 +10,9 @@ def _has_constraint(database, table: str, constraint_name: str) -> bool:
         """
         SELECT 1
         FROM information_schema.table_constraints
-        WHERE table_name = %s AND constraint_name = %s
+        WHERE table_schema = current_schema()
+          AND table_name = %s
+          AND constraint_name = %s
         LIMIT 1
         """,
         (table, constraint_name),
