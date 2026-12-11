@@ -465,3 +465,94 @@ def test_fetch_plugins_uses_market_sha256_and_rejects_mismatch(tmp_path, monkeyp
     )
     with pytest.raises(_FETCH_MODULE.BundledPluginError, match="archive_checksum_mismatch"):
         _FETCH_MODULE.fetch_plugins(output_dir=tmp_path / "bad", http_get=bad_http_get)
+
+
+class _JavLibraryFakeManager(_FakePluginManager):
+    def install_zip(self, archive_path, *, sha256, enable):
+        self.install_calls.append((archive_path, sha256, enable))
+        return {"plugin_id": "sakuramedia_javlibrary_metadata"}
+
+
+def _javlibrary_bundle(tmp_path: Path) -> Path:
+    bundle_dir = tmp_path / "bundled"
+    bundle_dir.mkdir()
+    payload = b"javlibrary archive"
+    (bundle_dir / "sakuramedia_javlibrary_metadata-1.0.0.zip").write_bytes(payload)
+    entry = {
+        "plugin_id": "sakuramedia_javlibrary_metadata",
+        "filename": "sakuramedia_javlibrary_metadata-1.0.0.zip",
+        "version": "1.0.0",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    (bundle_dir / "official-plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": [entry]}), encoding="utf-8"
+    )
+    return bundle_dir
+
+
+@pytest.fixture
+def isolated_settings(monkeypatch):
+    from src.config import config as config_module
+    from src.plugins import bundled
+
+    current = config_module.Settings.model_validate(config_module.settings.model_dump())
+    saved: list[config_module.Settings] = []
+
+    def fake_update_settings(new_settings):
+        current.plugins = new_settings.plugins.model_copy(deep=True)
+        saved.append(new_settings)
+        return True
+
+    monkeypatch.setattr(bundled, "settings", current)
+    monkeypatch.setattr(bundled, "update_settings", fake_update_settings)
+    return current, saved
+
+
+def test_first_javlibrary_install_binds_empty_stats_and_review_sources(
+    tmp_path, isolated_settings
+):
+    current, _saved = isolated_settings
+    current.plugins.stats_source = None
+    current.plugins.review_source = None
+
+    result = install_bundled_plugins(
+        _javlibrary_bundle(tmp_path),
+        manager=_JavLibraryFakeManager(tmp_path / "plugins"),
+    )
+
+    assert result.installed == ("sakuramedia_javlibrary_metadata",)
+    assert current.plugins.stats_source == "sakuramedia_javlibrary_metadata"
+    assert current.plugins.review_source == "sakuramedia_javlibrary_metadata"
+
+
+def test_first_javlibrary_install_keeps_existing_bindings(tmp_path, isolated_settings):
+    current, _saved = isolated_settings
+    current.plugins.stats_source = "other_stats_plugin"
+    current.plugins.review_source = None
+
+    install_bundled_plugins(
+        _javlibrary_bundle(tmp_path),
+        manager=_JavLibraryFakeManager(tmp_path / "plugins"),
+    )
+
+    assert current.plugins.stats_source == "other_stats_plugin"
+    assert current.plugins.review_source == "sakuramedia_javlibrary_metadata"
+
+
+def test_javlibrary_upgrade_does_not_touch_bindings(tmp_path, isolated_settings):
+    current, saved = isolated_settings
+    current.plugins.stats_source = None
+    current.plugins.review_source = None
+    plugin_root = tmp_path / "plugins"
+    (plugin_root / "sakuramedia_javlibrary_metadata").mkdir(parents=True)
+    manager = _JavLibraryFakeManager(
+        plugin_root,
+        installed_versions={"sakuramedia_javlibrary_metadata": "0.9.0"},
+    )
+
+    result = install_bundled_plugins(_javlibrary_bundle(tmp_path), manager=manager)
+
+    assert result.upgraded == ("sakuramedia_javlibrary_metadata",)
+    assert saved == []
+    assert current.plugins.stats_source is None
+    assert current.plugins.review_source is None

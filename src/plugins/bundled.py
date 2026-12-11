@@ -6,6 +6,7 @@
 - 缺失时安装并启用；已安装时仅在镜像内版本更高时升级，保留 ``data/`` 与原有启停状态；
 - 同版本或已安装版本更高时跳过，不降级、不覆盖用户本地更新的代码；
 - 失败不阻断启动：单个插件失败只落盘记录，容器继续启动；
+- 首次安装内置 JavLibrary 时，把尚未绑定的互动数/评论来源默认绑定到它（已有绑定不覆盖）；
 - 索引本身缺失/损坏属于镜像产物问题，由调用方决定如何提示。
 """
 
@@ -19,6 +20,7 @@ from typing import Any
 
 from packaging.version import Version
 
+from src.config.config import Settings, settings, update_settings
 from src.plugins.installer import compute_sha256
 from src.plugins.manager import PluginManager
 from src.plugins.manifest import PLUGIN_ID_PATTERN
@@ -26,6 +28,7 @@ from src.plugins.manifest import PLUGIN_ID_PATTERN
 BUNDLED_INDEX_NAME = "official-plugins.json"
 BUNDLED_FAILURES_FILENAME = "bundled-plugin-failures.json"
 DEFAULT_BUNDLE_DIR = Path("/app/bundled-plugins")
+DEFAULT_STATS_REVIEW_SOURCE = "sakuramedia_javlibrary_metadata"
 _SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -181,6 +184,20 @@ def _upgrade_entry(
         )
 
 
+def _bind_default_stats_review_sources() -> None:
+    """互动数/评论是单来源能力：首次装上内置 JavLibrary 时，空着的绑定默认指向它。"""
+    if settings.plugins.stats_source and settings.plugins.review_source:
+        return
+    current = Settings.model_validate(settings.model_dump())
+    current.plugins.stats_source = (
+        current.plugins.stats_source or DEFAULT_STATS_REVIEW_SOURCE
+    )
+    current.plugins.review_source = (
+        current.plugins.review_source or DEFAULT_STATS_REVIEW_SOURCE
+    )
+    update_settings(current)
+
+
 def install_bundled_plugins(
     bundle_dir: Path = DEFAULT_BUNDLE_DIR,
     *,
@@ -232,6 +249,11 @@ def install_bundled_plugins(
             continue
         upgraded.append(entry.plugin_id)
 
+    if DEFAULT_STATS_REVIEW_SOURCE in installed:
+        try:
+            _bind_default_stats_review_sources()
+        except Exception as exc:  # 绑定失败不能阻断容器启动，用户可在插件页手动绑定
+            failures[f"{DEFAULT_STATS_REVIEW_SOURCE}:binding"] = str(exc)
     _write_failures(plugin_manager.root_dir, failures)
     return BundledInstallResult(
         index_available=True,
@@ -246,6 +268,7 @@ __all__ = [
     "BUNDLED_FAILURES_FILENAME",
     "BUNDLED_INDEX_NAME",
     "DEFAULT_BUNDLE_DIR",
+    "DEFAULT_STATS_REVIEW_SOURCE",
     "BundledInstallResult",
     "BundledPluginEntry",
     "BundledPluginError",
