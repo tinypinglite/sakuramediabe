@@ -86,6 +86,11 @@ def list_media_points(
     elif kind == MediaPointKind.VIDEO:
         kind_filter = MediaPoint.video_item_id.is_null(False)
         text_condition_builder = _video_title_conditions
+    elif kind == MediaPointKind.UNMATCHED:
+        kind_filter = (
+            MediaPoint.movie_number.is_null(True)
+            & MediaPoint.video_item_id.is_null(True)
+        )
     else:
         number_column = MediaPoint.movie_number
         text_condition_builder = _video_title_conditions

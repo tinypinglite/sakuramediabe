@@ -233,7 +233,7 @@ def migrate(database) -> None:
                 (connection_id,),
             ).fetchone()
             if existing_row is not None:
-                existing_cfg = _load_json_dict(existing_row[0])
+                existing_cfg = _parse_json_object(existing_row[0])
                 merged_existing = dict(existing_cfg)
                 changed = False
                 for k, v in conn_cfg.items():

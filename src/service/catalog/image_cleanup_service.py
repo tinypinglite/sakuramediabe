@@ -20,6 +20,8 @@ from src.common.media_paths import (
 from src.model import (
     Actor,
     Image,
+    LibraryFolderMeta,
+    Media,
     MediaPoint,
     MediaThumbnail,
     MediaThumbnailArchive,
@@ -61,6 +63,12 @@ def image_record_is_still_used(image: Image) -> bool:
         .exists()
         or VideoItem.select(VideoItem.id)
         .where(VideoItem.cover_image == image)
+        .exists()
+        or Media.select(Media.id)
+        .where(Media.preview_image == image)
+        .exists()
+        or LibraryFolderMeta.select(LibraryFolderMeta.id)
+        .where(LibraryFolderMeta.cover_image == image)
         .exists()
     )
 

@@ -35,7 +35,8 @@ from typing import Any
 GITHUB_API_ROOT = "https://api.github.com"
 MARKET_REPO = "tinypinglite/sakuramedia-plugin-market"
 MARKET_INDEX_URL = "https://tinypinglite.github.io/sakuramedia-plugin-market/index.json"
-SUPPORTED_HOST_API_VERSION = 18
+MIN_SUPPORTED_HOST_API_VERSION = 18
+SUPPORTED_HOST_API_VERSION = 21
 HTTP_TIMEOUT_SECONDS = 60.0
 # index.latest.version 是纯版本号；市场仓的 Release tag 是 <plugin_id>-v<version>。
 _TAG_PATTERN = re.compile(r"^v(?P<version>[0-9][0-9A-Za-z.+-]*)$")
@@ -85,11 +86,20 @@ class ResolvedPlugin:
 
 
 # Official plugins bundled into release images. Only list plugins whose latest
-# market release targets Host API 18.
+# market release targets a supported Host API version.
 BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
-    # 元数据源的顺序即首次启动的默认调用顺序：JavBus 在 AVMOO 之前。
-    BundledPluginSpec("sakuramedia_javbus_metadata"),
+    # 元数据源的顺序即首次启动的默认调用顺序：
+    # JavBus → JavLibrary → DMM / FANZA → AVMOO → FC2 → FC2CMADB。
+    BundledPluginSpec(
+        "sakuramedia_javbus_metadata",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec("sakuramedia_javlibrary_metadata"),
+    BundledPluginSpec("sakuramedia_dmm_metadata"),
     BundledPluginSpec("sakuramedia_avmoo_metadata"),
+    BundledPluginSpec("sakuramedia_fc2_metadata"),
+    BundledPluginSpec("sakuramedia_fc2cmadb_metadata"),
     BundledPluginSpec(
         "sakuramedia_local_provider",
         release_repo="tinypinglite/sakuramedia-open-plugins",
@@ -273,11 +283,19 @@ def _parse_market_latest(
         raise BundledPluginError(
             f"market_index_invalid: plugin_id={spec.plugin_id} version={version!r}"
         )
-    if host_api_version != SUPPORTED_HOST_API_VERSION:
+    if (
+        not isinstance(host_api_version, int)
+        or isinstance(host_api_version, bool)
+        or not (
+            MIN_SUPPORTED_HOST_API_VERSION
+            <= host_api_version
+            <= SUPPORTED_HOST_API_VERSION
+        )
+    ):
         raise BundledPluginError(
             "market_index_incompatible: "
             f"plugin_id={spec.plugin_id} host_api_version={host_api_version} "
-            f"expected={SUPPORTED_HOST_API_VERSION}"
+            f"expected=[{MIN_SUPPORTED_HOST_API_VERSION},{SUPPORTED_HOST_API_VERSION}]"
         )
     if not isinstance(download_url, str) or not download_url.startswith("https://"):
         raise BundledPluginError(

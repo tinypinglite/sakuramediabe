@@ -163,11 +163,25 @@ def _plugin_zip(plugin_id: str, version: str) -> bytes:
 def test_bundled_plugin_order_and_minimal_set():
     assert [spec.plugin_id for spec in _FETCH_MODULE.BUNDLED_PLUGINS] == [
         "sakuramedia_javbus_metadata",
+        "sakuramedia_javlibrary_metadata",
+        "sakuramedia_dmm_metadata",
         "sakuramedia_avmoo_metadata",
+        "sakuramedia_fc2_metadata",
+        "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_local_provider",
         "sakuramedia_javdb_ranking",
         "sakuramedia_more_rank_movies",
     ]
+    open_plugin_ids = {
+        spec.plugin_id
+        for spec in _FETCH_MODULE.BUNDLED_PLUGINS
+        if spec.release_repo == "tinypinglite/sakuramedia-open-plugins"
+        and spec.uses_prefixed_tags
+    }
+    assert open_plugin_ids == {
+        "sakuramedia_javbus_metadata",
+        "sakuramedia_local_provider",
+    }
 
 
 def test_existing_directory_without_manifest_is_skipped(tmp_path):
@@ -276,6 +290,11 @@ def test_resolve_plugins_reads_market_and_external_entries_with_single_fetch(mon
         (
             {},
             [_market_entry("demo_plugin", host_api_version=17)],
+            "market_index_incompatible",
+        ),
+        (
+            {},
+            [_market_entry("demo_plugin", host_api_version=22)],
             "market_index_incompatible",
         ),
         (

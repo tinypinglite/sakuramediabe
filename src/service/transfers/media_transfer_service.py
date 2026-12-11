@@ -101,7 +101,15 @@ def _validated_source(media_ids: list[int]) -> tuple[list[Media], MediaLibrary]:
             "media_transfer_source_library_mismatch",
             "源媒体必须属于同一媒体库",
         )
-    return medias, MediaLibrary.get_by_id(next(iter(source_library_ids)))
+    source_library = MediaLibrary.get_by_id(next(iter(source_library_ids)))
+    if source_library.library_mode != "managed":
+        raise ApiError(
+            422,
+            "media_transfer_source_external_scan_forbidden",
+            "外部扫描媒体库不支持跨库迁出",
+            {"library_id": source_library.id},
+        )
+    return medias, source_library
 
 
 def _validated_request(
@@ -323,6 +331,7 @@ def _transfer_single_media(
     target_storage,
     summary: dict[str, Any],
     reporter,
+    source_is_managed: bool = True,
     throttle_state: dict[str, Any] | None = None,
 ) -> None:
     """在单媒体锁内执行一条媒体的两阶段迁移（stage → switch → finalize → cleanup）。"""
@@ -429,7 +438,10 @@ def _transfer_single_media(
                     phase_reason = "target_verification_failed"
                     target_storage.finalize_transfer(receipt=staged.receipt)
                     phase_reason = "source_cleanup_failed"
-                    source_storage.cleanup_transfer_source(media=original, source=source)
+                    if source_is_managed:
+                        source_storage.cleanup_transfer_source(
+                            media=original, source=source
+                        )
         except Exception as exc:
             if (
                 not switch_attempted
@@ -604,6 +616,13 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
             for library_id in sorted({source_id, request.target_library_id}):
                 batch.enter_context(media_operation_lock(LIBRARY_LOCK, library_id))
             source_library = MediaLibrary.get_by_id(source_id)
+            if source_library.library_mode != "managed":
+                raise ApiError(
+                    422,
+                    "media_transfer_source_external_scan_forbidden",
+                    "外部扫描媒体库不支持跨库迁出",
+                    {"library_id": source_library.id},
+                )
             target_library = MediaLibrary.get_by_id(request.target_library_id)
             source_storage = _storage_for(source_library)
             target_storage = _storage_for(target_library)
@@ -629,6 +648,7 @@ def execute(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     target_storage=target_storage,
                     summary=summary,
                     reporter=reporter,
+                    source_is_managed=source_library.library_mode == "managed",
                     throttle_state=throttle_state,
                 )
             if throttle_state["dirty_completed"] is not None:

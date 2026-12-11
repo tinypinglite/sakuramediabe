@@ -17,6 +17,7 @@ from loguru import logger
 from PIL import Image as PillowImage
 from PIL import UnidentifiedImageError
 
+from src.common import normalize_movie_number
 from src.common.errors import ApiError
 from src.common.media_formats import (
     is_supported_video_file_name,
@@ -64,9 +65,13 @@ from src.service.catalog.nfo_import_service import (
     is_dedicated_movie_directory,
     load_nfo_for_entry,
     match_sidecar_images,
+    match_sidecar_nfo,
     strip_multipart_suffix,
 )
-from src.service.catalog.plugin_sources import MetadataSourceError, MetadataSourceService
+from src.service.catalog.plugin_sources import (
+    MetadataSourceError,
+    MetadataSourceService,
+)
 from src.service.helpers import find_movie_by_number
 from src.service.playback import (
     media_library_service,
@@ -179,6 +184,24 @@ def enqueue_scan(
     )
 
 
+def _latest_failed_scan_at(library_id: int) -> datetime | None:
+    run = (
+        BackgroundTaskRun.select(
+            BackgroundTaskRun.finished_at, BackgroundTaskRun.updated_at
+        )
+        .where(
+            BackgroundTaskRun.task_key == EXTERNAL_LIBRARY_SCAN_TASK_KEY,
+            BackgroundTaskRun.mutex_key == f"external_scan_lib:{library_id}",
+            BackgroundTaskRun.state == "failed",
+        )
+        .order_by(BackgroundTaskRun.id.desc())
+        .first()
+    )
+    if run is None:
+        return None
+    return run.finished_at or run.updated_at
+
+
 def _due_auto_scan_libraries() -> list[MediaLibrary]:
     now = utc_now_for_db()
     due: list[MediaLibrary] = []
@@ -196,6 +219,11 @@ def _due_auto_scan_libraries() -> list[MediaLibrary]:
             now - library.last_scan_at < timedelta(minutes=interval_minutes)
         ):
             continue
+        # 失败退避：避免 Cookie 失效或离线时按 5 分钟 cron 无限重试。
+        failure_cooldown = timedelta(minutes=min(max(interval_minutes, 15), 60))
+        latest_failed = _latest_failed_scan_at(library.id)
+        if latest_failed is not None and (now - latest_failed < failure_cooldown):
+            continue
         if _active_scan_run_for_library(library.id) is not None:
             continue
         due.append(library)
@@ -210,8 +238,15 @@ def enqueue_due_auto_scans() -> dict[str, int]:
     due = _due_auto_scan_libraries()
     queued = 0
     for library in due:
-        enqueue_scan(library.id, trigger_type="scheduled", allow_empty_root=False)
-        queued += 1
+        try:
+            enqueue_scan(library.id, trigger_type="scheduled", allow_empty_root=False)
+            queued += 1
+        except Exception as exc:
+            logger.warning(
+                "Enqueue due auto scan failed library_id={} detail={}",
+                library.id,
+                exc,
+            )
     return {"due_libraries": len(due), "queued_scans": queued}
 
 
@@ -459,6 +494,17 @@ def _compute_local_file_hash_if_fast(
         media.save(only=[Media.file_hash])
 
 
+def _sidecar_nfo_fingerprint(
+    entry: ExternalScanEntry,
+    sidecars: DirSidecarIndex,
+    *,
+    enabled: bool,
+) -> str | None:
+    if not enabled:
+        return None
+    return compute_nfo_fingerprint(match_sidecar_nfo(entry, sidecars))
+
+
 def _resolve_jav_movie_for_entry(
     *,
     library: MediaLibrary,
@@ -468,15 +514,19 @@ def _resolve_jav_movie_for_entry(
     scan_cfg: dict[str, Any],
     actor_lookup: ActorLookupIndex,
     catalog_import: CatalogImportService,
+    supports_sidecars: bool = True,
+    online_scrape_cache: dict[str, tuple[Movie | None, str | None]] | None = None,
 ) -> tuple[Movie | None, str | None, str | None, str, str | None]:
     """三段 JAV 元数据管线：NFO → 可选在线回退 → unmatched。
 
     返回 (movie, parsed_movie_number, nfo_fingerprint, error_reason_or_empty, error_detail_or_none)。
     """
-    prefer_nfo = bool(scan_cfg.get("prefer_local_nfo", True))
+    prefer_nfo = supports_sidecars and bool(scan_cfg.get("prefer_local_nfo", True))
     fallback_online = bool(scan_cfg.get("fallback_online_scrape", True))
-    lock_nfo = bool(scan_cfg.get("lock_nfo_metadata", True))
-    import_extrafanart = bool(scan_cfg.get("import_sidecar_extrafanart", False))
+    lock_nfo = supports_sidecars and bool(scan_cfg.get("lock_nfo_metadata", True))
+    import_extrafanart = supports_sidecars and bool(
+        scan_cfg.get("import_sidecar_extrafanart", False)
+    )
 
     fallback_number = parse_movie_number_from_text(
         f"{entry.name} {entry.relative_path}"
@@ -490,7 +540,7 @@ def _resolve_jav_movie_for_entry(
             read_bytes=lambda target, limit: _safe_read_sidecar(storage, target, limit),
             fallback_number=fallback_number,
         )
-    nfo_fp = compute_nfo_fingerprint(nfo_entry)
+    nfo_fp = compute_nfo_fingerprint(nfo_entry) if supports_sidecars else None
 
     if parsed_nfo is not None:
         cover_e, poster_e, plot_es = match_sidecar_images(
@@ -541,13 +591,26 @@ def _resolve_jav_movie_for_entry(
             candidate_number,
             nfo_fp,
             "scrape_disabled",
-            "未找到有效 NFO 且已关闭无 NFO 在线回退刮削",
+            (
+                "未找到有效 NFO 且已关闭无 NFO 在线回退刮削"
+                if supports_sidecars
+                else "已关闭在线刮削"
+            ),
         )
+
+    number_key = normalize_movie_number(candidate_number)
+    if online_scrape_cache is not None and number_key in online_scrape_cache:
+        movie, err_detail = online_scrape_cache[number_key]
+        if movie is not None:
+            return movie, movie.movie_number, nfo_fp, "", None
+        return None, candidate_number, nfo_fp, "metadata_fetch_failed", err_detail
 
     try:
         movie, _created = MetadataSourceService.import_by_number(
             candidate_number, catalog_import
         )
+        if online_scrape_cache is not None and number_key:
+            online_scrape_cache[number_key] = (movie, None)
         return movie, movie.movie_number, nfo_fp, "", None
     except (MetadataSourceError, Exception) as exc:
         logger.warning(
@@ -556,6 +619,8 @@ def _resolve_jav_movie_for_entry(
             candidate_number,
             exc,
         )
+        if online_scrape_cache is not None and number_key:
+            online_scrape_cache[number_key] = (None, str(exc))
         return None, candidate_number, nfo_fp, "metadata_fetch_failed", str(exc)
 
 
@@ -717,15 +782,12 @@ def scan_library(
                         if entry.size_bytes < min_size:
                             continue
                         video_count_by_root[root.root_key] += 1
-                        if (
-                            settle_seconds > 0
-                            and entry.modified_at is not None
-                            and (now_utc - entry.modified_at).total_seconds()
-                            < settle_seconds
-                        ):
-                            deferred_keys.add((root.root_key, rel))
-                            stats["deferred_writing"] += 1
-                            continue
+                        if settle_seconds > 0 and entry.modified_at is not None:
+                            age_seconds = (now_utc - entry.modified_at).total_seconds()
+                            if 0 <= age_seconds < settle_seconds:
+                                deferred_keys.add((root.root_key, rel))
+                                stats["deferred_writing"] += 1
+                                continue
                         videos_by_key[(root.root_key, rel)] = entry
             except ProviderOperationError as exc:
                 # 扫描中途触发风控/断链，绝不进入 Phase 4 标失效！
@@ -738,7 +800,18 @@ def scan_library(
             entries_by_root[root.root_key] = normalized_entries
 
         stats["scanned_videos"] = len(videos_by_key)
-        sidecars_by_dir = _build_sidecar_index(entries_by_root, videos_by_key)
+        supports_sidecars = media_library_service.supports_external_scan_sidecars(
+            library.provider_key
+        )
+        is_local_storage = library.provider_key == "local"
+        sidecars_by_dir = (
+            _build_sidecar_index(entries_by_root, videos_by_key)
+            if supports_sidecars
+            else {}
+        )
+        check_nfo_fp = (
+            supports_sidecars and library.content_kind == LIBRARY_CONTENT_KIND_JAV
+        )
 
         # 加载存量 Media
         existing_medias = list(
@@ -790,14 +863,8 @@ def scan_library(
                 (media.scan_root_key, _folder_of(entry.relative_path)),
                 DirSidecarIndex(),
             )
-            nfo_fp = compute_nfo_fingerprint(
-                load_nfo_for_entry(
-                    video_entry=entry,
-                    sidecars=dir_sidecars,
-                    read_bytes=lambda _e, _l: None,
-                )[0]
-                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
-                else None
+            nfo_fp = _sidecar_nfo_fingerprint(
+                entry, dir_sidecars, enabled=check_nfo_fp
             )
 
             updates: dict[str, Any] = {}
@@ -808,6 +875,7 @@ def scan_library(
                 (entry.external_file_id and media.external_file_id != entry.external_file_id)
                 or (entry.size_bytes and media.file_size_bytes != entry.size_bytes)
             )
+            reindexed_ok = not file_replaced
             if file_replaced:
                 try:
                     reindexed = storage.index_external_media(
@@ -826,6 +894,30 @@ def scan_library(
                         updates["external_file_id"] = reindexed.external_file_id
                     updates["file_hash"] = None
                     updates["thumbnail_generation_state"] = Media.THUMBNAIL_STATE_PENDING
+                    reindexed_ok = True
+                    # 清除旧缩略图行，确保缩略图流水线按最新文件重建。
+                    old_thumb_image_ids = [
+                        img_id
+                        for (img_id,) in MediaThumbnail.select(MediaThumbnail.image_id)
+                        .where(MediaThumbnail.media == media.id)
+                        .tuples()
+                    ]
+                    if old_thumb_image_ids:
+                        from src.service.catalog import image_cleanup_service
+
+                        obsolete_thumb_paths: set[str] = set()
+                        MediaThumbnail.delete().where(
+                            MediaThumbnail.media == media.id
+                        ).execute()
+                        for img in Image.select().where(
+                            Image.id.in_(old_thumb_image_ids)
+                        ):
+                            obsolete_thumb_paths |= (
+                                image_cleanup_service.delete_image_record_if_unused(img)
+                            )
+                        image_cleanup_service.delete_obsolete_image_files(
+                            obsolete_thumb_paths
+                        )
                 except Exception as exc:
                     logger.warning(
                         "External scan P1 re-index failed media_id={} path={} detail={}",
@@ -833,10 +925,11 @@ def scan_library(
                         entry.relative_path,
                         exc,
                     )
-            if entry.external_file_id and media.external_file_id != entry.external_file_id:
-                updates.setdefault("external_file_id", entry.external_file_id)
-            if entry.size_bytes and media.file_size_bytes != entry.size_bytes:
-                updates.setdefault("file_size_bytes", entry.size_bytes)
+            if reindexed_ok:
+                if entry.external_file_id and media.external_file_id != entry.external_file_id:
+                    updates.setdefault("external_file_id", entry.external_file_id)
+                if entry.size_bytes and media.file_size_bytes != entry.size_bytes:
+                    updates.setdefault("file_size_bytes", entry.size_bytes)
             hashes = normalize_content_hashes(entry)
             for h_key, h_val in hashes.items():
                 if getattr(media, h_key) != h_val:
@@ -850,7 +943,10 @@ def scan_library(
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
-                and (media.file_name != entry.name or nfo_fp != media.nfo_fingerprint)
+                and (
+                    media.file_name != entry.name
+                    or (check_nfo_fp and nfo_fp != media.nfo_fingerprint)
+                )
             ):
                 rematch_queue.append((media, media.scan_root_key, entry))
 
@@ -862,6 +958,8 @@ def scan_library(
                 snapshot_by_ext_id[ext_id].append(key)
 
         for media in list(unmatched_existing_by_id.values()):
+            if media.scan_root_key in protected_empty_roots:
+                continue
             if not media.external_file_id:
                 continue
             candidates = snapshot_by_ext_id.get(media.external_file_id, ())
@@ -872,21 +970,26 @@ def scan_library(
                 continue
             target_root_key, target_rel = target_key
             entry = videos_by_key[target_key]
+            try:
+                reindexed = storage.index_external_media(
+                    entry=entry, probe_metadata=False
+                )
+            except Exception as exc:
+                logger.warning(
+                    "External scan P2 relink failed media_id={} path={} detail={}",
+                    media.id,
+                    entry.relative_path,
+                    exc,
+                )
+                continue
             unmatched_snapshot_keys.discard(target_key)
             unmatched_existing_by_id.pop(media.id, None)
 
             old_name = media.file_name
-            reindexed = storage.index_external_media(entry=entry, probe_metadata=False)
             folder = _folder_of(target_rel)
             dir_sidecars = sidecars_by_dir.get((target_root_key, folder)) or DirSidecarIndex()
-            nfo_fp = compute_nfo_fingerprint(
-                load_nfo_for_entry(
-                    video_entry=entry,
-                    sidecars=dir_sidecars,
-                    read_bytes=lambda _e, _l: None,
-                )[0]
-                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
-                else None
+            nfo_fp = _sidecar_nfo_fingerprint(
+                entry, dir_sidecars, enabled=check_nfo_fp
             )
             updates = {
                 "scan_root_key": target_root_key,
@@ -904,13 +1007,18 @@ def scan_library(
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
-                and (old_name != entry.name or nfo_fp != media.nfo_fingerprint)
+                and (
+                    old_name != entry.name
+                    or (check_nfo_fp and nfo_fp != media.nfo_fingerprint)
+                )
             ):
                 rematch_queue.append((media, target_root_key, entry))
 
         # P3: 原生内容 hash 唯一配对重链（跨盘拷贝 / inode 变化）
         existing_by_hash: dict[tuple[str, str, int], list[Media]] = defaultdict(list)
         for media in unmatched_existing_by_id.values():
+            if media.scan_root_key in protected_empty_roots:
+                continue
             h_key = _native_hash_key(media)
             if h_key is not None:
                 existing_by_hash[h_key].append(media)
@@ -935,21 +1043,26 @@ def scan_library(
                 continue
             target_root_key, target_rel = target_key
             entry = videos_by_key[target_key]
+            try:
+                reindexed = storage.index_external_media(
+                    entry=entry, probe_metadata=False
+                )
+            except Exception as exc:
+                logger.warning(
+                    "External scan P3 relink failed media_id={} path={} detail={}",
+                    media.id,
+                    entry.relative_path,
+                    exc,
+                )
+                continue
             unmatched_snapshot_keys.discard(target_key)
             unmatched_existing_by_id.pop(media.id, None)
 
             old_name = media.file_name
-            reindexed = storage.index_external_media(entry=entry, probe_metadata=False)
             folder = _folder_of(target_rel)
             dir_sidecars = sidecars_by_dir.get((target_root_key, folder)) or DirSidecarIndex()
-            nfo_fp = compute_nfo_fingerprint(
-                load_nfo_for_entry(
-                    video_entry=entry,
-                    sidecars=dir_sidecars,
-                    read_bytes=lambda _e, _l: None,
-                )[0]
-                if library.content_kind == LIBRARY_CONTENT_KIND_JAV
-                else None
+            nfo_fp = _sidecar_nfo_fingerprint(
+                entry, dir_sidecars, enabled=check_nfo_fp
             )
             updates = {
                 "scan_root_key": target_root_key,
@@ -968,7 +1081,10 @@ def scan_library(
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
-                and (old_name != entry.name or nfo_fp != media.nfo_fingerprint)
+                and (
+                    old_name != entry.name
+                    or (check_nfo_fp and nfo_fp != media.nfo_fingerprint)
+                )
             ):
                 rematch_queue.append((media, target_root_key, entry))
 
@@ -996,6 +1112,9 @@ def scan_library(
         )
 
         with CatalogImportService() as catalog_import:
+            # 单线程逐条处理时记录本轮已刮削番号，避免同一影片多段视频重复请求在线源。
+            online_scrape_cache: dict[str, tuple[Movie | None, str | None]] = {}
+
             for root_key, rel_path in new_keys:
                 completed_work += 1
                 entry = videos_by_key[(root_key, rel_path)]
@@ -1038,12 +1157,18 @@ def scan_library(
                         )
                         if media.file_hash:
                             media_thumbnail_storage.adopt_for_media(media)
-                        if not _save_video_sidecar_cover(
-                            video,
-                            storage=storage,
-                            video_entry=entry,
-                            sidecars=dir_sidecars,
-                        ):
+                        sidecar_cover_saved = (
+                            _save_video_sidecar_cover(
+                                video,
+                                storage=storage,
+                                video_entry=entry,
+                                sidecars=dir_sidecars,
+                            )
+                            if supports_sidecars
+                            else False
+                        )
+                        # 网盘扫描期不额外拉取 4 MiB Range 抽首帧，交由后续缩略图任务用本地首张缩略图补齐封面。
+                        if not sidecar_cover_saved and is_local_storage:
                             _generate_video_cover_from_storage(
                                 storage=storage, video=video, media=media
                             )
@@ -1059,6 +1184,8 @@ def scan_library(
                                 scan_cfg=scan_cfg,
                                 actor_lookup=actor_lookup,
                                 catalog_import=catalog_import,
+                                supports_sidecars=supports_sidecars,
+                                online_scrape_cache=online_scrape_cache,
                             )
                         )
                         if movie is not None:
@@ -1091,7 +1218,9 @@ def scan_library(
                             )
                             if media.file_hash:
                                 media_thumbnail_storage.adopt_for_media(media)
-                            if scan_cfg.get("import_sidecar_subtitles", True):
+                            if supports_sidecars and scan_cfg.get(
+                                "import_sidecar_subtitles", True
+                            ):
                                 _import_matching_subtitles(
                                     storage=storage,
                                     movie=movie,
@@ -1129,9 +1258,10 @@ def scan_library(
                             _compute_local_file_hash_if_fast(
                                 library=library, storage=storage, media=media
                             )
-                            generate_unmatched_preview_image(
-                                storage=storage, media=media
-                            )
+                            if is_local_storage:
+                                generate_unmatched_preview_image(
+                                    storage=storage, media=media
+                                )
                             stats["unmatched_added"] += 1
                 except Exception as exc:
                     stats["failed"] += 1
@@ -1164,6 +1294,8 @@ def scan_library(
                             scan_cfg=scan_cfg,
                             actor_lookup=actor_lookup,
                             catalog_import=catalog_import,
+                            supports_sidecars=supports_sidecars,
+                            online_scrape_cache=online_scrape_cache,
                         )
                     )
                     if movie is not None:
@@ -1179,7 +1311,9 @@ def scan_library(
                             )
                             media.save()
                             media_tag_service.attach_matching_tags(media, tag_rules)
-                        if scan_cfg.get("import_sidecar_subtitles", True):
+                        if supports_sidecars and scan_cfg.get(
+                            "import_sidecar_subtitles", True
+                        ):
                             _import_matching_subtitles(
                                 storage=storage,
                                 movie=movie,

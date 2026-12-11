@@ -19,6 +19,7 @@ class MediaSummaryResource(SchemaModel):
     media_id: int = Field(validation_alias="id")
     library_id: int | None = None
     library_name: str | None = None
+    library_mode: str = "managed"
     provider_key: str | None = None
     file_name: str = ""
     resolution: str | None = None

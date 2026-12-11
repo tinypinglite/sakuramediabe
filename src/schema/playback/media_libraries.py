@@ -64,6 +64,7 @@ class MediaLibraryProviderResource(SchemaModel):
         default_factory=list
     )
     supports_external_scan: bool = False
+    supports_external_scan_sidecars: bool = False
     external_scan_config_fields: list[MediaProviderConfigFieldResource] = Field(
         default_factory=list
     )

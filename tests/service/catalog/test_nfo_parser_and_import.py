@@ -207,3 +207,39 @@ def test_import_movie_from_nfo_respects_field_ownership_and_reuses_actors(
     assert created2 is False
     assert movie2.id == movie.id
     assert Movie.get_by_id(movie.id).title == "人工修改标题"
+
+
+def test_nfo_mixed_dir_and_release_date_regression():
+    mixed_entries = [
+        ExternalScanEntry(
+            source_ref={"rel": "SSIS-001.mp4"},
+            relative_path="SSIS-001.mp4",
+            name="SSIS-001.mp4",
+            kind="video",
+            size_bytes=1024,
+            modified_at=None,
+        ),
+        ExternalScanEntry(
+            source_ref={"rel": "random_clip.mp4"},
+            relative_path="random_clip.mp4",
+            name="random_clip.mp4",
+            kind="video",
+            size_bytes=2048,
+            modified_at=None,
+        ),
+    ]
+    assert is_dedicated_movie_directory(mixed_entries) is False
+
+    xml = b"""<movie>
+    <num>SSIS-009</num>
+    <title>Date Regression</title>
+    <premiered>2024-1-2 10:00</premiered>
+    </movie>"""
+    parsed = parse_movie_nfo(xml)
+    assert parsed is not None
+    assert parsed.release_date is not None
+    assert (parsed.release_date.year, parsed.release_date.month, parsed.release_date.day) == (
+        2024,
+        1,
+        2,
+    )

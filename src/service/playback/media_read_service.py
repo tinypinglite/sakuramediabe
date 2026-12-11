@@ -63,6 +63,7 @@ def list_movie_media_summaries(
             Media.id,
             Media.library.alias("library_id"),
             MediaLibrary.name.alias("library_name"),
+            MediaLibrary.library_mode,
             MediaLibrary.provider_key,
             Media.file_name,
             Media.resolution,
@@ -192,6 +193,7 @@ def list_media_detail_items(
             )
             media.playback_deliveries = list(bundle.playback_deliveries)
         media.library_name = media.library.name
+        media.library_mode = media.library.library_mode
         media.provider_key = media.library.provider_key
         resources.append(MovieMediaResource.from_attributes_model(media))
     return resources

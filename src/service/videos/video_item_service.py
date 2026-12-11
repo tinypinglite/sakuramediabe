@@ -21,6 +21,7 @@ from src.common.runtime_time import utc_now_for_db
 from src.model import (
     Image,
     Media,
+    MediaLibrary,
     MediaThumbnail,
     VideoCollection,
     VideoCollectionItem,
@@ -228,6 +229,7 @@ def to_list_item(
     file_size_bytes: int = 0,
     cover_width: int | None = None,
     cover_height: int | None = None,
+    library_mode: str = "managed",
     collections: list[VideoCollectionRef] | None = None,
 ) -> VideoItemListItemResource:
     return VideoItemListItemResource(
@@ -244,6 +246,7 @@ def to_list_item(
         cover_height=cover_height,
         media_count=media_count,
         can_play=can_play,
+        library_mode=library_mode,
         collections=collections or [],
         created_at=video.created_at,
         updated_at=video.updated_at,
@@ -281,12 +284,16 @@ def list_videos(
     order_by = build_video_order(
         sort, first_media=first_media, default_sort="created_at:desc"
     )
+    first_library = MediaLibrary.alias()
     videos = list(
         base_query.select_extend(
             Image,
             fn.COALESCE(first_media.duration_seconds, 0).alias("first_duration_seconds"),
             fn.COALESCE(first_media.file_size_bytes, 0).alias("first_file_size_bytes"),
             fn.COALESCE(first_media.resolution, "").alias("first_resolution"),
+            fn.COALESCE(first_library.library_mode, "managed").alias(
+                "first_library_mode"
+            ),
         )
         .join(Image, JOIN.LEFT_OUTER, on=(VideoItem.cover_image == Image.id))
         .switch(VideoItem)
@@ -295,6 +302,11 @@ def list_videos(
             first_media,
             JOIN.LEFT_OUTER,
             on=(first_media.id == first_media_id.c.first_media_id),
+        )
+        .join(
+            first_library,
+            JOIN.LEFT_OUTER,
+            on=(first_media.library == first_library.id),
         )
         .order_by(*order_by)
         .offset((page - 1) * page_size)
@@ -314,6 +326,7 @@ def list_videos(
                 file_size_bytes=video.first_file_size_bytes,
                 cover_width=cover_width,
                 cover_height=cover_height,
+                library_mode=video.first_library_mode or "managed",
                 collections=collections_map.get(video.id, []),
             )
         )
@@ -345,6 +358,11 @@ def get_video_detail(video_id: int) -> VideoItemDetailResource:
         cover_height=cover_height,
         media_count=len(media_items),
         can_play=can_play,
+        library_mode=(
+            first_media.library_mode
+            if first_media is not None
+            else (media_items[0].library_mode if media_items else "managed")
+        ),
         collections=collections,
         created_at=video.created_at,
         updated_at=video.updated_at,

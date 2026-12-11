@@ -873,6 +873,10 @@ def supports_external_scan_bundle(bundle: object) -> bool:
     return bool(getattr(bundle, "supports_external_scan", False))
 
 
+def supports_external_scan_sidecars_bundle(bundle: object) -> bool:
+    return bool(getattr(bundle, "supports_external_scan_sidecars", False))
+
+
 _EXTERNAL_SCAN_METHODS: tuple[str, ...] = (
     "validate_scan_roots",
     "check_scan_root_available",
@@ -920,6 +924,11 @@ class MediaProviderRegistry:
         """Whether the active bundle declares external read-only scan support."""
         entry = self._bundles.get(provider_key)
         return entry is not None and supports_external_scan_bundle(entry[1])
+
+    def supports_external_scan_sidecars(self, provider_key: str) -> bool:
+        """Whether the active bundle allows reading external scan sidecars (NFO/images/subtitles)."""
+        entry = self._bundles.get(provider_key)
+        return entry is not None and supports_external_scan_sidecars_bundle(entry[1])
 
     def supports_torrent_bytes(self, provider_key: str) -> bool:
         """Whether the active download component accepts uploaded torrent bytes."""
@@ -1111,6 +1120,7 @@ __all__ = [
     "supports_connection_ops",
     "supports_download_quota",
     "supports_external_scan_bundle",
+    "supports_external_scan_sidecars_bundle",
     "supports_external_scan_storage",
     "supports_import_source_validation",
     "supports_media_transfer_source",

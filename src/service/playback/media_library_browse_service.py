@@ -232,7 +232,12 @@ def browse_folders(
     page_size: int = 40,
 ) -> LibraryFolderBrowseResource:
     library = require_library(library_id)
-    validate_page(page, page_size, error_code="invalid_folder_browse_filter")
+    validate_page(
+        page,
+        page_size,
+        error_code="invalid_folder_browse_filter",
+        max_page_size=200,
+    )
     current_path = _normalize_folder_path(path)
     sub_filter = (
         DIRECT_SUBFOLDER_SENTINEL
@@ -527,6 +532,7 @@ def upsert_folder_meta(
         LibraryFolderMeta.library == library.id,
         LibraryFolderMeta.folder_path == folder_path,
     )
+    obsolete_image_paths: set[str] = set()
     if existing is None:
         existing = LibraryFolderMeta.create(
             library=library,
@@ -535,12 +541,27 @@ def upsert_folder_meta(
             cover_media=cover_media,
         )
     else:
+        old_cover_image = (
+            existing.cover_image
+            if payload.cover_media_id is not None and existing.cover_image_id is not None
+            else None
+        )
         if payload.display_name is not None:
             existing.display_name = display_name
         if payload.cover_media_id is not None:
             existing.cover_media = cover_media
             existing.cover_image = None
         existing.save()
+        if old_cover_image is not None:
+            from src.service.catalog import image_cleanup_service
+
+            obsolete_image_paths |= image_cleanup_service.delete_image_record_if_unused(
+                old_cover_image
+            )
+    if obsolete_image_paths:
+        from src.service.catalog import image_cleanup_service
+
+        image_cleanup_service.delete_obsolete_image_files(obsolete_image_paths)
 
     cover_img: ImageResource | None = None
     if existing.cover_image_id is not None:
@@ -566,10 +587,21 @@ def delete_folder_meta(library_id: int, *, folder_path: str) -> None:
     normalized = _normalize_folder_path(folder_path)
     if not normalized:
         raise ApiError(422, "invalid_folder_path", "目录路径不能为空")
-    LibraryFolderMeta.delete().where(
+    existing = LibraryFolderMeta.get_or_none(
         LibraryFolderMeta.library == library.id,
         LibraryFolderMeta.folder_path == normalized,
-    ).execute()
+    )
+    if existing is None:
+        return
+    old_cover_image = existing.cover_image if existing.cover_image_id is not None else None
+    existing.delete_instance()
+    if old_cover_image is not None:
+        from src.service.catalog import image_cleanup_service
+
+        obsolete_paths = image_cleanup_service.delete_image_record_if_unused(
+            old_cover_image
+        )
+        image_cleanup_service.delete_obsolete_image_files(obsolete_paths)
 
 
 __all__ = [

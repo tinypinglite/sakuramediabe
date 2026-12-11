@@ -78,7 +78,7 @@ def test_metadata_test_returns_summary_without_importing(
     cover = request_dir / "cover.jpg"
     plot = request_dir / "plot.jpg"
     for path in (cover, plot):
-        PillowImage.new("RGB", (2, 2), "white").save(path)
+        PillowImage.new("RGB", (200, 200), "white").save(path)
     monkeypatch.setattr(settings.plugins, "root_dir", str(root))
     monkeypatch.setattr(settings.plugins, "enabled", [plugin_id])
 

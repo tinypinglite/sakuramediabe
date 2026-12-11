@@ -96,6 +96,7 @@ class UnmatchedMediaResource(SchemaModel):
     parsed_movie_number: str | None = None
     preview_image: ImageResource | None = None
     play_url: str | None = None
+    play_provider_key: str | None = None
     playback_deliveries: list[Literal["proxy", "redirect"]] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

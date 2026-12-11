@@ -87,6 +87,7 @@ def _to_unmatched_resource(
     media: Media,
     *,
     deliveries: list[str],
+    provider_key: str | None = None,
 ) -> UnmatchedMediaResource:
     play_url = (
         build_signed_media_url(media.id, delivery=deliveries[0])
@@ -114,6 +115,7 @@ def _to_unmatched_resource(
         parsed_movie_number=media.parsed_movie_number,
         preview_image=preview,
         play_url=play_url,
+        play_provider_key=provider_key if play_url else None,
         playback_deliveries=deliveries,  # type: ignore[arg-type]
         created_at=media.created_at,
         updated_at=media.updated_at,
@@ -131,7 +133,9 @@ def list_unmatched(
     page_size: int = 20,
 ) -> PageResponse[UnmatchedMediaResource]:
     library = _require_jav_scan_library(library_id)
-    validate_page(page, page_size, error_code="invalid_unmatched_filter")
+    validate_page(
+        page, page_size, error_code="invalid_unmatched_filter", max_page_size=200
+    )
     if status not in (Media.MATCH_STATUS_UNMATCHED, Media.MATCH_STATUS_IGNORED):
         raise ApiError(422, "invalid_unmatched_filter", "无效的未匹配状态筛选")
 
@@ -164,7 +168,12 @@ def list_unmatched(
     except ProviderUnavailableError:
         deliveries = []
     return PageResponse[UnmatchedMediaResource](
-        items=[_to_unmatched_resource(row, deliveries=deliveries) for row in rows],
+        items=[
+            _to_unmatched_resource(
+                row, deliveries=deliveries, provider_key=library.provider_key
+            )
+            for row in rows
+        ],
         page=page,
         page_size=page_size,
         total=total,
@@ -329,7 +338,9 @@ def create_movie_for_unmatched(
                     continue
                 tag, _ = Tag.get_or_create(name=resolve_tag_name(t_name))
                 MovieTag.get_or_create(movie=movie, tag=tag)
-            _bind_media_to_movie(media, movie)
+            _bind_media_to_movie(media, movie, trigger_thumbnails=False)
+        if media.thumbnail_generation_state == Media.THUMBNAIL_STATE_PENDING:
+            _trigger_thumbnail_pipeline()
 
     return UnmatchedMediaMatchResponse(
         media_id=media.id,
@@ -457,6 +468,7 @@ def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
                             fresh = Media.get_or_none(Media.id == media.id)
                             if (
                                 fresh is not None
+                                and fresh.valid
                                 and fresh.match_status == Media.MATCH_STATUS_UNMATCHED
                             ):
                                 _bind_media_to_movie(

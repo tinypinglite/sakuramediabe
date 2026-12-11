@@ -115,6 +115,7 @@ class _FakeExternalStorage:
         )
 
     def read_sidecar_bytes(self, *, source_ref, max_bytes):
+        self.state["read_sidecar_calls"] = self.state.get("read_sidecar_calls", 0) + 1
         data = self.state["sidecar_bytes"][source_ref["rel"]]
         if len(data) > max_bytes:
             raise ProviderOperationError(
@@ -125,6 +126,10 @@ class _FakeExternalStorage:
                 retryable=False,
             )
         return data
+
+    def open_cover_source(self, *, media):
+        self.state["open_cover_calls"] = self.state.get("open_cover_calls", 0) + 1
+        raise AssertionError("cloud scan should not call open_cover_source synchronously")
 
 
 class _FakeConnOps:
@@ -172,12 +177,14 @@ class _FakeV21Bundle:
         ConfigField(key="media_root", label="媒体目录", input="path", required=True),
     )
     supports_external_scan = True
+    supports_external_scan_sidecars = True
     external_scan_config_fields = ()
     playback_deliveries = ("proxy",)
     downloads = None
 
-    def __init__(self, state: dict):
+    def __init__(self, state: dict, *, supports_sidecars: bool = True):
         self.state = state
+        self.supports_external_scan_sidecars = supports_sidecars
 
     def prepare_connection(self, *, submitted_config, previous):
         token = str(submitted_config.get("token") or "").strip()
@@ -205,8 +212,8 @@ class _FakeV21Bundle:
         return _FakeExternalStorage(self.state)
 
 
-def _register_fake_bundle(monkeypatch, state: dict):
-    bundle = _FakeV21Bundle(state)
+def _register_fake_bundle(monkeypatch, state: dict, *, supports_sidecars: bool = True):
+    bundle = _FakeV21Bundle(state, supports_sidecars=supports_sidecars)
     monkeypatch.setattr(
         MEDIA_PROVIDER_REGISTRY,
         "_bundles",
@@ -721,3 +728,222 @@ def test_leaf_season_auto_descendants_folder_meta_and_orphan_video_cleanup(
     assert del_resp.status_code == 204
     assert VideoItem.select().count() == 1
     assert state["delete_media_calls"] == 0
+
+
+def test_cloud_provider_disables_sidecars_scrapes_sequentially_and_backfills_video_cover_from_thumbnail(
+    client, auth_headers, tmp_path, monkeypatch
+):
+    client.headers.update(auth_headers)
+    from src.config.config import settings
+    from src.plugins.provider_protocol import ThumbnailArtifact
+    from src.service.catalog.plugin_sources import MetadataSourceService
+    from src.service.playback import media_thumbnail_storage
+
+    monkeypatch.setattr(settings.media, "import_image_root_path", str(tmp_path))
+
+    state = {
+        "entries_by_root": {
+            "r-jav": [
+                ExternalScanEntry(
+                    source_ref={"rel": "SSIS-201/SSIS-201-cd1.mp4"},
+                    relative_path="SSIS-201/SSIS-201-cd1.mp4",
+                    name="SSIS-201-cd1.mp4",
+                    kind="video",
+                    size_bytes=500_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="c-jav-1",
+                    content_sha1="1" * 40,
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "SSIS-201/SSIS-201-cd2.mp4"},
+                    relative_path="SSIS-201/SSIS-201-cd2.mp4",
+                    name="SSIS-201-cd2.mp4",
+                    kind="video",
+                    size_bytes=500_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="c-jav-2",
+                    content_sha1="2" * 40,
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "SSIS-202/SSIS-202.mp4"},
+                    relative_path="SSIS-202/SSIS-202.mp4",
+                    name="SSIS-202.mp4",
+                    kind="video",
+                    size_bytes=500_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="c-jav-3",
+                    content_sha1="3" * 40,
+                ),
+                # 即使快照中存在侧车文件，网盘库也绝不读取
+                ExternalScanEntry(
+                    source_ref={"rel": "SSIS-201/movie.nfo"},
+                    relative_path="SSIS-201/movie.nfo",
+                    name="movie.nfo",
+                    kind="nfo",
+                    size_bytes=128,
+                    modified_at=datetime(2025, 5, 1),
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "SSIS-201/SSIS-201.srt"},
+                    relative_path="SSIS-201/SSIS-201.srt",
+                    name="SSIS-201.srt",
+                    kind="subtitle",
+                    size_bytes=64,
+                    modified_at=datetime(2025, 5, 1),
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "misc/no_number_clip.mp4"},
+                    relative_path="misc/no_number_clip.mp4",
+                    name="no_number_clip.mp4",
+                    kind="video",
+                    size_bytes=400_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="c-jav-unmatched",
+                    content_sha1="4" * 40,
+                ),
+            ],
+            "r-vid": [
+                ExternalScanEntry(
+                    source_ref={"rel": "clips/demo.mp4"},
+                    relative_path="clips/demo.mp4",
+                    name="demo.mp4",
+                    kind="video",
+                    size_bytes=50_000_000,
+                    modified_at=datetime(2025, 5, 1),
+                    external_file_id="c-vid-1",
+                    content_sha1="5" * 40,
+                ),
+                ExternalScanEntry(
+                    source_ref={"rel": "clips/demo.jpg"},
+                    relative_path="clips/demo.jpg",
+                    name="demo.jpg",
+                    kind="image",
+                    size_bytes=1024,
+                    modified_at=datetime(2025, 5, 1),
+                ),
+            ],
+        },
+        "sidecar_bytes": {
+            "SSIS-201/movie.nfo": b"<movie><num>SSIS-201</num></movie>",
+            "SSIS-201/SSIS-201.srt": b"1\n00:00:01,000 --> 00:00:02,000\nhi\n",
+            "clips/demo.jpg": _jpeg_bytes(),
+        },
+        "delete_media_calls": 0,
+    }
+    _register_fake_bundle(monkeypatch, state, supports_sidecars=False)
+
+    providers_resp = client.get("/storage-connections/providers").json()
+    assert providers_resp[0]["supports_external_scan_sidecars"] is False
+
+    conn = client.post(
+        "/storage-connections",
+        json={"name": "网盘连接", "provider_key": "fakeext", "connection_config": {"token": "u9:s"}},
+    ).json()
+    assert conn["supports_external_scan_sidecars"] is False
+    conn_id = conn["id"]
+
+    # 提交旧前端可能携带的 sidecar=True 标志时，后端应平滑归零为 False 不报错
+    jav_lib = client.post(
+        "/media-libraries",
+        json={
+            "name": "网盘JAV库",
+            "connection_id": conn_id,
+            "library_mode": "external_scan",
+            "content_kind": "jav",
+            "library_config": {
+                "scan_roots": [{"root_key": "r-jav", "root_ref": {"key": "r-jav"}, "display_path": "/jav"}]
+            },
+            "scan_settings": {
+                "prefer_local_nfo": True,
+                "lock_nfo_metadata": True,
+                "import_sidecar_extrafanart": True,
+                "import_sidecar_subtitles": True,
+                "fallback_online_scrape": True,
+            },
+        },
+    ).json()
+    assert jav_lib["scan_settings"]["prefer_local_nfo"] is False
+    assert jav_lib["scan_settings"]["lock_nfo_metadata"] is False
+    assert jav_lib["scan_settings"]["import_sidecar_extrafanart"] is False
+    assert jav_lib["scan_settings"]["import_sidecar_subtitles"] is False
+    assert jav_lib["scan_settings"]["fallback_online_scrape"] is True
+
+    scraped_numbers: list[str] = []
+    media_counts_at_scrape: list[tuple[str, int]] = []
+
+    def _fake_import_by_number(number, _catalog_import, *, force_subscribed=False):
+        del force_subscribed
+        media_counts_at_scrape.append(
+            (number, Media.select().where(Media.library == jav_lib["id"]).count())
+        )
+        scraped_numbers.append(number)
+        movie, created = Movie.get_or_create(
+            movie_number=number, defaults={"title": f"在线-{number}"}
+        )
+        return movie, created
+
+    monkeypatch.setattr(MetadataSourceService, "import_by_number", _fake_import_by_number)
+    jav_stats = external_scan_service.scan_library(jav_lib["id"])
+    assert jav_stats["added"] == 3
+    assert jav_stats["unmatched_added"] == 1
+    # SSIS-201 的 cd1/cd2 去重只刮削一次；SSIS-202 刮削时前两条 Media 已立即落库（非全批阻塞）
+    assert scraped_numbers == ["SSIS-201", "SSIS-202"]
+    assert media_counts_at_scrape == [("SSIS-201", 0), ("SSIS-202", 2)]
+    assert state.get("read_sidecar_calls", 0) == 0
+    assert state.get("open_cover_calls", 0) == 0
+
+    # 普通视频网盘库：不读侧车图、不同步拉 Range 抽首帧；缩略图落盘后自动补齐独立封面
+    vid_lib = client.post(
+        "/media-libraries",
+        json={
+            "name": "网盘视频库",
+            "connection_id": conn_id,
+            "library_mode": "external_scan",
+            "content_kind": "video",
+            "library_config": {
+                "scan_roots": [{"root_key": "r-vid", "root_ref": {"key": "r-vid"}, "display_path": "/vid"}]
+            },
+        },
+    ).json()
+    vid_stats = external_scan_service.scan_library(vid_lib["id"])
+    assert vid_stats["added"] == 1
+    assert state.get("read_sidecar_calls", 0) == 0
+    assert state.get("open_cover_calls", 0) == 0
+
+    vid_media = Media.get(Media.external_file_id == "c-vid-1")
+    video_item = VideoItem.get_by_id(vid_media.video_item_id)
+    assert video_item.cover_image_id is None
+
+    thumb_path = tmp_path / "thumb0.webp"
+    PillowImage.new("RGB", (160, 90), color=(20, 80, 140)).save(thumb_path, format="WEBP")
+    media_thumbnail_storage.persist_thumbnails(
+        vid_media,
+        [(ThumbnailArtifact(offset_seconds=0, relative_path="thumb0.webp"), thumb_path)],
+    )
+    refreshed_video = VideoItem.get_by_id(video_item.id)
+    assert refreshed_video.cover_image_id is not None
+    assert refreshed_video.cover_image.origin.startswith(f"videos/{video_item.id}/cover/")
+    assert (tmp_path / refreshed_video.cover_image.origin).is_file()
+
+    # 回归：page_size=200 连续播放目录浏览与未匹配列表 play_provider_key，以及禁止外部扫描库迁出
+    folders_resp = client.get(
+        f"/media-libraries/{vid_lib['id']}/folders",
+        params={"page_size": 200},
+    )
+    assert folders_resp.status_code == 200
+
+    unmatched_resp = client.get(
+        f"/media-libraries/{jav_lib['id']}/unmatched",
+        params={"page_size": 200},
+    )
+    assert unmatched_resp.status_code == 200
+    unmatched_items = unmatched_resp.json()["items"]
+    assert len(unmatched_items) == 1
+    assert unmatched_items[0]["play_provider_key"] == "fakeext"
+
+    transfer_resp = client.post(
+        "/media-transfers/candidates",
+        json={"media_ids": [vid_media.id]},
+    )
+    assert transfer_resp.status_code == 422
+    assert transfer_resp.json()["error"]["code"] == "media_transfer_source_external_scan_forbidden"

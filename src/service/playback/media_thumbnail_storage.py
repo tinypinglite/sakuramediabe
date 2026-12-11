@@ -10,13 +10,19 @@ from pathlib import Path
 from loguru import logger
 from PIL import Image as PILImage
 
-from src.common.image_store import read_image_bytes, write_pack
+from src.common.image_store import (
+    delete_image_file,
+    read_image_bytes,
+    write_image_file,
+    write_pack,
+)
 from src.common.media_paths import (
     MEDIA_THUMBNAILS_SUBDIR,
     MOVIE_MEDIA_SUBDIR,
     media_image_root_path,
     movie_asset_relative_dir,
     normalize_asset_dir_name,
+    video_cover_image_relative_path,
 )
 from src.common.runtime_time import utc_now_for_db
 from src.model import (
@@ -24,6 +30,7 @@ from src.model import (
     Media,
     MediaThumbnail,
     MediaThumbnailArchive,
+    VideoItem,
     get_database,
 )
 from src.plugins.provider_protocol import ThumbnailArtifact
@@ -161,7 +168,55 @@ def persist_thumbnails(
             logger.warning(
                 "Remove thumbnail pack backup failed path={} detail={}", backup_path, exc
             )
+    ensure_video_cover_from_thumbnails(media)
     return len(artifacts)
+
+
+def ensure_video_cover_from_thumbnails(media: Media) -> Image | None:
+    """为缺封面的普通视频自动拷贝首张本地缩略图作独立封面，不触发任何远端请求。"""
+    if media.video_item_id is None:
+        return None
+    video = VideoItem.get_or_none(VideoItem.id == media.video_item_id)
+    if video is None or video.cover_image_id is not None:
+        return None
+    first_thumb = (
+        MediaThumbnail.select(MediaThumbnail, Image)
+        .join(Image)
+        .where(MediaThumbnail.media == media.id)
+        .order_by(MediaThumbnail.offset.asc(), MediaThumbnail.id.asc())
+        .first()
+    )
+    if first_thumb is None or not first_thumb.image.origin:
+        return None
+    cover_relative_path: str | None = None
+    try:
+        image_bytes = read_image_bytes(first_thumb.image.origin)
+        cover_relative_path = video_cover_image_relative_path(
+            video.id, f"{uuid.uuid4().hex}.webp"
+        ).as_posix()
+        write_image_file(cover_relative_path, image_bytes)
+        with get_database().atomic():
+            cover = Image.create(origin=cover_relative_path)
+            updated = (
+                VideoItem.update(cover_image=cover, updated_at=utc_now_for_db())
+                .where(VideoItem.id == video.id, VideoItem.cover_image.is_null(True))
+                .execute()
+            )
+            if updated != 1:
+                cover.delete_instance()
+                delete_image_file(cover_relative_path)
+                return None
+        return cover
+    except Exception as exc:
+        if cover_relative_path is not None:
+            delete_image_file(cover_relative_path)
+        logger.warning(
+            "Backfill video cover from thumbnail failed video_id={} media_id={} detail={}",
+            video.id,
+            media.id,
+            exc,
+        )
+        return None
 
 
 def read_dimensions(image_origin: str) -> tuple[int | None, int | None]:
@@ -323,12 +378,14 @@ def adopt_for_media(media: Media) -> int:
         media.file_hash,
         len(entries),
     )
+    ensure_video_cover_from_thumbnails(media)
     return len(entries)
 
 
 __all__ = [
     "adopt_for_media",
     "archive_media_thumbnails",
+    "ensure_video_cover_from_thumbnails",
     "list_media_thumbnails",
     "persist_thumbnails",
     "read_dimensions",

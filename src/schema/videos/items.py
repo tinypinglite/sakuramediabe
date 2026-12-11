@@ -28,6 +28,7 @@ class VideoItemListItemResource(SchemaModel):
     cover_height: int | None = None
     media_count: int = 0
     can_play: bool = False
+    library_mode: str = "managed"
     # 该视频归属的全部合集（0..N），按合集名称升序。列表/详情共享同一字段。
     collections: list[VideoCollectionRef] = Field(default_factory=list)
     created_at: datetime

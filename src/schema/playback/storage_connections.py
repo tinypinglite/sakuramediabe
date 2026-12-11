@@ -32,6 +32,7 @@ class StorageProviderCatalogResource(SchemaModel):
         default_factory=list
     )
     supports_external_scan: bool = False
+    supports_external_scan_sidecars: bool = False
     external_scan_config_fields: list[MediaProviderConfigFieldResource] = Field(
         default_factory=list
     )
@@ -49,6 +50,7 @@ class StorageConnectionResource(SchemaModel):
     account_key: str | None = None
     library_count: int = 0
     supports_external_scan: bool = False
+    supports_external_scan_sidecars: bool = False
     supports_connection_browse: bool = False
     space_usage: StorageConnectionSpaceUsageResource | None = None
     created_at: datetime

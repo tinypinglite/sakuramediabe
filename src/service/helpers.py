@@ -97,13 +97,18 @@ def require_by_id(
     )
 
 
-def validate_page(page: int, page_size: int, *, error_code: str) -> None:
+def validate_page(
+    page: int, page_size: int, *, error_code: str, max_page_size: int = 100
+) -> None:
     """校验分页参数。"""
     if page <= 0:
         raise ApiError(422, error_code, "page must be greater than 0", {"page": page})
-    if page_size <= 0 or page_size > 100:
+    if page_size <= 0 or page_size > max_page_size:
         raise ApiError(
-            422, error_code, "page_size must be between 1 and 100", {"page_size": page_size}
+            422,
+            error_code,
+            f"page_size must be between 1 and {max_page_size}",
+            {"page_size": page_size},
         )
 
 

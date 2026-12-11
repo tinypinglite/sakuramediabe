@@ -39,6 +39,7 @@ from src.plugins.provider_protocol import (
     StorageSpaceUsage,
     is_v21_connection_bundle,
     supports_external_scan_bundle,
+    supports_external_scan_sidecars_bundle,
     supports_external_scan_storage,
 )
 from src.schema.catalog.actors import ImageResource
@@ -105,10 +106,20 @@ def _ensure_name_available(
     )
 
 
+def supports_external_scan_sidecars(provider_key: str) -> bool:
+    """检查存储提供方是否允许外部扫描读取侧车文件（NFO / 侧车图片 / 外挂字幕）。"""
+    try:
+        bundle = MEDIA_PROVIDER_REGISTRY.require(provider_key)
+    except ProviderUnavailableError:
+        return provider_key == "local"
+    return supports_external_scan_sidecars_bundle(bundle)
+
+
 def default_scan_settings(
     *, provider_key: str, content_kind: str
 ) -> dict[str, Any]:
     is_local = provider_key == "local"
+    allow_sidecars = supports_external_scan_sidecars(provider_key)
     settings: dict[str, Any] = {
         "auto_scan_enabled": True,
         "scan_interval_minutes": 30 if is_local else 1440,
@@ -119,11 +130,11 @@ def default_scan_settings(
     if content_kind == LIBRARY_CONTENT_KIND_JAV:
         settings.update(
             {
-                "prefer_local_nfo": True,
+                "prefer_local_nfo": allow_sidecars,
                 "fallback_online_scrape": True,
-                "lock_nfo_metadata": True,
+                "lock_nfo_metadata": allow_sidecars,
                 "import_sidecar_extrafanart": False,
-                "import_sidecar_subtitles": True,
+                "import_sidecar_subtitles": allow_sidecars,
             }
         )
     return settings
@@ -204,6 +215,12 @@ def normalize_scan_settings(
         ):
             if not isinstance(merged[flag], bool):
                 raise ApiError(422, "invalid_scan_settings", f"{flag} must be bool")
+        if not supports_external_scan_sidecars(provider_key):
+            # 网盘等不支持侧车的存储一律归零，兼容存量库旧配置不报错。
+            merged["prefer_local_nfo"] = False
+            merged["lock_nfo_metadata"] = False
+            merged["import_sidecar_extrafanart"] = False
+            merged["import_sidecar_subtitles"] = False
     return merged
 
 
@@ -614,6 +631,7 @@ def _create_legacy_managed_library(
                 StorageConnection.provider_key == provider_key,
                 StorageConnection.account_key == account_key,
             )
+        connection_created = False
         if connection is None:
             from src.model.playback.libraries import _allocate_connection_name
 
@@ -623,6 +641,7 @@ def _create_legacy_managed_library(
                 connection_config=conn_cfg,
                 account_key=account_key,
             )
+            connection_created = True
         else:
             merged_conn_cfg, merged_account_key = (
                 storage_connection_service._prepare_connection_config(
@@ -646,7 +665,12 @@ def _create_legacy_managed_library(
                 previous_library=None,
             )
         except Exception:
-            if not MediaLibrary.select().where(MediaLibrary.connection == connection.id).exists():
+            if (
+                connection_created
+                and not MediaLibrary.select()
+                .where(MediaLibrary.connection == connection.id)
+                .exists()
+            ):
                 connection.delete_instance()
             raise
         library = MediaLibrary.create(
@@ -822,6 +846,9 @@ def list_provider_catalog() -> list[dict[str, Any]]:
                     localize_config_field(field) for field in managed_fields
                 ],
                 "supports_external_scan": supports_external_scan_bundle(bundle),
+                "supports_external_scan_sidecars": supports_external_scan_sidecars_bundle(
+                    bundle
+                ),
                 "external_scan_config_fields": [
                     localize_config_field(field) for field in scan_fields
                 ],
@@ -919,7 +946,7 @@ def create_library(payload: MediaLibraryCreateRequest) -> MediaLibraryResource:
         from src.service.playback import external_scan_service
 
         try:
-            external_scan_service.enqueue_scan(library.id, trigger_type="auto")
+            external_scan_service.enqueue_scan(library.id, trigger_type="internal")
         except Exception as exc:
             logger.warning(
                 "Auto-enqueue initial external scan failed library_id={} detail={}",
@@ -1169,21 +1196,62 @@ def delete_library(library_id: int, *, purge_index: bool = False) -> None:
                     "外部扫描媒体库仍包含索引记录，请确认仅清除索引后再删除（不会删除外部原文件）",
                     {"library_id": library.id, "can_purge_index": True},
                 )
-            # 外部扫描库删库只删数据库索引与孤立 VideoItem，严禁调用 storage.delete_media！
+            # 外部扫描库删库只删数据库索引、关联图片/向量与孤立 VideoItem，严禁调用 storage.delete_media！
+            from src.config.optional_services import image_search_enabled
+            from src.model import LibraryFolderMeta, MediaThumbnail
+            from src.service.catalog import image_cleanup_service, movie_subscription_service
+            from src.service.playback import media_thumbnail_storage
+
+            obsolete_image_paths: set[str] = set()
+            vector_media_ids: list[int] = []
             with get_database().atomic():
-                video_ids = [
-                    int(video_id)
-                    for (video_id,) in (
-                        Media.select(Media.video_item)
-                        .where(
-                            Media.library == library.id,
-                            Media.video_item.is_null(False),
+                medias = list(
+                    Media.select().where(Media.library == library.id)
+                )
+                media_ids = [media.id for media in medias]
+                movie_numbers = sorted(
+                    {media.movie_number for media in medias if media.movie_number}
+                )
+                video_ids = sorted(
+                    {
+                        media.video_item_id
+                        for media in medias
+                        if media.video_item_id is not None
+                    }
+                )
+                vector_media_ids = [
+                    media.id for media in medias if media.movie_number
+                ]
+                orphan_image_ids: set[int] = {
+                    media.preview_image_id
+                    for media in medias
+                    if media.preview_image_id is not None
+                }
+                if media_ids:
+                    orphan_image_ids.update(
+                        image_id
+                        for (image_id,) in MediaThumbnail.select(
+                            MediaThumbnail.image_id
                         )
-                        .distinct()
+                        .where(MediaThumbnail.media.in_(media_ids))
                         .tuples()
                     )
-                ]
+                orphan_image_ids.update(
+                    image_id
+                    for (image_id,) in LibraryFolderMeta.select(
+                        LibraryFolderMeta.cover_image_id
+                    )
+                    .where(
+                        LibraryFolderMeta.library == library.id,
+                        LibraryFolderMeta.cover_image.is_null(False),
+                    )
+                    .tuples()
+                )
+                for media in medias:
+                    media_thumbnail_storage.archive_media_thumbnails(media)
+
                 library.delete_instance()
+
                 if video_ids:
                     still_referenced = {
                         int(video_id)
@@ -1198,9 +1266,68 @@ def delete_library(library_id: int, *, purge_index: bool = False) -> None:
                         vid for vid in video_ids if vid not in still_referenced
                     ]
                     if orphan_video_ids:
+                        orphan_image_ids.update(
+                            image_id
+                            for (image_id,) in VideoItem.select(
+                                VideoItem.cover_image_id
+                            )
+                            .where(
+                                VideoItem.id.in_(orphan_video_ids),
+                                VideoItem.cover_image.is_null(False),
+                            )
+                            .tuples()
+                        )
                         VideoItem.delete().where(
                             VideoItem.id.in_(orphan_video_ids)
                         ).execute()
+
+                if movie_numbers:
+                    still_has_media = {
+                        movie_number
+                        for (movie_number,) in (
+                            Media.select(Media.movie)
+                            .where(Media.movie.in_(movie_numbers))
+                            .distinct()
+                            .tuples()
+                        )
+                    }
+                    lost_movie_numbers = [
+                        num for num in movie_numbers if num not in still_has_media
+                    ]
+                    if lost_movie_numbers:
+                        lost_movie_ids = [
+                            int(movie_id)
+                            for (movie_id,) in Movie.select(Movie.id)
+                            .where(Movie.movie_number.in_(lost_movie_numbers))
+                            .tuples()
+                        ]
+                        if lost_movie_ids:
+                            movie_subscription_service.reset_search_state(
+                                lost_movie_ids, media_replacement=True
+                            )
+
+                if orphan_image_ids:
+                    for image in Image.select().where(Image.id.in_(orphan_image_ids)):
+                        obsolete_image_paths |= (
+                            image_cleanup_service.delete_image_record_if_unused(image)
+                        )
+
+            image_cleanup_service.delete_obsolete_image_files(obsolete_image_paths)
+            if vector_media_ids and image_search_enabled():
+                from src.service.discovery.qdrant_store import (
+                    get_qdrant_thumbnail_store,
+                )
+
+                store = get_qdrant_thumbnail_store()
+                for media_id in vector_media_ids:
+                    try:
+                        store.delete_by_media_id(media_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Delete media vectors after library purge failed media_id={} detail={}",
+                            media_id,
+                            exc,
+                        )
             storage_connection_service.forget_space_usage(library.connection_id)
             return
 
@@ -1227,5 +1354,6 @@ __all__ = [
     "normalize_scan_settings",
     "parse_scan_roots",
     "storage_space_usages",
+    "supports_external_scan_sidecars",
     "update_library",
 ]

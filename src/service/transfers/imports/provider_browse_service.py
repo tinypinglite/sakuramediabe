@@ -17,6 +17,13 @@ from src.service.playback.provider_helpers import (
 
 def browse(payload: ImportBrowseRequest) -> ImportBrowseResponse:
     library = require_library(payload.library_id)
+    if library.library_mode != "managed":
+        raise ApiError(
+            422,
+            "media_import_target_external_scan_forbidden",
+            "外部扫描媒体库不支持导入浏览",
+            {"library_id": library.id},
+        )
     storage = storage_provider(library)
     try:
         page = storage.browse(

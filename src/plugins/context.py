@@ -1435,8 +1435,8 @@ class ImportApi:
         )
 
     def list_libraries(self) -> tuple[PluginLibrary, ...]:
-        """列出全部媒体库身份；不包含 provider 配置与凭据。"""
-        from src.model import MediaLibrary
+        """列出全部可导入的托管媒体库身份；不包含外部扫描库、provider 配置与凭据。"""
+        from src.model import LIBRARY_MODE_MANAGED, MediaLibrary
 
         return tuple(
             PluginLibrary(
@@ -1444,7 +1444,9 @@ class ImportApi:
                 name=row.name,
                 provider_key=row.provider_key,
             )
-            for row in MediaLibrary.select().order_by(MediaLibrary.id)
+            for row in MediaLibrary.select()
+            .where(MediaLibrary.library_mode == LIBRARY_MODE_MANAGED)
+            .order_by(MediaLibrary.id)
         )
 
     def browse(

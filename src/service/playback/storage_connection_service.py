@@ -27,6 +27,7 @@ from src.plugins.provider_protocol import (
     is_v21_connection_bundle,
     supports_connection_ops,
     supports_external_scan_bundle,
+    supports_external_scan_sidecars_bundle,
     supports_space_usage,
 )
 from src.schema.playback.storage_connections import (
@@ -310,6 +311,7 @@ def _to_connection_resource(
     provider_display_name: str | None = None
     masked_config: dict[str, Any] = {}
     can_scan = False
+    can_scan_sidecars = False
     can_browse = False
     try:
         bundle = MEDIA_PROVIDER_REGISTRY.require(connection.provider_key)
@@ -321,6 +323,7 @@ def _to_connection_resource(
             connection.connection_config, _connection_config_fields(bundle)
         )
         can_scan = supports_external_scan_bundle(bundle)
+        can_scan_sidecars = supports_external_scan_sidecars_bundle(bundle)
         can_browse = supports_connection_ops(bundle)
     space = space_usage_for(connection) if include_space_usage else None
     return StorageConnectionResource(
@@ -332,6 +335,7 @@ def _to_connection_resource(
         account_key=connection.account_key,
         library_count=library_count,
         supports_external_scan=can_scan,
+        supports_external_scan_sidecars=can_scan_sidecars,
         supports_connection_browse=can_browse,
         space_usage=(
             None
@@ -367,6 +371,9 @@ def list_provider_catalog() -> list[StorageProviderCatalogResource]:
                         for field in _managed_library_config_fields(bundle)
                     ],
                     "supports_external_scan": supports_external_scan_bundle(bundle),
+                    "supports_external_scan_sidecars": supports_external_scan_sidecars_bundle(
+                        bundle
+                    ),
                     "external_scan_config_fields": [
                         localize_config_field(field)
                         for field in _external_scan_config_fields(bundle)

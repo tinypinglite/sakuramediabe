@@ -130,16 +130,21 @@ def _strip_duplicate_number_prefix(title: str, movie_number: str) -> str:
 def _parse_release_date(root: ET.Element) -> datetime | None:
     raw = _first_text(root, "premiered", "releasedate", "release")
     if raw:
-        candidate = raw[:10].strip()
-        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        sep_match = re.search(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", raw)
+        if sep_match:
             try:
-                return datetime.strptime(candidate, fmt)
+                year, month, day = (
+                    int(sep_match.group(1)),
+                    int(sep_match.group(2)),
+                    int(sep_match.group(3)),
+                )
+                return datetime(year, month, day)
             except ValueError:
-                continue
-        compact = re.sub(r"\D", "", raw)
-        if len(compact) >= 8:
+                pass
+        compact_match = re.search(r"\b(\d{8})\b", raw)
+        if compact_match:
             try:
-                return datetime.strptime(compact[:8], "%Y%m%d")
+                return datetime.strptime(compact_match.group(1), "%Y%m%d")
             except ValueError:
                 pass
     year_raw = _first_text(root, "year")
@@ -213,6 +218,13 @@ def _parse_tags(root: ET.Element, *, movie_number: str) -> tuple[str, ...]:
     return tuple(tags)
 
 
+def _clamp_str(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    return trimmed[:max_len] if trimmed else None
+
+
 def parse_movie_nfo(
     raw_bytes: bytes, *, fallback_number: str | None = None
 ) -> ParsedMovieNfo | None:
@@ -232,20 +244,20 @@ def parse_movie_nfo(
         return None
 
     raw_title = _first_text(root, "title", "originaltitle") or movie_number
-    title = _strip_duplicate_number_prefix(raw_title, movie_number) or movie_number
+    title = (_strip_duplicate_number_prefix(raw_title, movie_number) or movie_number)[:1024]
     summary = _first_text(root, "plot", "outline") or ""
 
     return ParsedMovieNfo(
-        movie_number=movie_number,
+        movie_number=movie_number[:255],
         title=title,
         summary=summary,
         release_date=_parse_release_date(root),
         duration_minutes=_parse_duration_minutes(root),
-        maker_name=_first_text(root, "maker", "studio", "label"),
-        director_name=_first_text(root, "director"),
-        series_name=_parse_series_name(root),
-        actors=_parse_actors(root),
-        tags=_parse_tags(root, movie_number=movie_number),
+        maker_name=_clamp_str(_first_text(root, "maker", "studio", "label"), 255),
+        director_name=_clamp_str(_first_text(root, "director"), 255),
+        series_name=_clamp_str(_parse_series_name(root), 255),
+        actors=tuple(name[:255] for name in _parse_actors(root)),
+        tags=tuple(tag[:255] for tag in _parse_tags(root, movie_number=movie_number)),
     )
 
 

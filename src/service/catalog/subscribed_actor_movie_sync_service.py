@@ -91,7 +91,7 @@ def _fetch_source_numbers(
 
 def _ensure_actor_link(movie, actor: Actor) -> bool:
     owners = movie.field_owners or {}
-    if owners.get(MOVIE_ACTOR_LIST_FIELD) == MANUAL_MOVIE_FIELD_OWNER:
+    if owners.get(MOVIE_ACTOR_LIST_FIELD) is not None:
         return False
     try:
         _, created = MovieActor.get_or_create(movie=movie, actor=actor)

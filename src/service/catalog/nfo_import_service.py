@@ -76,6 +76,7 @@ def is_dedicated_movie_directory(video_entries: Sequence[ExternalScanEntry]) -> 
     if len(video_entries) <= 1:
         return True
     parsed_numbers: set[str] = set()
+    parsed_count = 0
     base_stems: set[str] = set()
     for item in video_entries:
         stem = PurePosixPath(item.name).stem
@@ -83,7 +84,8 @@ def is_dedicated_movie_directory(video_entries: Sequence[ExternalScanEntry]) -> 
         num = parse_movie_number_from_text(item.name)
         if num:
             parsed_numbers.add(num.casefold())
-    if len(parsed_numbers) == 1 and len(parsed_numbers) > 0:
+            parsed_count += 1
+    if len(parsed_numbers) == 1 and parsed_count == len(video_entries):
         return True
     return len(base_stems) == 1
 
@@ -126,7 +128,13 @@ def compute_nfo_fingerprint(nfo_entry: ExternalScanEntry | None) -> str | None:
             else "0"
         )
     )
-    return f"{nfo_entry.relative_path}:{nfo_entry.size_bytes}:{stamp}"[:128]
+    raw = f"{nfo_entry.relative_path}:{nfo_entry.size_bytes}:{stamp}"
+    if len(raw) <= 128:
+        return raw
+    import hashlib
+
+    path_hash = hashlib.sha1(nfo_entry.relative_path.encode("utf-8")).hexdigest()[:24]
+    return f"h:{path_hash}:{nfo_entry.size_bytes}:{stamp}"[:128]
 
 
 def _pick_image_by_stems(
@@ -331,12 +339,17 @@ def import_movie_from_nfo(
         raw = read_bytes(cover_entry, MAX_SIDECAR_IMAGE_BYTES)
         if raw is not None:
             cover_bytes = _validate_image_bytes(raw, cover_entry.name)
-    if poster_entry is not None and (
-        cover_entry is None or poster_entry.relative_path != cover_entry.relative_path
-    ):
-        raw = read_bytes(poster_entry, MAX_SIDECAR_IMAGE_BYTES)
-        if raw is not None:
-            poster_bytes = _validate_image_bytes(raw, poster_entry.name)
+    if poster_entry is not None:
+        if (
+            cover_entry is not None
+            and poster_entry.relative_path == cover_entry.relative_path
+        ):
+            # 仅有 poster.jpg 时直接复用为薄封面，避免把竖版图再送去双页裁切。
+            poster_bytes = cover_bytes
+        else:
+            raw = read_bytes(poster_entry, MAX_SIDECAR_IMAGE_BYTES)
+            if raw is not None:
+                poster_bytes = _validate_image_bytes(raw, poster_entry.name)
     for plot_entry in plot_entries:
         raw = read_bytes(plot_entry, MAX_SIDECAR_IMAGE_BYTES)
         if raw is None:

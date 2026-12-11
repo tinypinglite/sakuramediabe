@@ -394,9 +394,7 @@ def _refresh_movie_records(
     owners = movie.field_owners or {}
     cover_managed = owners.get("cover_image") is None
     plots_managed = owners.get("plot_images") is None
-    actors_managed = (
-        owners.get(MOVIE_ACTOR_LIST_FIELD) != MANUAL_MOVIE_FIELD_OWNER
-    )
+    actors_managed = owners.get(MOVIE_ACTOR_LIST_FIELD) is None
 
     cover_path = detail.cover_image_path if cover_managed else None
     plot_paths = (
@@ -455,11 +453,7 @@ def _refresh_movie_records(
                 protected_fields["director_name"] = detail.director_name
             update_movie_host_unowned(locked.id, protected_fields)
 
-            if (
-                actors
-                and locked_owners.get(MOVIE_ACTOR_LIST_FIELD)
-                != MANUAL_MOVIE_FIELD_OWNER
-            ):
+            if actors and locked_owners.get(MOVIE_ACTOR_LIST_FIELD) is None:
                 MovieActor.delete().where(MovieActor.movie == locked.id).execute()
                 _link_movie_actors(locked, actors)
 
@@ -495,13 +489,14 @@ def _refresh_movie_records(
                 old_plot_image_ids = [link.id for link in old_plot_links]
 
             movie_id = locked.id
+            cover_unlocked = locked_owners.get("cover_image") is None
 
         obsolete_paths: set[str] = set()
         for image in obsolete_images:
             obsolete_paths.update(
                 image_cleanup_service.delete_image_record_if_unused(image)
             )
-        if images_changed:
+        if images_changed and cover_unlocked:
             refresh_movie_thin_cover(
                 movie_id,
                 image_service,
