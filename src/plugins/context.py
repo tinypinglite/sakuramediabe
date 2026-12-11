@@ -1725,6 +1725,7 @@ class PluginContext:
         source_key: str,
         board_key: str,
         period: str | None = None,
+        progress_callback=None,
     ) -> dict[str, int | str]:
         """同步单个榜单；source_key 必须是本插件声明的来源。"""
         from src.service.discovery import ranking_service
@@ -1737,6 +1738,7 @@ class PluginContext:
             source_key=source_key,
             board_key=board_key,
             period=period,
+            progress_callback=progress_callback,
         )
 
     @staticmethod

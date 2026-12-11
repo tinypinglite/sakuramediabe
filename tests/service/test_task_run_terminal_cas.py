@@ -395,3 +395,51 @@ def test_task_run_reporter_throttles_progress_writes_and_merges_pending_summary(
     reporter.emit(current=5, total=5, text="step 5", force=True)
     assert len(writes) == 3
     assert BackgroundTaskRun.get_by_id(run.id).progress_current == 5
+
+
+def test_reporter_flushes_on_first_determinate_total_and_stage_total_change(
+    test_db, monkeypatch
+):
+    run = task_runs.create_task_run(
+        task_key="test_total_transition",
+        task_name="总量跃迁测试",
+        trigger_type="manual",
+        state="running",
+    )
+    now = [200.0]
+    writes: list[dict] = []
+    real_update = task_runs.update_task_run_progress
+
+    def spy_update(task_run_id, **kwargs):
+        writes.append({"task_run_id": task_run_id, **kwargs})
+        return real_update(task_run_id, **kwargs)
+
+    monkeypatch.setattr(task_execution.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(task_runs, "update_task_run_progress", spy_update)
+
+    reporter = task_execution.TaskRunReporter(
+        task_run_id=run.id, min_interval_seconds=2.0
+    )
+    # 模拟插件入口先发无数值提示，随后宿主立即发带有效总量的进度。
+    reporter.emit(text="开始同步")
+    now[0] = 200.05
+    reporter.emit(current=0, total=38, text="目标 0/38", summary_patch={"total": 38})
+    assert len(writes) == 2
+    stored = BackgroundTaskRun.get_by_id(run.id)
+    assert stored.progress_current == 0
+    assert stored.progress_total == 38
+    assert stored.progress_text == "目标 0/38"
+
+    # 同一 total 内的连续高频上报仍受 2 秒节流保护。
+    now[0] = 200.1
+    reporter.emit(current=1, total=38, text="目标 1/38")
+    assert len(writes) == 2
+
+    # total 变化（阶段切换）立即穿透节流落库。
+    now[0] = 200.2
+    reporter.emit(current=0, total=250, text="阶段二 0/250")
+    assert len(writes) == 3
+    stored = BackgroundTaskRun.get_by_id(run.id)
+    assert stored.progress_current == 0
+    assert stored.progress_total == 250
+    assert stored.progress_text == "阶段二 0/250"

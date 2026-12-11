@@ -341,15 +341,38 @@ def _replace_scope_items(
         return len(rows)
 
 
-def sync_board_period(
-    source_key: str,
-    board_key: str,
-    period: str | None,
+def _format_target_label(
+    source: RankingSourceDefinition,
+    board: RankingBoardDefinition,
+    period: str,
+) -> str:
+    source_name = resolve_text(source.name, source.name_i18n)
+    board_name = resolve_text(board.name, board.name_i18n)
+    if period:
+        return f"{source_name} · {board_name} ({period})"
+    return f"{source_name} · {board_name}"
+
+
+def _sync_board_period(
+    *,
+    source: RankingSourceDefinition,
+    board: RankingBoardDefinition,
+    normalized_period: str,
+    on_progress: Callable[..., None] | None = None,
 ) -> dict[str, int | str]:
-    board = _require_board(source_key, board_key)
-    normalized_period = _resolve_period(board, period)
     now = utc_now_for_db()
+    if on_progress is not None:
+        on_progress(
+            "fetching",
+            processed=0,
+            total=0,
+            local_hit=0,
+            imported=0,
+            skipped=0,
+            stored=0,
+        )
     movie_numbers = _get_rank_numbers(board=board, period=normalized_period)
+    total_movies = len(movie_numbers)
 
     # 批量查本地已有影片：榜单上大多数番号都已入库，命中后直接复用 Movie.id 写榜单条目，
     # 避免逐部走元数据插件。watched/want/comment/score 等会变化的互动字段由
@@ -373,6 +396,17 @@ def sync_board_period(
                 ).where(peewee.fn.UPPER(Movie.movie_number).in_(lookup_values))
             }
 
+    if on_progress is not None and total_movies > 0:
+        on_progress(
+            "syncing",
+            processed=0,
+            total=total_movies,
+            local_hit=0,
+            imported=0,
+            skipped=0,
+            stored=0,
+        )
+
     local_hit_count = 0
     imported_count = 0
     skipped_count = 0
@@ -395,49 +429,154 @@ def sync_board_period(
                     skipped_count += 1
                     logger.warning(
                         "Ranking sync item skipped source_key={} board_key={} period={} rank={} movie_number={} detail={}",
-                        source_key,
-                        board_key,
+                        source.key,
+                        board.key,
                         normalized_period,
                         rank,
                         movie_number,
                         exc,
                     )
-                    continue
-                imported_count += 1
+                else:
+                    imported_count += 1
             else:
                 local_hit_count += 1
-            insert_rows.append(
-                {
-                    "source_key": source_key,
-                    "board_key": board_key,
-                    "period": normalized_period,
-                    "rank": rank,
-                    "movie_number": movie.movie_number,
-                    "movie": movie.id,
-                    "created_at": now,
-                    "updated_at": now,
-                }
-            )
+
+            if movie is not None:
+                insert_rows.append(
+                    {
+                        "source_key": source.key,
+                        "board_key": board.key,
+                        "period": normalized_period,
+                        "rank": rank,
+                        "movie_number": movie.movie_number,
+                        "movie": movie.id,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+            if on_progress is not None:
+                on_progress(
+                    "syncing",
+                    processed=rank,
+                    total=total_movies,
+                    local_hit=local_hit_count,
+                    imported=imported_count,
+                    skipped=skipped_count,
+                    stored=0,
+                )
     finally:
         if import_service is not None:
             import_service.close()
 
     stored_count = _replace_scope_items(
-        source_key=source_key,
-        board_key=board_key,
+        source_key=source.key,
+        board_key=board.key,
         period=normalized_period,
         rows=insert_rows,
     )
+    if on_progress is not None:
+        on_progress(
+            "synced",
+            processed=total_movies,
+            total=total_movies,
+            local_hit=local_hit_count,
+            imported=imported_count,
+            skipped=skipped_count,
+            stored=stored_count,
+        )
     return {
-        "source_key": source_key,
-        "board_key": board_key,
+        "source_key": source.key,
+        "board_key": board.key,
         "period": normalized_period,
-        "fetched_numbers": len(movie_numbers),
+        "fetched_numbers": total_movies,
         "imported_movies": imported_count,
         "local_hit_movies": local_hit_count,
         "skipped_movies": skipped_count,
         "stored_items": stored_count,
     }
+
+
+def sync_board_period(
+    source_key: str,
+    board_key: str,
+    period: str | None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, int | str]:
+    source = _require_source(source_key)
+    board = _require_board(source_key, board_key)
+    normalized_period = _resolve_period(board, period)
+    target_label = _format_target_label(source, board, normalized_period)
+
+    def on_progress(
+        stage: str,
+        *,
+        processed: int,
+        total: int,
+        local_hit: int,
+        imported: int,
+        skipped: int,
+        stored: int,
+    ) -> None:
+        summary_patch = {
+            "source_key": source_key,
+            "board_key": board_key,
+            "period": normalized_period,
+            "fetched_numbers": total,
+            "imported_movies": imported,
+            "local_hit_movies": local_hit,
+            "skipped_movies": skipped,
+            "stored_items": stored,
+        }
+        if stage == "fetching":
+            emit_progress(
+                progress_callback,
+                current=0,
+                total=0,
+                text_key="tasks.ranking_sync.progress.board_fetching",
+                text_params={"target": target_label},
+                summary_patch=summary_patch,
+                force=True,
+            )
+            return
+        if stage == "syncing":
+            emit_progress(
+                progress_callback,
+                current=processed,
+                total=total,
+                text_key="tasks.ranking_sync.progress.board_syncing_movies",
+                text_params={
+                    "target": target_label,
+                    "movie_current": processed,
+                    "movie_total": total,
+                    "local_hit_movies": local_hit,
+                    "imported_movies": imported,
+                    "skipped_movies": skipped,
+                },
+                summary_patch=summary_patch,
+            )
+            return
+        emit_progress(
+            progress_callback,
+            current=total,
+            total=total,
+            text_key="tasks.ranking_sync.progress.board_synced",
+            text_params={
+                "target": target_label,
+                "stored_items": stored,
+                "local_hit_movies": local_hit,
+                "imported_movies": imported,
+                "skipped_movies": skipped,
+            },
+            summary_patch=summary_patch,
+            force=True,
+        )
+
+    return _sync_board_period(
+        source=source,
+        board=board,
+        normalized_period=normalized_period,
+        on_progress=on_progress if progress_callback is not None else None,
+    )
 
 
 def _scope_has_items(source_key: str, board_key: str, period: str) -> bool:
@@ -477,7 +616,7 @@ def _iter_sync_targets(
 
 
 def sync_all_rankings(
-    progress_callback=None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     source_keys: tuple[str, ...] | None = None,
 ) -> dict[str, int]:
     targets = _iter_sync_targets(source_keys=source_keys)
@@ -492,20 +631,83 @@ def sync_all_rankings(
         "stored_items": 0,
     }
     total_targets = len(targets)
+    if total_targets == 0:
+        emit_progress(
+            progress_callback,
+            current=0,
+            total=0,
+            text_key="tasks.ranking_sync.progress.starting",
+            summary_patch=dict(stats),
+            force=True,
+        )
+        return stats
+
     completed_targets = 0
-    emit_progress(
-        progress_callback,
-        current=0,
-        total=total_targets,
-        text_key="tasks.ranking_sync.progress.starting",
-        summary_patch=stats,
-    )
     for source, board, period in targets:
+        target_label = _format_target_label(source, board, period)
+
+        def on_board_progress(
+            stage: str,
+            *,
+            processed: int,
+            total: int,
+            local_hit: int,
+            imported: int,
+            skipped: int,
+            stored: int,
+            _target_label: str = target_label,
+            _completed_targets: int = completed_targets,
+        ) -> None:
+            if stage == "synced":
+                # 目标级完成计数和文案统一在 _sync_board_period 返回后上报。
+                return
+            cumulative = {
+                **stats,
+                "fetched_numbers": stats["fetched_numbers"] + total,
+                "imported_movies": stats["imported_movies"] + imported,
+                "local_hit_movies": stats["local_hit_movies"] + local_hit,
+                "skipped_movies": stats["skipped_movies"] + skipped,
+            }
+            if stage == "fetching":
+                # 拉榜前强制落库，避免限流或慢请求等待期间界面停留在上一个目标。
+                emit_progress(
+                    progress_callback,
+                    current=_completed_targets,
+                    total=total_targets,
+                    text_key="tasks.ranking_sync.progress.fetching",
+                    text_params={
+                        "target": _target_label,
+                        "success_targets": stats["success_targets"],
+                        "failed_targets": stats["failed_targets"],
+                    },
+                    summary_patch=cumulative,
+                    force=True,
+                )
+                return
+            emit_progress(
+                progress_callback,
+                current=_completed_targets,
+                total=total_targets,
+                text_key="tasks.ranking_sync.progress.syncing_movies",
+                text_params={
+                    "target": _target_label,
+                    "movie_current": processed,
+                    "movie_total": total,
+                    "imported_movies": cumulative["imported_movies"],
+                    "success_targets": stats["success_targets"],
+                    "failed_targets": stats["failed_targets"],
+                },
+                summary_patch=cumulative,
+            )
+
         try:
-            target_stats = sync_board_period(
-                source_key=source.key,
-                board_key=board.key,
-                period=period,
+            target_stats = _sync_board_period(
+                source=source,
+                board=board,
+                normalized_period=_resolve_period(board, period),
+                on_progress=(
+                    on_board_progress if progress_callback is not None else None
+                ),
             )
         except Exception as exc:
             stats["failed_targets"] += 1
@@ -523,11 +725,11 @@ def sync_all_rankings(
                 total=total_targets,
                 text_key="tasks.ranking_sync.progress.failed",
                 text_params={
-                    "source": resolve_text(source.name, source.name_i18n),
-                    "board": resolve_text(board.name, board.name_i18n),
-                    "period": period,
+                    "target": target_label,
+                    "success_targets": stats["success_targets"],
+                    "failed_targets": stats["failed_targets"],
                 },
-                summary_patch=stats,
+                summary_patch=dict(stats),
             )
             continue
         stats["success_targets"] += 1
@@ -543,10 +745,11 @@ def sync_all_rankings(
             total=total_targets,
             text_key="tasks.ranking_sync.progress.synced",
             text_params={
-                "source": resolve_text(source.name, source.name_i18n),
-                "board": resolve_text(board.name, board.name_i18n),
-                "period": period,
+                "target": target_label,
+                "stored_items": int(target_stats["stored_items"]),
+                "success_targets": stats["success_targets"],
+                "failed_targets": stats["failed_targets"],
             },
-            summary_patch=stats,
+            summary_patch=dict(stats),
         )
     return stats

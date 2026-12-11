@@ -55,6 +55,7 @@ class TaskRunReporter(BaseModel):
     summary: dict[str, Any] = Field(default_factory=dict)
     min_interval_seconds: float = DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS
     _last_persist_at: float = PrivateAttr(default=float("-inf"))
+    _last_persisted_total: int | None = PrivateAttr(default=None)
     _pending_summary_patch: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def emit(
@@ -76,9 +77,15 @@ class TaskRunReporter(BaseModel):
         reached_total = (
             current is not None and total is not None and total > 0 and current >= total
         )
+        # 首次拿到有效总量或阶段切换导致 total 变更时立即落库，
+        # 避免入口无数值文案占用节流窗口并吞掉随后的确定进度。
+        total_transitioned = (
+            total is not None and total > 0 and total != self._last_persisted_total
+        )
         if (
             not force
             and not reached_total
+            and not total_transitioned
             and self.min_interval_seconds > 0
             and now - self._last_persist_at < self.min_interval_seconds
         ):
@@ -86,6 +93,8 @@ class TaskRunReporter(BaseModel):
         pending_patch = self._pending_summary_patch or None
         self._pending_summary_patch = {}
         self._last_persist_at = now
+        if total is not None:
+            self._last_persisted_total = total
         task_runs.update_task_run_progress(
             self.task_run_id,
             current=current,
