@@ -664,3 +664,213 @@ def test_r18dev_upgrade_keeps_existing_enabled_order(tmp_path, isolated_settings
         "sakuramedia_javbus_metadata",
         "sakuramedia_r18dev_metadata",
     ]
+
+
+def _plugin_release(
+    plugin_id: str,
+    version: str,
+    *,
+    prerelease: bool = False,
+    draft: bool = False,
+    with_zip: bool = True,
+    with_checksum: bool = True,
+) -> dict:
+    assets: list[dict[str, str]] = []
+    if with_zip:
+        assets.append(
+            {
+                "name": f"{plugin_id}-{version}.zip",
+                "browser_download_url": f"https://example.test/{plugin_id}-{version}.zip",
+            }
+        )
+    if with_checksum:
+        assets.append(
+            {
+                "name": f"{plugin_id}-{version}.zip.sha256",
+                "browser_download_url": (
+                    f"https://example.test/{plugin_id}-{version}.zip.sha256"
+                ),
+            }
+        )
+    return {
+        "tag_name": f"{plugin_id}-v{version}",
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": assets,
+    }
+
+
+def test_resolve_plugins_include_prerelease_picks_highest_ready_version_and_caches(
+    monkeypatch,
+):
+    open_repo = "tinypinglite/sakuramedia-open-plugins"
+    monkeypatch.setattr(
+        _FETCH_MODULE,
+        "BUNDLED_PLUGINS",
+        (
+            _FETCH_MODULE.BundledPluginSpec(
+                "demo_beta_newer", release_repo=open_repo, prefixed_tags=True
+            ),
+            _FETCH_MODULE.BundledPluginSpec(
+                "demo_stable_newer", release_repo=open_repo, prefixed_tags=True
+            ),
+            _FETCH_MODULE.BundledPluginSpec(
+                "demo_migrated_fallback", release_repo=open_repo, prefixed_tags=True
+            ),
+            _FETCH_MODULE.BundledPluginSpec("demo_market_stable"),
+        ),
+    )
+    open_releases = [
+        {"tag_name": "r18dev-dataset", "draft": False, "prerelease": False, "assets": []},
+        _plugin_release("demo_beta_newer", "0.2.0-beta.2", prerelease=True),
+        _plugin_release("demo_beta_newer", "0.2.0-beta.10", prerelease=True),
+        _plugin_release("demo_beta_newer", "0.2.0-beta.11", prerelease=True, draft=True),
+        _plugin_release(
+            "demo_beta_newer", "0.2.0-beta.12", prerelease=True, with_zip=False
+        ),
+        _plugin_release("demo_stable_newer", "0.2.0-beta.1", prerelease=True),
+        _plugin_release("demo_stable_newer", "0.2.0", prerelease=False),
+    ]
+    market_releases = [
+        _plugin_release("demo_beta_newer", "0.1.2", prerelease=False),
+        _plugin_release("demo_migrated_fallback", "0.1.1", prerelease=False),
+        _plugin_release("demo_market_stable", "0.1.9", prerelease=False),
+    ]
+    open_url = f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{open_repo}/releases?per_page=100&page=1"
+    market_url = (
+        f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{_FETCH_MODULE.MARKET_REPO}"
+        "/releases?per_page=100&page=1"
+    )
+    calls: list[str] = []
+    payloads = {open_url: open_releases, market_url: market_releases}
+
+    def http_get(url: str) -> bytes:
+        calls.append(url)
+        return json.dumps(payloads[url]).encode("utf-8")
+
+    resolved = _FETCH_MODULE.resolve_plugins(
+        http_get=http_get, include_prerelease=True
+    )
+
+    assert calls == [open_url, market_url]
+    assert [(item.plugin_id, item.version, item.repo) for item in resolved] == [
+        ("demo_beta_newer", "0.2.0-beta.10", open_repo),
+        ("demo_stable_newer", "0.2.0", open_repo),
+        ("demo_migrated_fallback", "0.1.1", _FETCH_MODULE.MARKET_REPO),
+        ("demo_market_stable", "0.1.9", _FETCH_MODULE.MARKET_REPO),
+    ]
+
+
+def test_resolve_plugins_include_prerelease_paginates_and_respects_pin(monkeypatch):
+    monkeypatch.setattr(
+        _FETCH_MODULE,
+        "BUNDLED_PLUGINS",
+        (
+            _FETCH_MODULE.BundledPluginSpec("demo_paged"),
+            _FETCH_MODULE.BundledPluginSpec("demo_pinned"),
+        ),
+    )
+    page1_url = (
+        f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{_FETCH_MODULE.MARKET_REPO}"
+        "/releases?per_page=100&page=1"
+    )
+    page2_url = (
+        f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{_FETCH_MODULE.MARKET_REPO}"
+        "/releases?per_page=100&page=2"
+    )
+    pinned_url = (
+        f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{_FETCH_MODULE.MARKET_REPO}"
+        "/releases/tags/demo_pinned-v0.1.0"
+    )
+    filler = [
+        {"tag_name": f"other-v0.0.{idx}", "draft": False, "prerelease": False, "assets": []}
+        for idx in range(100)
+    ]
+    http_get = _http_get(
+        {
+            page1_url: filler,
+            page2_url: [_plugin_release("demo_paged", "0.3.0-beta.1", prerelease=True)],
+            pinned_url: _plugin_release("demo_pinned", "0.1.0", prerelease=False),
+        }
+    )
+
+    resolved = _FETCH_MODULE.resolve_plugins(
+        http_get=http_get,
+        pins=_FETCH_MODULE.parse_pins(["demo_pinned=v0.1.0"]),
+        include_prerelease=True,
+    )
+
+    assert [(item.plugin_id, item.version) for item in resolved] == [
+        ("demo_paged", "0.3.0-beta.1"),
+        ("demo_pinned", "0.1.0"),
+    ]
+
+
+def test_fetch_plugins_include_prerelease_verifies_checksum_and_host_api(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        _FETCH_MODULE,
+        "BUNDLED_PLUGINS",
+        (_FETCH_MODULE.BundledPluginSpec("demo_beta"),),
+    )
+    releases_url = (
+        f"{_FETCH_MODULE.GITHUB_API_ROOT}/repos/{_FETCH_MODULE.MARKET_REPO}"
+        "/releases?per_page=100&page=1"
+    )
+    release = _plugin_release("demo_beta", "0.1.0-beta.1", prerelease=True)
+
+    def _zip_with_api(host_api_version: int) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("__init__.py", "")
+            archive.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "plugin_id": "demo_beta",
+                        "version": "0.1.0-beta.1",
+                        "host_api_version": host_api_version,
+                    }
+                ),
+            )
+        return buffer.getvalue()
+
+    good_archive = _zip_with_api(_FETCH_MODULE.SUPPORTED_HOST_API_VERSION)
+    good_sha = hashlib.sha256(good_archive).hexdigest()
+    good_http_get = _http_get(
+        {
+            releases_url: [release],
+            "https://example.test/demo_beta-0.1.0-beta.1.zip": good_archive,
+            "https://example.test/demo_beta-0.1.0-beta.1.zip.sha256": (
+                f"{good_sha}  demo_beta-0.1.0-beta.1.zip\n".encode()
+            ),
+        }
+    )
+
+    resolved, index_path, _ = _FETCH_MODULE.fetch_plugins(
+        output_dir=tmp_path / "good",
+        http_get=good_http_get,
+        include_prerelease=True,
+    )
+
+    assert resolved[0].version == "0.1.0-beta.1"
+    assert json.loads(index_path.read_text(encoding="utf-8"))["plugins"][0]["version"] == (
+        "0.1.0-beta.1"
+    )
+
+    bad_archive = _zip_with_api(_FETCH_MODULE.SUPPORTED_HOST_API_VERSION + 1)
+    bad_http_get = _http_get(
+        {
+            releases_url: [release],
+            "https://example.test/demo_beta-0.1.0-beta.1.zip": bad_archive,
+        }
+    )
+    with pytest.raises(
+        _FETCH_MODULE.BundledPluginError, match="archive_manifest_incompatible"
+    ):
+        _FETCH_MODULE.fetch_plugins(
+            output_dir=tmp_path / "bad",
+            http_get=bad_http_get,
+            include_prerelease=True,
+        )

@@ -113,10 +113,13 @@ jobs:
           # 只有 CI 发布构建内置官方插件：本地手动 docker build 不带该参数即不下载任何插件。
           # REFRESH 随发版 tag 变化，让内置插件每次发版都重新读取插件市场 index.json，
           # 否则 BuildKit 会复用旧层、把上一版插件固化进镜像。
+          # 后端发测试版（prerelease=true）时同步读取各插件仓测试版，按版本号取最新就绪包；
+          # 后端正式版仍只读插件市场 index.json 的正式版本。
           build-args: |
             SAKURAMEDIA_BACKEND_VERSION=${{ github.event.release.tag_name }}
             SAKURAMEDIA_BUNDLED_PLUGINS=1
             SAKURAMEDIA_BUNDLED_PLUGINS_REFRESH=${{ github.event.release.tag_name }}
+            SAKURAMEDIA_BUNDLED_PLUGINS_INCLUDE_PRERELEASE=${{ github.event.release.prerelease && '1' || '0' }}
           # 构建期读市场 index.json 不需要 token；pin 到历史版本时会走 GitHub Release API，
           # 用 token 避免 Actions 共享出口 IP 触发 API 限流。通过 BuildKit secret 传入，
           # 不会落进镜像层或 history。

@@ -28,18 +28,21 @@ FROM python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee259
 ARG SAKURAMEDIA_BUNDLED_PLUGINS=0
 ARG SAKURAMEDIA_BUNDLED_PLUGIN_PINS=""
 ARG SAKURAMEDIA_BUNDLED_PLUGINS_REFRESH=""
+ARG SAKURAMEDIA_BUNDLED_PLUGINS_INCLUDE_PRERELEASE=0
 COPY docker/backend/fetch_bundled_plugins.py /opt/bundled/fetch_bundled_plugins.py
 # token 通过 BuildKit secret 传入，不进镜像层也不进 docker history；index 是公开静态文件，
-# 只有 pin 走 GitHub Release API 时才需要，缺失时回退匿名请求。
+# 只有 pin 或测试版发版走 GitHub Release API 时才需要，缺失时回退匿名请求。
 RUN --mount=type=secret,id=github_token,required=false \
     set -eu; \
-    echo "bundled plugins refresh=${SAKURAMEDIA_BUNDLED_PLUGINS_REFRESH}"; \
+    echo "bundled plugins refresh=${SAKURAMEDIA_BUNDLED_PLUGINS_REFRESH} include_prerelease=${SAKURAMEDIA_BUNDLED_PLUGINS_INCLUDE_PRERELEASE}"; \
     if [ "${SAKURAMEDIA_BUNDLED_PLUGINS}" = "1" ]; then \
         token=""; \
         if [ -f /run/secrets/github_token ]; then token="$(cat /run/secrets/github_token)"; fi; \
         pins=""; \
         for pin in ${SAKURAMEDIA_BUNDLED_PLUGIN_PINS:-}; do pins="${pins} --pin ${pin}"; done; \
-        python /opt/bundled/fetch_bundled_plugins.py --mode fetch --output /bundled --token "${token}" ${pins}; \
+        prerelease_flag=""; \
+        if [ "${SAKURAMEDIA_BUNDLED_PLUGINS_INCLUDE_PRERELEASE}" = "1" ]; then prerelease_flag="--include-prerelease"; fi; \
+        python /opt/bundled/fetch_bundled_plugins.py --mode fetch --output /bundled --token "${token}" ${prerelease_flag} ${pins}; \
     else \
         echo "bundled plugins disabled (SAKURAMEDIA_BUNDLED_PLUGINS=0)"; \
         mkdir -p /bundled; \

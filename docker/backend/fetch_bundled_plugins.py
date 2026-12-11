@@ -7,7 +7,9 @@
 官方插件源码主要维护在私有 monorepo；开源插件维护在公开 monorepo
 ``tinypinglite/sakuramedia-open-plugins``（tag 带 ``<plugin_id>-`` 前缀）。市场仓承载全部
 元数据；闭源插件的 ZIP 也放在市场仓，开源插件的 ZIP 在各自源码仓，由市场元数据记录地址。
-因此未 pin 时构建期只访问市场 ``index.json``；只有显式 ``--pin`` 时才访问发布仓的 Release。
+因此未 pin 的正式发版构建期只访问市场 ``index.json``；后端发测试版（``--include-prerelease``）
+时向各插件发布仓查询全部非 draft Release（含测试版），对每个插件取版本号最高的就绪包；
+显式 ``--pin`` 时直接访问指定 tag 的 Release。
 
 两种模式：
 - ``resolve``：只解析并打印本次将内置的版本与资产地址，供发版前人工核查（开发态预检）；
@@ -38,6 +40,8 @@ MARKET_INDEX_URL = "https://tinypinglite.github.io/sakuramedia-plugin-market/ind
 MIN_SUPPORTED_HOST_API_VERSION = 18
 SUPPORTED_HOST_API_VERSION = 20
 HTTP_TIMEOUT_SECONDS = 60.0
+_RELEASES_PER_PAGE = 100
+_MAX_RELEASE_PAGES = 10
 # index.latest.version 是纯版本号；市场仓的 Release tag 是 <plugin_id>-v<version>。
 _TAG_PATTERN = re.compile(r"^v(?P<version>[0-9][0-9A-Za-z.+-]*)$")
 _VERSION_PATTERN = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
@@ -46,6 +50,21 @@ _MARKET_TAG_PATTERN = re.compile(
 )
 _PLAIN_TAG_PATTERN = re.compile(r"^v(?P<version>[0-9][0-9A-Za-z.+-]*)$")
 _SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+_PRERELEASE_STAGE_ORDER = {
+    "a": 0,
+    "alpha": 0,
+    "b": 1,
+    "beta": 1,
+    "rc": 2,
+    "c": 2,
+    "pre": 2,
+    "preview": 2,
+}
+_SEMVER_KEY_PATTERN = re.compile(
+    r"^(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-.]?(?P<pre_type>alpha|beta|preview|pre|rc|a|b|c)[-.]?(?P<pre_num>\d+))?$",
+    re.IGNORECASE,
+)
 MANIFEST_FILENAME = "manifest.json"
 PACKAGE_INIT_FILENAME = "__init__.py"
 OFFICIAL_PLUGINS_INDEX_NAME = "official-plugins.json"
@@ -191,6 +210,38 @@ def _load_json(payload: bytes, *, url: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise BundledPluginError(f"response_invalid_json: url={url} expected object")
     return value
+
+
+def _load_json_list(payload: bytes, *, url: str) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BundledPluginError(f"response_invalid_json: url={url}") from exc
+    if not isinstance(value, list):
+        raise BundledPluginError(f"response_invalid_json: url={url} expected array")
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _version_sort_key(version: str) -> tuple[tuple[int, ...], int, int, int] | None:
+    """按 PEP 440 语义生成版本比较键（纯标准库实现，供精简 Docker stage 使用）。
+
+    顺序满足 ``0.1.0-beta.2 < 0.1.0-beta.10 < 0.1.0 < 0.1.1-beta.1``。
+    """
+    match = _SEMVER_KEY_PATTERN.fullmatch(version.strip())
+    if match is None:
+        return None
+    release = tuple(int(part) for part in match.group("release").split("."))
+    while len(release) > 1 and release[-1] == 0:
+        release = release[:-1]
+    pre_type = match.group("pre_type")
+    if pre_type is None:
+        return (release, 1, 0, 0)
+    return (
+        release,
+        0,
+        _PRERELEASE_STAGE_ORDER[pre_type.lower()],
+        int(match.group("pre_num")),
+    )
 
 
 def _asset_urls(payload: dict[str, Any], *, plugin_id: str) -> dict[str, str]:
@@ -421,23 +472,140 @@ def parse_pins(values: list[str]) -> dict[str, str]:
     return pins
 
 
+def _fetch_repo_releases(
+    repo: str,
+    *,
+    http_get: HttpGet,
+    cache: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """分页拉取并缓存仓库 Release 列表，避免同仓多插件重复调用 GitHub API。"""
+    cached = cache.get(repo)
+    if cached is not None:
+        return cached
+    releases: list[dict[str, Any]] = []
+    for page in range(1, _MAX_RELEASE_PAGES + 1):
+        url = (
+            f"{GITHUB_API_ROOT}/repos/{repo}/releases"
+            f"?per_page={_RELEASES_PER_PAGE}&page={page}"
+        )
+        page_items = _load_json_list(http_get(url), url=url)
+        releases.extend(page_items)
+        if len(page_items) < _RELEASES_PER_PAGE:
+            break
+    cache[repo] = releases
+    return releases
+
+
+def _try_parse_release_candidate(
+    spec: BundledPluginSpec,
+    payload: dict[str, Any],
+) -> tuple[tuple[tuple[int, ...], int, int, int], ResolvedPlugin] | None:
+    """尝试把单条 GitHub Release 解析为当前插件候选；不匹配或附件未就绪时返回 None。"""
+    if payload.get("draft"):
+        return None
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str) or not tag:
+        return None
+    if spec.uses_prefixed_tags:
+        match = _MARKET_TAG_PATTERN.match(tag)
+        if match is None or match.group("plugin_id") != spec.plugin_id:
+            return None
+    else:
+        match = _PLAIN_TAG_PATTERN.match(tag)
+        if match is None:
+            return None
+    version = match.group("version")
+    version_key = _version_sort_key(version)
+    if version_key is None:
+        return None
+    asset_name = f"{spec.plugin_id}-{version}.zip"
+    urls = _asset_urls(payload, plugin_id=spec.plugin_id)
+    asset_url = urls.get(asset_name)
+    if asset_url is None or not asset_url.startswith("https://"):
+        return None
+    return (
+        version_key,
+        ResolvedPlugin(
+            plugin_id=spec.plugin_id,
+            repo=spec.release_repo or MARKET_REPO,
+            tag=tag,
+            version=version,
+            asset_name=asset_name,
+            asset_url=asset_url,
+            checksum_url=urls.get(f"{asset_name}.sha256"),
+        ),
+    )
+
+
+def _release_search_candidates(spec: BundledPluginSpec) -> list[BundledPluginSpec]:
+    """查询 Release 的候选仓：先查声明仓；已迁移的开源插件同时兼容市场仓历史正式版。"""
+    if spec.release_repo is None or spec.release_repo == MARKET_REPO:
+        return [spec]
+    return [spec, BundledPluginSpec(spec.plugin_id)]
+
+
+def _resolve_latest_with_prerelease(
+    spec: BundledPluginSpec,
+    *,
+    http_get: HttpGet,
+    release_cache: dict[str, list[dict[str, Any]]],
+) -> ResolvedPlugin:
+    """在正式版与测试版中挑选版本号最高的就绪 Release。"""
+    primary_repo = spec.release_repo or MARKET_REPO
+    best_key: tuple[tuple[tuple[int, ...], int, int, int], int] | None = None
+    best_plugin: ResolvedPlugin | None = None
+    searched_repos: list[str] = []
+    for candidate_spec in _release_search_candidates(spec):
+        repo = candidate_spec.release_repo or MARKET_REPO
+        searched_repos.append(repo)
+        is_primary = 1 if repo == primary_repo else 0
+        for release in _fetch_repo_releases(
+            repo, http_get=http_get, cache=release_cache
+        ):
+            parsed = _try_parse_release_candidate(candidate_spec, release)
+            if parsed is None:
+                continue
+            version_key, resolved = parsed
+            sort_key = (version_key, is_primary)
+            if best_key is None or sort_key > best_key:
+                best_key = sort_key
+                best_plugin = resolved
+    if best_plugin is None:
+        raise BundledPluginError(
+            "release_not_found: "
+            f"plugin_id={spec.plugin_id} repos={','.join(searched_repos)}"
+        )
+    return best_plugin
+
+
 def resolve_plugins(
     *,
     http_get: HttpGet,
     pins: dict[str, str] | None = None,
+    include_prerelease: bool = False,
 ) -> list[ResolvedPlugin]:
     """按插件清单顺序解析全部插件的目标版本。
 
-    未 pin 的插件统一从市场 index 读取 latest，index 只请求一次；
-    pin 的插件走对应发布仓的 Release（独立公开仓优先，旧版本回退市场仓）。
+    - 显式 ``pins`` 优先级最高，直接走对应发布仓的 Release tag；
+    - ``include_prerelease=True``（后端测试版发版）时向各插件发布仓拉取全部非 draft
+      Release（含测试版），在正式版与测试版中取版本号最高的就绪包；
+    - 默认（后端正式版发版）统一从市场 index 读取 latest 正式版，index 只请求一次。
     """
     pins = pins or {}
     latest_entries: dict[str, dict[str, Any]] | None = None
+    release_cache: dict[str, list[dict[str, Any]]] = {}
     resolved: list[ResolvedPlugin] = []
     for spec in BUNDLED_PLUGINS:
         pinned_tag = pins.get(spec.plugin_id)
         if pinned_tag is not None:
             resolved.append(_resolve_pinned(spec, pinned_tag, http_get=http_get))
+            continue
+        if include_prerelease:
+            resolved.append(
+                _resolve_latest_with_prerelease(
+                    spec, http_get=http_get, release_cache=release_cache
+                )
+            )
             continue
         if latest_entries is None:
             latest_entries = _market_index_entries(
@@ -519,9 +687,14 @@ def fetch_plugins(
     output_dir: Path,
     http_get: HttpGet,
     pins: dict[str, str] | None = None,
+    include_prerelease: bool = False,
 ) -> tuple[list[ResolvedPlugin], Path, Path]:
     """下载并校验全部内置插件，产出安装索引与构建信息。"""
-    resolved = resolve_plugins(http_get=http_get, pins=pins)
+    resolved = resolve_plugins(
+        http_get=http_get,
+        pins=pins,
+        include_prerelease=include_prerelease,
+    )
     output_dir = Path(output_dir)
     _reset_output_dir(output_dir)
     index_plugins: list[dict[str, str]] = []
@@ -539,6 +712,22 @@ def fetch_plugins(
                 "archive_manifest_mismatch: "
                 f"plugin_id={item.plugin_id} tag={item.tag} "
                 f"manifest={manifest.get('version')}"
+            )
+        host_api_version = manifest.get("host_api_version")
+        if host_api_version is not None and (
+            not isinstance(host_api_version, int)
+            or isinstance(host_api_version, bool)
+            or not (
+                MIN_SUPPORTED_HOST_API_VERSION
+                <= host_api_version
+                <= SUPPORTED_HOST_API_VERSION
+            )
+        ):
+            raise BundledPluginError(
+                "archive_manifest_incompatible: "
+                f"plugin_id={item.plugin_id} tag={item.tag} "
+                f"host_api_version={host_api_version} "
+                f"expected=[{MIN_SUPPORTED_HOST_API_VERSION},{SUPPORTED_HOST_API_VERSION}]"
             )
         digest = hashlib.sha256(payload).hexdigest()
         if item.checksum_sha256 is not None:
@@ -632,6 +821,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Pin one plugin to an explicit release tag; repeatable.",
     )
     parser.add_argument(
+        "--include-prerelease",
+        action="store_true",
+        help="Resolve highest version across stable and prerelease GitHub Releases.",
+    )
+    parser.add_argument(
         "--token",
         default=os.environ.get("GITHUB_TOKEN") or None,
         help="GitHub token for API requests; defaults to $GITHUB_TOKEN.",
@@ -642,7 +836,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         pins = parse_pins(args.pin)
         if args.mode == "resolve":
-            resolved = resolve_plugins(http_get=http_get, pins=pins)
+            resolved = resolve_plugins(
+                http_get=http_get,
+                pins=pins,
+                include_prerelease=args.include_prerelease,
+            )
             for item in resolved:
                 print(_format_resolved(item))
             return 0
@@ -650,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output,
             http_get=http_get,
             pins=pins,
+            include_prerelease=args.include_prerelease,
         )
     except BundledPluginError as exc:
         print(f"bundled plugins error: {exc}", file=sys.stderr)
