@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from uuid import uuid4
 
 from loguru import logger
 from peewee import IntegrityError
@@ -29,8 +28,6 @@ from src.plugins.extensions.metadata import PluginMovieMetadata
 from src.schema.catalog.movies import MovieListItemResource
 from src.service.catalog import (
     actor_resolution_service,
-    image_cleanup_service,
-    image_pack_service,
     movie_query_service,
     movie_service,
     movie_translation_service,
@@ -40,10 +37,8 @@ from src.service.catalog.movie_image_service import (
     ImagePersistTask,
     MovieImageService,
     ThinCoverResolution,
-    _movie_asset_dir,
     apply_thin_cover_resolution,
-    delete_plot_image_vectors,
-    refresh_movie_thin_cover,
+    finalize_movie_image_updates,
 )
 from src.service.catalog.ownership_gateway import update_movie_host_unowned
 from src.service.catalog.plugin_sources import (
@@ -58,23 +53,26 @@ __all__ = [
     "ImageDownloadError",
     "ImagePersistTask",
     "ThinCoverResolution",
+    "attach_movie_plot_images",
+    "link_movie_actors",
+    "link_movie_tags",
     "refresh_movie_metadata",
     "stream_search_and_upsert_movie",
 ]
 
 
-def _link_movie_actors(movie: Movie, actors: Sequence[Actor]) -> None:
+def link_movie_actors(movie: Movie, actors: Sequence[Actor]) -> None:
     for actor in actors:
         MovieActor.get_or_create(movie=movie, actor=actor)
 
 
-def _link_movie_tags(movie: Movie, tag_names: Sequence[str]) -> None:
+def link_movie_tags(movie: Movie, tag_names: Sequence[str]) -> None:
     for name in dict.fromkeys(tag.strip() for tag in tag_names if tag and tag.strip()):
         tag, _ = Tag.get_or_create(name=resolve_tag_name(name))
         MovieTag.get_or_create(movie=movie, tag=tag)
 
 
-def _attach_plot_images(
+def attach_movie_plot_images(
     movie: Movie,
     image_service: MovieImageService,
     plot_tasks: Sequence[ImagePersistTask],
@@ -157,9 +155,9 @@ class CatalogImportService:
                         is_subscribed=force_subscribed,
                         subscribed_at=utc_now_for_db() if force_subscribed else None,
                     )
-                    _link_movie_actors(movie, actors)
-                    _link_movie_tags(movie, detail.tags)
-                    by_index = _attach_plot_images(movie, self.image_service, plots)
+                    link_movie_actors(movie, actors)
+                    link_movie_tags(movie, detail.tags)
+                    by_index = attach_movie_plot_images(movie, self.image_service, plots)
                     apply_thin_cover_resolution(
                         self.image_service, movie, None, thin, by_index
                     )
@@ -463,11 +461,11 @@ def _refresh_movie_records(
 
             if actors and locked_owners.get(MOVIE_ACTOR_LIST_FIELD) is None:
                 MovieActor.delete().where(MovieActor.movie == locked.id).execute()
-                _link_movie_actors(locked, actors)
+                link_movie_actors(locked, actors)
 
             if detail.tags:
                 MovieTag.delete().where(MovieTag.movie == locked.id).execute()
-                _link_movie_tags(locked, detail.tags)
+                link_movie_tags(locked, detail.tags)
 
             images_changed = False
             if cover_task is not None and locked_owners.get("cover_image") is None:
@@ -491,7 +489,7 @@ def _refresh_movie_records(
                 MoviePlotImage.delete().where(
                     MoviePlotImage.movie == locked.id
                 ).execute()
-                _attach_plot_images(locked, image_service, plot_tasks)
+                attach_movie_plot_images(locked, image_service, plot_tasks)
                 images_changed = True
                 obsolete_images.extend(link.image for link in old_plot_links)
                 old_plot_image_ids = [link.id for link in old_plot_links]
@@ -499,21 +497,14 @@ def _refresh_movie_records(
             movie_id = locked.id
             cover_unlocked = locked_owners.get("cover_image") is None
 
-        obsolete_paths: set[str] = set()
-        for image in obsolete_images:
-            obsolete_paths.update(
-                image_cleanup_service.delete_image_record_if_unused(image)
-            )
-        if images_changed and cover_unlocked:
-            refresh_movie_thin_cover(
-                movie_id,
-                image_service,
-                token=uuid4().hex,
-                rebuild_asset_pack=False,
-            )
-        delete_plot_image_vectors(old_plot_image_ids)
-        image_cleanup_service.delete_obsolete_image_files(obsolete_paths)
-        image_pack_service.rebuild_movie_asset_pack(_movie_asset_dir(movie_number))
+        finalize_movie_image_updates(
+            movie_id,
+            movie_number,
+            image_service,
+            obsolete_images=obsolete_images,
+            old_plot_image_ids=old_plot_image_ids,
+            refresh_thin_cover=images_changed and cover_unlocked,
+        )
     logger.info(
         "Movie metadata refresh finished movie_id={} movie_number={} source={}",
         movie_id,

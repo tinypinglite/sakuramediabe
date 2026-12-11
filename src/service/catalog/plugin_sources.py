@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from loguru import logger
 from PIL import Image as PillowImage
+from PIL import UnidentifiedImageError
 
 from src.common import normalize_movie_number
 from src.config.config import settings
@@ -140,6 +142,18 @@ class MetadataFetchOutcome:
     source: dict[str, str | None]
     source_errors: tuple[MetadataSourceFailure, ...] = ()
     field_sources: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ManualScrapeFetchResult:
+    """手动刮削单源预览结果：允许部分字段缺失，图片已下载至指定暂存目录。"""
+
+    draft: PluginMovieMetadataDraft
+    source: dict[str, str | None]
+    cover_file: str | None = None
+    plot_files: tuple[str, ...] = ()
+    cover_image_warning: str | None = None
+    failed_plot_image_count: int = 0
 
 
 @dataclass
@@ -272,14 +286,24 @@ class MetadataSourceService:
 
     @staticmethod
     def _validate_image_file(path: Path) -> str | None:
-        raw = path.read_bytes()
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return translate("catalog.image_validation.invalid")
         if hashlib.md5(raw).hexdigest() in _PLACEHOLDER_IMAGE_MD5S:
-            return "命中已知占位图"
-        with PillowImage.open(BytesIO(raw)) as image:
-            image.load()
-            width, height = image.size
+            return translate("catalog.image_validation.placeholder")
+        try:
+            with PillowImage.open(BytesIO(raw)) as image:
+                image.load()
+                width, height = image.size
+        except (UnidentifiedImageError, OSError, PillowImage.DecompressionBombError):
+            return translate("catalog.image_validation.invalid")
         if width < _MIN_VALID_IMAGE_EDGE and height < _MIN_VALID_IMAGE_EDGE:
-            return f"图片尺寸过小 ({width}x{height})"
+            return translate(
+                "catalog.image_validation.too_small",
+                width=width,
+                height=height,
+            )
         return None
 
     @staticmethod
@@ -329,6 +353,169 @@ class MetadataSourceService:
         downloaded = Path(downloader(image_ref, target_path))
         return cls._validate_delivery_file(downloaded, request_dir)
 
+    @staticmethod
+    def _draft_from_legacy_metadata(
+        detail: PluginMovieMetadata,
+    ) -> PluginMovieMetadataDraft:
+        return PluginMovieMetadataDraft(
+            movie_number=detail.movie_number,
+            title=detail.title,
+            release_date=detail.release_date,
+            duration_minutes=detail.duration_minutes,
+            cover_image=None,
+            summary=detail.summary,
+            maker_name=detail.maker_name,
+            director_name=detail.director_name,
+            series_name=detail.series_name,
+            actors=list(detail.actors),
+            tags=list(detail.tags),
+            plot_images=[],
+            source_url=detail.source_url,
+            source_id=detail.source_id,
+        )
+
+    @staticmethod
+    def _wrap_source_error(
+        plugin_id: str, display_name: str, exc: Exception
+    ) -> MetadataSourceError:
+        return MetadataSourceError(
+            f"{display_name}: {type(exc).__name__}: {exc}",
+            failures=(
+                MetadataSourceFailure(
+                    plugin_id=plugin_id,
+                    source_name=display_name,
+                    detail=str(exc),
+                ),
+            ),
+        )
+
+    @classmethod
+    def _discard_downloaded(cls, path: Path | None, *, cleanup_empty_dir: bool) -> None:
+        if path is None:
+            return
+        if cleanup_empty_dir:
+            cls._cleanup_delivery({path})
+        else:
+            path.unlink(missing_ok=True)
+
+    @classmethod
+    def _download_validated_cover(
+        cls,
+        *,
+        plugin_id: str,
+        source: Any,
+        movie_number: str,
+        image_ref: PluginImageRef,
+        request_dir: Path,
+        strict: bool,
+        cleanup_empty_dir: bool = True,
+    ) -> tuple[Path | None, str | None]:
+        """下载并校验封面图；strict=True 时失败抛出异常，否则返回本地化 warning。"""
+        downloaded: Path | None = None
+        try:
+            downloaded = cls._download_source_image(
+                plugin_id=plugin_id,
+                source=source,
+                image_ref=image_ref,
+                request_dir=request_dir,
+                filename=f"cover{_image_suffix(image_ref.url)}",
+            )
+            issue = cls._validate_image_file(downloaded)
+            if issue is not None:
+                cls._discard_downloaded(downloaded, cleanup_empty_dir=cleanup_empty_dir)
+                if strict:
+                    raise ValueError(f"封面图片无效: {issue}")
+                return None, issue
+            return downloaded, None
+        except Exception as exc:
+            cls._discard_downloaded(downloaded, cleanup_empty_dir=cleanup_empty_dir)
+            if strict:
+                raise
+            logger.warning(
+                "手动刮削封面下载失败 plugin={} movie_number={} detail={}",
+                plugin_id,
+                movie_number,
+                exc,
+            )
+            return None, translate("catalog.image_validation.download_failed")
+
+    @classmethod
+    def _download_validated_plots(
+        cls,
+        *,
+        plugin_id: str,
+        source: Any,
+        movie_number: str,
+        plot_refs: Sequence[PluginImageRef],
+        request_dir: Path,
+        cleanup_empty_dir: bool = True,
+    ) -> tuple[list[Path], int]:
+        """逐张下载并校验剧照，忽略损坏或占位图并返回有效路径与失败计数。"""
+        valid_paths: list[Path] = []
+        failed_count = 0
+        for index, plot_ref in enumerate(plot_refs, start=1):
+            downloaded: Path | None = None
+            try:
+                downloaded = cls._download_source_image(
+                    plugin_id=plugin_id,
+                    source=source,
+                    image_ref=plot_ref,
+                    request_dir=request_dir,
+                    filename=f"plot-{index:02d}{_image_suffix(plot_ref.url)}",
+                )
+                issue = cls._validate_image_file(downloaded)
+                if issue is not None:
+                    logger.warning(
+                        "忽略无效剧照 plugin={} movie_number={} path={} reason={}",
+                        plugin_id,
+                        movie_number,
+                        downloaded,
+                        issue,
+                    )
+                    cls._discard_downloaded(
+                        downloaded, cleanup_empty_dir=cleanup_empty_dir
+                    )
+                    failed_count += 1
+                    continue
+                valid_paths.append(downloaded)
+            except Exception as exc:
+                cls._discard_downloaded(
+                    downloaded, cleanup_empty_dir=cleanup_empty_dir
+                )
+                failed_count += 1
+                logger.warning(
+                    "剧照下载失败 plugin={} movie_number={} url={} detail={}",
+                    plugin_id,
+                    movie_number,
+                    plot_ref.url,
+                    exc,
+                )
+        return valid_paths, failed_count
+
+    @classmethod
+    def _fetch_legacy_delivery(
+        cls,
+        *,
+        plugin_id: str,
+        source: Any,
+        movie_number: str,
+        owned_paths: set[Path],
+        verify_number: bool = True,
+    ) -> tuple[PluginMovieMetadata, list[Path]]:
+        """调用旧协议 fetch_movie 并校验交付路径；将全部交付文件登记进 owned_paths 供回收。"""
+        result = source.fetch_movie(movie_number)
+        if result is None:
+            raise MetadataNotFoundError("movie", movie_number)
+        detail = PluginMovieMetadata.model_validate(result)
+        root = cls._plugin_tmp_root(plugin_id)
+        ordered_paths = list(cls._delivery_paths(detail, root))
+        owned_paths.update(ordered_paths)
+        if verify_number and normalize_movie_number(
+            detail.movie_number
+        ) != normalize_movie_number(movie_number):
+            raise ValueError("插件返回的番号与请求不匹配")
+        return detail, ordered_paths
+
     @classmethod
     def _load_draft(
         cls,
@@ -337,6 +524,8 @@ class MetadataSourceService:
         name_i18n: dict[str, str],
         source: Any,
         movie_number: str,
+        *,
+        verify_number: bool = True,
     ) -> _FetchedCandidate:
         display_name = resolve_text(name, name_i18n)
         try:
@@ -344,9 +533,9 @@ class MetadataSourceService:
             if result is None:
                 raise MetadataNotFoundError("movie", movie_number)
             draft = PluginMovieMetadataDraft.model_validate(result)
-            if normalize_movie_number(draft.movie_number) != normalize_movie_number(
-                movie_number
-            ):
+            if verify_number and normalize_movie_number(
+                draft.movie_number
+            ) != normalize_movie_number(movie_number):
                 raise ValueError("插件返回的番号与请求不匹配")
         except MetadataNotFoundError:
             raise
@@ -357,16 +546,7 @@ class MetadataSourceService:
                 movie_number,
                 exc,
             )
-            raise MetadataSourceError(
-                f"{display_name}: {type(exc).__name__}: {exc}",
-                failures=(
-                    MetadataSourceFailure(
-                        plugin_id=plugin_id,
-                        source_name=display_name,
-                        detail=str(exc),
-                    ),
-                ),
-            ) from exc
+            raise cls._wrap_source_error(plugin_id, display_name, exc) from exc
         return _FetchedCandidate(
             plugin_id=plugin_id,
             display_name=display_name,
@@ -410,53 +590,28 @@ class MetadataSourceService:
                 ):
                     raise ValueError("插件返回的元数据缺少必填字段")
                 request_dir = cls._plugin_tmp_root(plugin_id) / uuid4().hex
-                cover_path = cls._download_source_image(
+                cover_path, _warning = cls._download_validated_cover(
                     plugin_id=plugin_id,
                     source=source,
+                    movie_number=movie_number,
                     image_ref=draft.cover_image,
                     request_dir=request_dir,
-                    filename=f"cover{_image_suffix(draft.cover_image.url)}",
+                    strict=True,
                 )
+                assert cover_path is not None
                 paths.add(cover_path)
-                cover_issue = cls._validate_image_file(cover_path)
-                if cover_issue is not None:
-                    raise ValueError(f"封面图片无效: {cover_issue}")
 
                 valid_plot_paths: list[str] = []
-                if include_plots:
-                    for index, plot_ref in enumerate(draft.plot_images, start=1):
-                        plot_path: Path | None = None
-                        try:
-                            plot_path = cls._download_source_image(
-                                plugin_id=plugin_id,
-                                source=source,
-                                image_ref=plot_ref,
-                                request_dir=request_dir,
-                                filename=f"plot-{index:02d}{_image_suffix(plot_ref.url)}",
-                            )
-                            plot_issue = cls._validate_image_file(plot_path)
-                            if plot_issue is not None:
-                                logger.warning(
-                                    "忽略无效剧照 plugin={} movie_number={} path={} reason={}",
-                                    plugin_id,
-                                    movie_number,
-                                    plot_path,
-                                    plot_issue,
-                                )
-                                cls._cleanup_delivery({plot_path})
-                                continue
-                            paths.add(plot_path)
-                            valid_plot_paths.append(str(plot_path))
-                        except Exception as exc:
-                            if plot_path is not None:
-                                cls._cleanup_delivery({plot_path})
-                            logger.warning(
-                                "剧照下载失败 plugin={} movie_number={} url={} detail={}",
-                                plugin_id,
-                                movie_number,
-                                plot_ref.url,
-                                exc,
-                            )
+                if include_plots and draft.plot_images:
+                    downloaded_plots, _failed = cls._download_validated_plots(
+                        plugin_id=plugin_id,
+                        source=source,
+                        movie_number=movie_number,
+                        plot_refs=draft.plot_images,
+                        request_dir=request_dir,
+                    )
+                    paths.update(downloaded_plots)
+                    valid_plot_paths = [str(path) for path in downloaded_plots]
 
                 detail = PluginMovieMetadata(
                     movie_number=draft.movie_number,
@@ -485,32 +640,19 @@ class MetadataSourceService:
                     movie_number,
                     exc,
                 )
-                raise MetadataSourceError(
-                    f"{display_name}: {type(exc).__name__}: {exc}",
-                    failures=(
-                        MetadataSourceFailure(
-                            plugin_id=plugin_id,
-                            source_name=display_name,
-                            detail=str(exc),
-                        ),
-                    ),
-                ) from exc
+                raise cls._wrap_source_error(plugin_id, display_name, exc) from exc
             return detail, candidate.source_meta, paths
 
         # 旧协议（Host API 18）兼容路径。
         paths = set()
         try:
-            result = source.fetch_movie(movie_number)
-            if result is None:
-                raise MetadataNotFoundError("movie", movie_number)
-            detail = PluginMovieMetadata.model_validate(result)
-            root = cls._plugin_tmp_root(plugin_id)
-            ordered_paths = list(cls._delivery_paths(detail, root))
-            paths.update(ordered_paths)
-            if normalize_movie_number(detail.movie_number) != normalize_movie_number(
-                movie_number
-            ):
-                raise ValueError("插件返回的番号与请求不匹配")
+            detail, ordered_paths = cls._fetch_legacy_delivery(
+                plugin_id=plugin_id,
+                source=source,
+                movie_number=movie_number,
+                owned_paths=paths,
+                verify_number=True,
+            )
             cover_path = ordered_paths[0]
             cover_issue = cls._validate_image_file(cover_path)
             if cover_issue is not None:
@@ -550,16 +692,7 @@ class MetadataSourceService:
                 movie_number,
                 exc,
             )
-            raise MetadataSourceError(
-                f"{display_name}: {type(exc).__name__}: {exc}",
-                failures=(
-                    MetadataSourceFailure(
-                        plugin_id=plugin_id,
-                        source_name=display_name,
-                        detail=str(exc),
-                    ),
-                ),
-            ) from exc
+            raise cls._wrap_source_error(plugin_id, display_name, exc) from exc
         return (
             detail,
             {
@@ -593,6 +726,131 @@ class MetadataSourceService:
             cls._cleanup_delivery(paths)
 
     @classmethod
+    def fetch_plugin_manual(
+        cls,
+        plugin_id: str,
+        movie_number: str,
+        staging_dir: Path,
+    ) -> ManualScrapeFetchResult:
+        """手动刮削单个启用源：允许返回部分字段，跳过严格番号等值拦截，图片直接落至暂存目录。"""
+        entry = _find_enabled_source(cls.enabled_plugin_sources(), plugin_id)
+        if entry is None:
+            raise MetadataSourceError(f"元数据插件未启用或未注册: {plugin_id}")
+        _pid, name, name_i18n, source = entry
+        display_name = resolve_text(name, name_i18n)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        resolved_staging = staging_dir.resolve()
+
+        if callable(getattr(source, "fetch_metadata", None)):
+            candidate = cls._load_draft(
+                plugin_id,
+                name,
+                name_i18n,
+                source,
+                movie_number,
+                verify_number=False,
+            )
+            draft = candidate.draft
+            can_download = callable(getattr(source, "download_image", None))
+
+            cover_file: str | None = None
+            cover_warning: str | None = None
+            if draft.cover_image is not None and can_download:
+                downloaded_cover, cover_warning = cls._download_validated_cover(
+                    plugin_id=plugin_id,
+                    source=source,
+                    movie_number=movie_number,
+                    image_ref=draft.cover_image,
+                    request_dir=resolved_staging,
+                    strict=False,
+                    cleanup_empty_dir=False,
+                )
+                if downloaded_cover is not None:
+                    cover_file = downloaded_cover.relative_to(
+                        resolved_staging
+                    ).as_posix()
+
+            plot_files: list[str] = []
+            failed_plot_count = 0
+            if draft.plot_images and can_download:
+                downloaded_plots, failed_plot_count = cls._download_validated_plots(
+                    plugin_id=plugin_id,
+                    source=source,
+                    movie_number=movie_number,
+                    plot_refs=draft.plot_images,
+                    request_dir=resolved_staging,
+                    cleanup_empty_dir=False,
+                )
+                plot_files = [
+                    path.relative_to(resolved_staging).as_posix()
+                    for path in downloaded_plots
+                ]
+
+            return ManualScrapeFetchResult(
+                draft=draft,
+                source=candidate.source_meta,
+                cover_file=cover_file,
+                plot_files=tuple(plot_files),
+                cover_image_warning=cover_warning,
+                failed_plot_image_count=failed_plot_count,
+            )
+
+        # 旧协议（Host API 18）兼容路径：从插件交付目录复制有效图片到暂存目录并立即回收交付目录。
+        paths: set[Path] = set()
+        try:
+            detail, ordered_paths = cls._fetch_legacy_delivery(
+                plugin_id=plugin_id,
+                source=source,
+                movie_number=movie_number,
+                owned_paths=paths,
+                verify_number=False,
+            )
+
+            cover_src = ordered_paths[0]
+            cover_file = None
+            cover_warning = cls._validate_image_file(cover_src)
+            if cover_warning is None:
+                cover_name = f"cover{_image_suffix(cover_src.name)}"
+                shutil.copyfile(cover_src, resolved_staging / cover_name)
+                cover_file = cover_name
+
+            plot_files = []
+            failed_plot_count = 0
+            for index, plot_src in enumerate(ordered_paths[1:], start=1):
+                if cls._validate_image_file(plot_src) is not None:
+                    failed_plot_count += 1
+                    continue
+                plot_name = f"plot-{index:02d}{_image_suffix(plot_src.name)}"
+                shutil.copyfile(plot_src, resolved_staging / plot_name)
+                plot_files.append(plot_name)
+
+            return ManualScrapeFetchResult(
+                draft=cls._draft_from_legacy_metadata(detail),
+                source={
+                    "plugin_id": plugin_id,
+                    "display_name": display_name,
+                    "source_id": detail.source_id,
+                    "source_url": detail.source_url,
+                },
+                cover_file=cover_file,
+                plot_files=tuple(plot_files),
+                cover_image_warning=cover_warning,
+                failed_plot_image_count=failed_plot_count,
+            )
+        except MetadataNotFoundError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "手动刮削元数据插件失败 plugin={} movie_number={} detail={}",
+                plugin_id,
+                movie_number,
+                exc,
+            )
+            raise cls._wrap_source_error(plugin_id, display_name, exc) from exc
+        finally:
+            cls._cleanup_delivery(paths)
+
+    @classmethod
     def test_plugin_metadata(
         cls,
         plugin_id: str,
@@ -618,17 +876,16 @@ class MetadataSourceService:
                 ):
                     raise ValueError("插件返回的元数据缺少必填字段")
                 request_dir = cls._plugin_tmp_root(plugin_id) / uuid4().hex
-                cover_path = cls._download_source_image(
+                cover_path, _warning = cls._download_validated_cover(
                     plugin_id=plugin_id,
                     source=source,
+                    movie_number=movie_number,
                     image_ref=draft.cover_image,
                     request_dir=request_dir,
-                    filename=f"cover{_image_suffix(draft.cover_image.url)}",
+                    strict=True,
                 )
+                assert cover_path is not None
                 paths.add(cover_path)
-                cover_issue = cls._validate_image_file(cover_path)
-                if cover_issue is not None:
-                    raise ValueError(f"封面图片无效: {cover_issue}")
                 return {
                     "movie_number": draft.movie_number,
                     "title": draft.title,
@@ -686,28 +943,14 @@ class MetadataSourceService:
         if callable(getattr(source, "fetch_metadata", None)):
             return cls._load_draft(plugin_id, name, name_i18n, source, movie_number)
         detail, source_meta, paths = cls._load_plugin(plugin_id, movie_number)
-        draft = PluginMovieMetadataDraft(
-            movie_number=detail.movie_number,
-            title=detail.title,
-            release_date=detail.release_date,
-            duration_minutes=detail.duration_minutes,
-            cover_image=None,
-            summary=detail.summary,
-            maker_name=detail.maker_name,
-            director_name=detail.director_name,
-            series_name=detail.series_name,
-            actors=list(detail.actors),
-            tags=list(detail.tags),
-            plot_images=[],
-            source_url=detail.source_url,
-            source_id=detail.source_id,
-        )
         return _FetchedCandidate(
             plugin_id=plugin_id,
-            display_name=str(source_meta.get("display_name") or resolve_text(name, name_i18n)),
+            display_name=str(
+                source_meta.get("display_name") or resolve_text(name, name_i18n)
+            ),
             source=source,
             source_meta=source_meta,
-            draft=draft,
+            draft=cls._draft_from_legacy_metadata(detail),
             preloaded_cover_path=Path(detail.cover_image_path).resolve(),
             preloaded_plot_paths=tuple(
                 Path(raw).resolve() for raw in detail.plot_image_paths
@@ -817,22 +1060,17 @@ class MetadataSourceService:
         if cover_ref is None:
             return None, None
         request_dir = cls._plugin_tmp_root(candidate.plugin_id) / uuid4().hex
-        downloaded: Path | None = None
         try:
-            downloaded = cls._download_source_image(
+            downloaded, _warning = cls._download_validated_cover(
                 plugin_id=candidate.plugin_id,
                 source=candidate.source,
+                movie_number=movie_number,
                 image_ref=cover_ref,
                 request_dir=request_dir,
-                filename=f"cover{_image_suffix(cover_ref.url)}",
+                strict=True,
             )
-            issue = cls._validate_image_file(downloaded)
-            if issue is not None:
-                raise ValueError(f"封面图片无效: {issue}")
             return downloaded, request_dir
         except Exception as exc:
-            if downloaded is not None:
-                cls._cleanup_delivery({downloaded})
             logger.warning(
                 "元数据封面下载失败 plugin={} movie_number={} detail={}",
                 candidate.plugin_id,
@@ -860,40 +1098,16 @@ class MetadataSourceService:
             return list(candidate.preloaded_plot_paths)
         if not candidate.draft.plot_images:
             return []
-        request_dir = reuse_dir or (cls._plugin_tmp_root(candidate.plugin_id) / uuid4().hex)
-        valid_paths: list[Path] = []
-        for index, plot_ref in enumerate(candidate.draft.plot_images, start=1):
-            downloaded: Path | None = None
-            try:
-                downloaded = cls._download_source_image(
-                    plugin_id=candidate.plugin_id,
-                    source=candidate.source,
-                    image_ref=plot_ref,
-                    request_dir=request_dir,
-                    filename=f"plot-{index:02d}{_image_suffix(plot_ref.url)}",
-                )
-                issue = cls._validate_image_file(downloaded)
-                if issue is not None:
-                    logger.warning(
-                        "忽略无效剧照 plugin={} movie_number={} path={} reason={}",
-                        candidate.plugin_id,
-                        movie_number,
-                        downloaded,
-                        issue,
-                    )
-                    cls._cleanup_delivery({downloaded})
-                    continue
-                valid_paths.append(downloaded)
-            except Exception as exc:
-                if downloaded is not None:
-                    cls._cleanup_delivery({downloaded})
-                logger.warning(
-                    "剧照下载失败 plugin={} movie_number={} url={} detail={}",
-                    candidate.plugin_id,
-                    movie_number,
-                    plot_ref.url,
-                    exc,
-                )
+        request_dir = reuse_dir or (
+            cls._plugin_tmp_root(candidate.plugin_id) / uuid4().hex
+        )
+        valid_paths, _failed = cls._download_validated_plots(
+            plugin_id=candidate.plugin_id,
+            source=candidate.source,
+            movie_number=movie_number,
+            plot_refs=candidate.draft.plot_images,
+            request_dir=request_dir,
+        )
         return valid_paths
 
     @classmethod

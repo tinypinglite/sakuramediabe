@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
+from src.plugins.extensions.metadata import MetadataField
 from src.schema.catalog.actors import ImageResource
 from src.schema.common.base import NonBlankStr, NonBlankStrList, SchemaModel
 from src.schema.common.batch import MAX_BATCH_ITEMS
@@ -251,6 +252,67 @@ class MovieNumberParseResponse(SchemaModel):
 
 class MovieMetadataImportRequest(SchemaModel):
     movie_number: NonBlankStr
+
+
+class MovieManualScrapeSourceResource(SchemaModel):
+    plugin_id: str
+    display_name: str
+    matches_movie_number: bool
+    supported_number_kinds: list[str] | None = None
+    supported_prefixes: list[str] = Field(default_factory=list)
+    excluded_prefixes: list[str] = Field(default_factory=list)
+    provided_fields: list[MetadataField] = Field(default_factory=list)
+
+
+class MovieManualScrapePreviewRequest(SchemaModel):
+    plugin_id: NonBlankStr
+    query_movie_number: str | None = Field(default=None, max_length=255)
+
+    @field_validator("query_movie_number", mode="before")
+    @classmethod
+    def clean_query_movie_number(cls, value):
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+
+class MovieManualScrapeActorResource(SchemaModel):
+    name: str
+    alias_names: list[str] = Field(default_factory=list)
+    gender: int = 0
+
+
+class MovieManualScrapePreviewResource(SchemaModel):
+    preview_id: str
+    expires_at: datetime
+    movie_number: str
+    queried_movie_number: str
+    source: dict[str, str | None]
+    available_fields: list[MetadataField] = Field(default_factory=list)
+    title: str | None = None
+    summary: str = ""
+    release_date: str | None = None
+    duration_minutes: int | None = None
+    maker_name: str | None = None
+    director_name: str | None = None
+    series_name: str | None = None
+    actors: list[MovieManualScrapeActorResource] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    cover_image_url: str | None = None
+    plot_image_urls: list[str] = Field(default_factory=list)
+    cover_image_warning: str | None = None
+    failed_plot_image_count: int = 0
+
+
+class MovieManualScrapeApplyRequest(SchemaModel):
+    preview_id: NonBlankStr
+    fields: list[MetadataField] = Field(min_length=1)
+
+    @field_validator("fields")
+    @classmethod
+    def deduplicate_fields(cls, value: list[MetadataField]) -> list[MetadataField]:
+        return list(dict.fromkeys(value))
 
 
 class MovieSeriesListRequest(SchemaModel):

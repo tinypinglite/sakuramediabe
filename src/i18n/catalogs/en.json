@@ -476,5 +476,14 @@
   "tasks.movie_translation_sync.progress.disabled": "Movie translation is disabled, skipped scheduled run",
   "tasks.movie_translation_sync.progress.starting": "Movie title and summary translation · Scanning pending movies",
   "tasks.movie_translation_sync.progress.running": "Movie title and summary translation · Processed {current}/{total} · Translated fields {translated} · Failed {failed}",
-  "tasks.movie_translation_sync.progress.completed": "Movie title and summary translation completed · Total {total} · Translated fields {translated} · Failed {failed}"
+  "tasks.movie_translation_sync.progress.completed": "Movie title and summary translation completed · Total {total} · Translated fields {translated} · Failed {failed}",
+  "errors.movie_manual_scrape_source_not_found": "The selected metadata plugin is disabled or unavailable",
+  "errors.movie_manual_scrape_failed": "Manual scrape failed",
+  "errors.movie_manual_scrape_preview_not_found": "Manual scrape preview does not exist or has expired",
+  "errors.movie_manual_scrape_field_unavailable": "Selected fields are unavailable in this scrape preview",
+  "errors.movie_manual_scrape_apply_failed": "Failed to apply manual scrape result",
+  "catalog.image_validation.placeholder": "Matched known placeholder image",
+  "catalog.image_validation.too_small": "Image dimensions too small ({width}x{height})",
+  "catalog.image_validation.invalid": "Image could not be decoded or is invalid",
+  "catalog.image_validation.download_failed": "Image download failed"
 }

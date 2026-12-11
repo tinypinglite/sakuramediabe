@@ -867,6 +867,33 @@ def delete_plot_image_vectors(plot_image_ids: list[int]) -> None:
         )
 
 
+def finalize_movie_image_updates(
+    movie_id: int,
+    movie_number: str,
+    image_service: MovieImageService,
+    *,
+    obsolete_images: Sequence[Image],
+    old_plot_image_ids: Sequence[int],
+    refresh_thin_cover: bool,
+) -> None:
+    """事务外收口旧图记录、按需重算薄封面、删旧剧照向量、清旧文件并重建资产包。"""
+    obsolete_paths: set[str] = set()
+    for image in obsolete_images:
+        obsolete_paths.update(
+            image_cleanup_service.delete_image_record_if_unused(image)
+        )
+    if refresh_thin_cover:
+        refresh_movie_thin_cover(
+            movie_id,
+            image_service,
+            token=uuid4().hex,
+            rebuild_asset_pack=False,
+        )
+    delete_plot_image_vectors(list(old_plot_image_ids))
+    image_cleanup_service.delete_obsolete_image_files(obsolete_paths)
+    image_pack_service.rebuild_movie_asset_pack(_movie_asset_dir(movie_number))
+
+
 def apply_thin_cover_resolution(
     image_service: MovieImageService,
     movie: Movie,

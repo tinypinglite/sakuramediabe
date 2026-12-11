@@ -22,6 +22,8 @@ MEDIA_THUMBNAILS_PACK_SUFFIX = ".zip"
 # 但归属各自领域，不参与缩略图的整体重建；均为松散单文件，直接删文件回收。
 MEDIA_POINTS_SUBDIR = "media_points"
 VIDEO_COVER_SUBDIR = "cover"
+# 手动刮削预览的临时暂存目录：与 movies/ 平级、无前导点以兼容反代，不参与资产包打包。
+MANUAL_SCRAPE_PREVIEWS_SUBDIR = "manual_scrape_previews"
 # 影片图片（封面/薄封面/剧情图）平铺在 movies/<shard>/<番号>/ 下，
 # 打包形态是同目录、不含压缩的 assets.zip（条目名 = 文件名）。
 MOVIE_ASSETS_PACK_NAME = "assets.zip"
@@ -42,6 +44,11 @@ def media_image_root_path() -> Path:
     if not image_root_path.is_absolute():
         image_root_path = (Path.cwd() / image_root_path).resolve()
     return image_root_path
+
+
+def manual_scrape_previews_root() -> Path:
+    """返回手动刮削预览暂存目录的绝对路径。"""
+    return media_image_root_path() / MANUAL_SCRAPE_PREVIEWS_SUBDIR
 
 
 def media_thumbnail_temp_root() -> Path:

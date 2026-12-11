@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
@@ -85,6 +86,7 @@ def _ensure_translation_row(
     *,
     raw_title: str | None = None,
     raw_summary: str | None = None,
+    released_owner_fields: Collection[str] = (),
 ) -> MovieTranslation:
     """确保影片存在 1:1 翻译状态行；首次创建时快照当前标题与简介作为原文。"""
     existing = MovieTranslation.get_or_none(MovieTranslation.movie == movie.id)
@@ -92,10 +94,11 @@ def _ensure_translation_row(
         return existing
 
     owners = movie.field_owners or {}
+    released = set(released_owner_fields)
     snap_title = (movie.title if raw_title is None else raw_title or "").strip()
     snap_summary = (movie.summary if raw_summary is None else raw_summary or "").strip()
-    title_owner = owners.get("title")
-    summary_owner = owners.get("summary")
+    title_owner = None if "title" in released else owners.get("title")
+    summary_owner = None if "summary" in released else owners.get("summary")
 
     if not snap_title or not _is_batch_writable_owner(title_owner):
         title_status = TRANSLATION_STATUS_SKIPPED
@@ -128,6 +131,48 @@ def _ensure_translation_row(
         )
     except IntegrityError:
         return MovieTranslation.get(MovieTranslation.movie == movie.id)
+
+
+def _reset_title_translation_fields(
+    row: MovieTranslation, cleaned_title: str
+) -> list:
+    row.raw_title = cleaned_title
+    row.title_status = (
+        TRANSLATION_STATUS_PENDING if cleaned_title else TRANSLATION_STATUS_SKIPPED
+    )
+    row.title_attempts = 0
+    row.title_error = ""
+    return [
+        MovieTranslation.raw_title,
+        MovieTranslation.title_status,
+        MovieTranslation.title_attempts,
+        MovieTranslation.title_error,
+    ]
+
+
+def _reset_summary_translation_fields(
+    row: MovieTranslation, cleaned_summary: str
+) -> list:
+    row.raw_summary = cleaned_summary
+    row.summary_status = (
+        TRANSLATION_STATUS_PENDING if cleaned_summary else TRANSLATION_STATUS_SKIPPED
+    )
+    row.summary_attempts = 0
+    row.summary_error = ""
+    row.summary_backfill_status = (
+        BACKFILL_STATUS_FOUND if cleaned_summary else BACKFILL_STATUS_PENDING
+    )
+    row.summary_backfill_attempts = 0
+    row.summary_backfill_error = ""
+    return [
+        MovieTranslation.raw_summary,
+        MovieTranslation.summary_status,
+        MovieTranslation.summary_attempts,
+        MovieTranslation.summary_error,
+        MovieTranslation.summary_backfill_status,
+        MovieTranslation.summary_backfill_attempts,
+        MovieTranslation.summary_backfill_error,
+    ]
 
 
 def record_imported_movie_source_text(
@@ -170,41 +215,50 @@ def sync_refreshed_movie_source_text(
         and cleaned_title != row.raw_title
         and _is_batch_writable_owner(owners.get("title"))
     ):
-        row.raw_title = cleaned_title
-        row.title_status = TRANSLATION_STATUS_PENDING
-        row.title_attempts = 0
-        row.title_error = ""
-        updated_fields.extend(
-            [
-                MovieTranslation.raw_title,
-                MovieTranslation.title_status,
-                MovieTranslation.title_attempts,
-                MovieTranslation.title_error,
-            ]
-        )
+        updated_fields.extend(_reset_title_translation_fields(row, cleaned_title))
 
     if (
         cleaned_summary
         and cleaned_summary != row.raw_summary
         and _is_batch_writable_owner(owners.get("summary"))
     ):
-        row.raw_summary = cleaned_summary
-        row.summary_status = TRANSLATION_STATUS_PENDING
-        row.summary_attempts = 0
-        row.summary_error = ""
-        row.summary_backfill_status = BACKFILL_STATUS_FOUND
-        row.summary_backfill_attempts = 0
-        row.summary_backfill_error = ""
+        updated_fields.extend(_reset_summary_translation_fields(row, cleaned_summary))
+
+    if updated_fields:
+        row.save(only=updated_fields)
+
+
+def sync_manual_scraped_movie_source_text(
+    movie: Movie,
+    *,
+    raw_title: str | None = None,
+    raw_summary: str | None = None,
+) -> None:
+    """手动刮削显式覆盖标题/简介后同步翻译原文快照，并重置已选字段的翻译状态。"""
+    if raw_title is None and raw_summary is None:
+        return
+
+    row = MovieTranslation.get_or_none(MovieTranslation.movie == movie.id)
+    if row is None:
+        released_fields = [
+            *(["title"] if raw_title is not None else []),
+            *(["summary"] if raw_summary is not None else []),
+        ]
+        _ensure_translation_row(
+            movie,
+            raw_title=raw_title if raw_title is not None else movie.title,
+            raw_summary=raw_summary if raw_summary is not None else movie.summary,
+            released_owner_fields=released_fields,
+        )
+        return
+
+    updated_fields: list = []
+    if raw_title is not None:
+        updated_fields.extend(_reset_title_translation_fields(row, raw_title.strip()))
+
+    if raw_summary is not None:
         updated_fields.extend(
-            [
-                MovieTranslation.raw_summary,
-                MovieTranslation.summary_status,
-                MovieTranslation.summary_attempts,
-                MovieTranslation.summary_error,
-                MovieTranslation.summary_backfill_status,
-                MovieTranslation.summary_backfill_attempts,
-                MovieTranslation.summary_backfill_error,
-            ]
+            _reset_summary_translation_fields(row, raw_summary.strip())
         )
 
     if updated_fields:

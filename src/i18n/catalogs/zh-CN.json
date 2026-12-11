@@ -243,5 +243,14 @@
   "tasks.movie_translation_sync.progress.disabled": "影片翻译未启用，已跳过本轮定时任务",
   "tasks.movie_translation_sync.progress.starting": "影片标题与简介翻译 · 正在扫描待翻译影片",
   "tasks.movie_translation_sync.progress.running": "影片标题与简介翻译 · 已处理 {current}/{total} · 已翻译字段 {translated} · 失败 {failed}",
-  "tasks.movie_translation_sync.progress.completed": "影片标题与简介翻译完成 · 共 {total} 部 · 已翻译字段 {translated} · 失败 {failed}"
+  "tasks.movie_translation_sync.progress.completed": "影片标题与简介翻译完成 · 共 {total} 部 · 已翻译字段 {translated} · 失败 {failed}",
+  "errors.movie_manual_scrape_source_not_found": "指定的元数据插件未启用或不存在",
+  "errors.movie_manual_scrape_failed": "手动刮削失败",
+  "errors.movie_manual_scrape_preview_not_found": "手动刮削预览不存在或已过期",
+  "errors.movie_manual_scrape_field_unavailable": "所选字段在本次刮削结果中不可用",
+  "errors.movie_manual_scrape_apply_failed": "应用手动刮削结果失败",
+  "catalog.image_validation.placeholder": "命中已知占位图",
+  "catalog.image_validation.too_small": "图片尺寸过小 ({width}x{height})",
+  "catalog.image_validation.invalid": "图片无法解码或格式无效",
+  "catalog.image_validation.download_failed": "图片下载失败"
 }

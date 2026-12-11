@@ -63,7 +63,8 @@ def _cleanup_notifications(retention_days: int) -> int:
 
 
 def cleanup() -> dict[str, int]:
-    """清理超保留期的终态任务记录、已读通知及临时元数据检索封面缓存。"""
+    """清理超保留期的终态任务记录、已读通知及临时元数据检索/手动刮削预览缓存。"""
+    from src.service.catalog import movie_manual_scrape_service
     from src.service.transfers.imports import metadata_search_service
 
     scheduler_settings = settings.scheduler
@@ -79,10 +80,14 @@ def cleanup() -> dict[str, int]:
         scheduler_settings.activity_notification_read_retention_days
     )
     deleted_metadata_search_assets = metadata_search_service.cleanup_search_assets()
+    deleted_manual_scrape_previews = (
+        movie_manual_scrape_service.cleanup_expired_previews()
+    )
     stats = {
         "deleted_task_runs": deleted_task_runs,
         "deleted_notifications": deleted_notifications,
         "deleted_metadata_search_assets": deleted_metadata_search_assets,
+        "deleted_manual_scrape_previews": deleted_manual_scrape_previews,
     }
     logger.info("Activity record cleanup finished: {}", stats)
     return stats

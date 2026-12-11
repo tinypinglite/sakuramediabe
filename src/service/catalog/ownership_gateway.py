@@ -267,6 +267,46 @@ def update_movie_host_manual(movie_ids: list[int], fields: dict[str, Any]) -> in
     return cursor.rowcount
 
 
+def update_movie_host_metadata_override(movie_id: int, fields: dict[str, Any]) -> int:
+    """手动刮削显式覆盖受保护元数据字段，并释放对应字段 owner 回到宿主自动管理。"""
+    _validate_movie_fields(fields, allow_none=True)
+    assignments = ", ".join(f"{name} = %s" for name in fields)
+    field_keys = list(fields.keys())
+    cursor = Movie._meta.database.execute_sql(
+        f"""
+        UPDATE {Movie._meta.table_name}
+        SET {assignments},
+            field_owners = field_owners - %s::text[],
+            mutation_revision = mutation_revision + 1,
+            updated_at = now()
+        WHERE id = %s
+        """,
+        [*fields.values(), field_keys, movie_id],
+    )
+    return cursor.rowcount
+
+
+def release_movie_image_owners(movie_id: int, fields: tuple[str, ...] | list[str]) -> int:
+    """手动刮削覆盖图片槽位后摘除对应图片 owner，便于后续继续维护。"""
+    unique_fields = list(dict.fromkeys(fields))
+    if not unique_fields:
+        return 0
+    invalid = set(unique_fields) - MOVIE_IMAGE_FIELDS
+    if invalid:
+        raise ValueError(f"非图片字段: {sorted(invalid)}")
+    cursor = Movie._meta.database.execute_sql(
+        f"""
+        UPDATE {Movie._meta.table_name}
+        SET field_owners = field_owners - %s::text[],
+            mutation_revision = mutation_revision + 1,
+            updated_at = now()
+        WHERE id = %s
+        """,
+        [unique_fields, movie_id],
+    )
+    return cursor.rowcount
+
+
 def take_movie_actor_list_ownership(movie_id: int) -> bool:
     """用户编辑演员表后取得人工 owner，后续自动刷新不再替换关联。"""
     cursor = Movie._meta.database.execute_sql(

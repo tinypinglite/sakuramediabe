@@ -19,6 +19,10 @@ from src.schema.catalog.movies import (
     MovieListItemResource,
     MovieListItemWithRatingResource,
     MovieListStatus,
+    MovieManualScrapeApplyRequest,
+    MovieManualScrapePreviewRequest,
+    MovieManualScrapePreviewResource,
+    MovieManualScrapeSourceResource,
     MovieMergedPlaybackResource,
     MovieMetadataImportRequest,
     MovieNumberParseRequest,
@@ -43,6 +47,7 @@ from src.schema.system.movie_translation import (
 )
 from src.service.catalog import (
     MovieListFilter,
+    movie_manual_scrape_service,
     movie_metadata_service,
     movie_query_service,
     movie_service,
@@ -249,6 +254,55 @@ def create_movie_metadata_import(payload: MovieMetadataImportRequest):
 )
 def refresh_movie_metadata(movie_number: str):
     return movie_metadata_service.refresh_movie_metadata(movie_number)
+
+
+@router.get(
+    "/{movie_number}/manual-scrape/sources",
+    response_model=list[MovieManualScrapeSourceResource],
+)
+def list_movie_manual_scrape_sources(movie_number: str):
+    return movie_manual_scrape_service.list_manual_scrape_sources(movie_number)
+
+
+@router.post(
+    "/{movie_number}/manual-scrape/preview",
+    response_model=MovieManualScrapePreviewResource,
+)
+def preview_movie_manual_scrape(
+    movie_number: str,
+    payload: MovieManualScrapePreviewRequest,
+):
+    return movie_manual_scrape_service.preview_manual_scrape(
+        movie_number,
+        payload.plugin_id,
+        query_movie_number=payload.query_movie_number,
+    )
+
+
+@router.post(
+    "/{movie_number}/manual-scrape/apply",
+    response_model=MovieDetailResource,
+)
+def apply_movie_manual_scrape(
+    movie_number: str,
+    payload: MovieManualScrapeApplyRequest,
+):
+    return movie_manual_scrape_service.apply_manual_scrape(
+        movie_number,
+        preview_id=payload.preview_id,
+        fields=payload.fields,
+    )
+
+
+@router.delete(
+    "/{movie_number}/manual-scrape/previews/{preview_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def discard_movie_manual_scrape_preview(movie_number: str, preview_id: str):
+    movie_manual_scrape_service.discard_manual_scrape_preview(
+        movie_number, preview_id
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
