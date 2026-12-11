@@ -109,6 +109,7 @@ def _assert_media_payload(items, data):
         "media_id": data.media[0].id,
         "library_id": data.libraries[0].id,
         "library_name": "Local",
+        "library_mode": "managed",
         "provider_key": "not-installed",
         "file_name": "first.mp4",
         "resolution": "3840x2160",

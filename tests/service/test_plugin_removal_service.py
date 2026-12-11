@@ -103,6 +103,7 @@ def test_provider_plugin_removal_is_blocked_while_library_is_in_use(
         "library_ids": [library.id],
         "media_count": 1,
         "download_client_count": 1,
+        "storage_connection_count": 1,
     }
     assert (root / "media_provider_plugin" / "manifest.json").is_file()
 
