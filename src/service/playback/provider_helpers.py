@@ -8,10 +8,17 @@ from fastapi import Response
 
 from src.common.errors import ApiError
 from src.common.runtime_time import to_db_utc_naive
-from src.model import Media, MediaLibrary
+from src.model import (
+    LIBRARY_MODE_EXTERNAL_SCAN,
+    LIBRARY_MODE_MANAGED,
+    Media,
+    MediaLibrary,
+    StorageConnection,
+)
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ConfigField,
+    ConnectionHandle,
     LibraryHandle,
     MediaHandle,
     PlaybackContext,
@@ -54,6 +61,16 @@ def provider_error(
     return ApiError(status_code, f"provider_{exc.code}", exc.safe_message, details)
 
 
+def require_connection(connection_id: int) -> StorageConnection:
+    return require_by_id(
+        StorageConnection,
+        connection_id,
+        "storage_connection",
+        error_message="Storage connection not found",
+        error_details_key="connection_id",
+    )
+
+
 def require_library(library_id: int) -> MediaLibrary:
     return require_by_id(
         MediaLibrary,
@@ -64,9 +81,57 @@ def require_library(library_id: int) -> MediaLibrary:
     )
 
 
+def require_managed_library(library_id: int) -> MediaLibrary:
+    library = require_library(library_id)
+    if library.library_mode != LIBRARY_MODE_MANAGED:
+        raise ApiError(
+            422,
+            "media_library_mode_unsupported",
+            "该操作仅支持托管媒体库",
+            {"library_id": library.id, "library_mode": library.library_mode},
+        )
+    return library
+
+
+def require_scan_library(library_id: int) -> MediaLibrary:
+    library = require_library(library_id)
+    if library.library_mode != LIBRARY_MODE_EXTERNAL_SCAN:
+        raise ApiError(
+            422,
+            "media_library_mode_unsupported",
+            "该操作仅支持外部扫描媒体库",
+            {"library_id": library.id, "library_mode": library.library_mode},
+        )
+    return library
+
+
 def library_import_scope_key(*, library: MediaLibrary) -> str:
     """同库导入/迁移任务按此键 FIFO 排队；执行层保证同键最多一个 running。"""
     return f"library_import:{library.id}"
+
+
+def external_scan_connection_scope_key(*, connection_id: int) -> str:
+    """同一存储连接下的外部扫描任务串行排队，避免 115 / 光鸭多库并发触发风控。"""
+    return f"external_scan_conn:{connection_id}"
+
+
+def connection_ops(
+    connection: StorageConnection, *, include_details: bool = True
+):
+    """获取存储连接的连接级操作接口，并统一转换未安装与操作错误。"""
+    try:
+        return MEDIA_PROVIDER_REGISTRY.connection_ops_for(
+            connection_handle_for(connection)
+        )
+    except ProviderUnavailableError as exc:
+        raise ApiError(
+            503,
+            "provider_not_installed",
+            "媒体提供方未安装",
+            {"provider_key": connection.provider_key} if include_details else None,
+        ) from exc
+    except ProviderOperationError as exc:
+        raise provider_error(exc, include_details=include_details) from exc
 
 
 def storage_provider(
@@ -98,12 +163,28 @@ def require_media_provider(provider_key: str):
         ) from exc
 
 
+def connection_handle_for(connection: StorageConnection) -> ConnectionHandle:
+    return ConnectionHandle(
+        connection_id=connection.id,
+        provider_key=connection.provider_key,
+        connection_config=deepcopy(connection.connection_config or {}),
+        account_key=connection.account_key,
+    )
+
+
 def library_handle_for(library: MediaLibrary) -> LibraryHandle:
+    connection = library.connection
+    conn_handle = connection_handle_for(connection)
+    lib_cfg = deepcopy(library.library_config or {})
+    merged_cfg = {**deepcopy(conn_handle.connection_config), **lib_cfg}
     return LibraryHandle(
         library_id=library.id,
-        provider_key=library.provider_key,
-        provider_config=deepcopy(library.provider_config or {}),
-        account_key=library.account_key,
+        provider_key=connection.provider_key,
+        provider_config=merged_cfg,
+        account_key=connection.account_key,
+        library_mode=library.library_mode,
+        library_config=lib_cfg,
+        connection=conn_handle,
     )
 
 

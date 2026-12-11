@@ -1,4 +1,7 @@
+from datetime import date
+
 from src.model import Actor, Movie, MovieActor
+from src.service.catalog import actor_merge_service
 
 
 def test_local_actor_create_and_identity_edit(client, auth_headers):
@@ -142,4 +145,36 @@ def test_actor_merge_api_carries_state_resolves_tombstone_and_validates(client, 
             f"/actors/{target.id}/merge", headers=auth_headers, json={"source_actor_ids": []}
         ).status_code
         == 422
+    )
+
+
+def test_actor_merge_candidates_endpoint_returns_ranked_candidates_and_handles_tombstone(
+    client, auth_headers, monkeypatch
+):
+    class _FakeDirectory:
+        def find_related_names(self, names, *, limit=20):
+            return ["别名甲", "跨名命中"]
+
+    monkeypatch.setattr(
+        actor_merge_service, "get_gfriends_directory", lambda: _FakeDirectory()
+    )
+
+    target = Actor.create(name="正主", gender=1, birthday=date(1996, 1, 2))
+    tombstone = Actor.create(name="正主旧号", gender=1, merged_into=target)
+    candidate = Actor.create(name="跨名命中", gender=1)
+
+    resp = client.get(
+        f"/actors/{tombstone.id}/merge-candidates",
+        headers=auth_headers,
+        params={"limit": 5},
+    )
+    assert resp.status_code == 200
+    items = resp.json()
+    assert len(items) == 1
+    assert items[0]["actor"]["id"] == candidate.id
+    assert items[0]["reasons"] == ["gfriends_alias"]
+
+    assert (
+        client.get("/actors/999999/merge-candidates", headers=auth_headers).status_code
+        == 404
     )

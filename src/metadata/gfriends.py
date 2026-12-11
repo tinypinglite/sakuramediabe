@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,6 +198,60 @@ class GfriendsActorImageResolver:
             return None
         name, aliases_json, relative_path = row
         return self._candidate_from_row(candidate_id, name, aliases_json, relative_path)
+
+    def find_related_names(
+        self,
+        candidate_names: Sequence[str],
+        *,
+        limit: int = 20,
+    ) -> list[str]:
+        """按候选名/别名精确检索本地索引中关联条目的全部主名与别名（不发网络请求）。"""
+        variants = list(
+            dict.fromkeys(
+                variant
+                for name in candidate_names
+                if name and name.strip()
+                for variant in self._normalize_name_variants(name)
+            )
+        )
+        if not variants or limit <= 0 or not self._ensure_index_ready():
+            return []
+
+        placeholders = ", ".join("?" for _ in variants)
+        sql = (
+            "SELECT e.name, e.aliases_json "
+            "FROM ("
+            "    SELECT f.cid, MIN(f.is_alias) AS min_alias "
+            "    FROM forms AS f "
+            f"    WHERE f.form IN ({placeholders}) "
+            "    GROUP BY f.cid"
+            ") AS matched "
+            "JOIN entries AS e ON e.cid = matched.cid "
+            "ORDER BY matched.min_alias, length(e.name), e.rel_path "
+            "LIMIT ?"
+        )
+        try:
+            with closing(self._open_read_connection()) as connection:
+                rows = connection.execute(sql, [*variants, limit]).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Failed to query related GFriends names path={} detail={}",
+                str(self.index_path),
+                exc,
+            )
+            self._invalidate_corrupted_index()
+            return []
+
+        related: list[str] = []
+        seen: set[str] = set()
+        for entry_name, aliases_json in rows:
+            for value in (entry_name, *json.loads(aliases_json)):
+                cleaned = (value or "").strip()
+                if not cleaned or cleaned in seen:
+                    continue
+                seen.add(cleaned)
+                related.append(cleaned)
+        return related
 
     def _invalidate_corrupted_index(self) -> None:
         """查询遭遇 SQLite 损坏时删除旧索引文件并重置缓存状态，让下次查询自动重建。"""

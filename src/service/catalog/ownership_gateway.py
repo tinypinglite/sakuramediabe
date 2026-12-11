@@ -37,6 +37,7 @@ MANUAL_FIELD_OWNER = "host:manual"
 MANUAL_MOVIE_FIELD_OWNER = MANUAL_FIELD_OWNER
 MANUAL_ACTOR_FIELD_OWNER = MANUAL_FIELD_OWNER
 HOST_METADATA_FIELD_OWNER = "host:metadata"
+NFO_FIELD_OWNER = "host:nfo"
 
 
 def _plugin_owner(plugin_id: str) -> str:

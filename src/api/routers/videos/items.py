@@ -22,6 +22,7 @@ def list_videos(
     query: str | None = Query(default=None),
     sort: str | None = Query(default=None),
     uncollected: bool = Query(default=False),
+    library_id: int | None = Query(default=None, ge=1),
     page: int = 1,
     page_size: int = 20,
 ):
@@ -29,6 +30,7 @@ def list_videos(
         query=query,
         sort=sort,
         uncollected=uncollected,
+        library_id=library_id,
         page=page,
         page_size=page_size,
     )

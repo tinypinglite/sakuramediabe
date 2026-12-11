@@ -23,7 +23,7 @@ from src.config.config import (
 )
 from src.i18n import translate
 from src.i18n.text import resolve_text
-from src.model import DownloadClient, Media, MediaLibrary
+from src.model import DownloadClient, Media, MediaLibrary, StorageConnection
 from src.plugins.dependencies import sync_plugin_dependencies
 from src.plugins.installer import MAX_ARCHIVE_BYTES
 from src.plugins.loader import PluginLoadError, check_plugin_dir
@@ -141,14 +141,25 @@ def _ensure_plugin_not_in_use(manager: PluginManager, plugin_id: str) -> None:
             MediaLibrary.provider_key.in_(provider_keys)
         )
     )
-    if not libraries:
+    has_connections = (
+        StorageConnection.select(StorageConnection.id)
+        .where(StorageConnection.provider_key.in_(provider_keys))
+        .exists()
+    )
+    if not libraries and not has_connections:
         return
     library_ids = [int(library.id) for library in libraries]
-    media_count = Media.select().where(Media.library.in_(library_ids)).count()
+    media_count = (
+        Media.select().where(Media.library.in_(library_ids)).count()
+        if library_ids
+        else 0
+    )
     download_client_count = (
         DownloadClient.select()
         .where(DownloadClient.library.in_(library_ids))
         .count()
+        if library_ids
+        else 0
     )
     raise PluginInUseError(
         plugin_id=plugin_id,

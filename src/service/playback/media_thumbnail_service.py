@@ -93,6 +93,7 @@ def has_pending_thumbnails() -> bool:
         Media.select(Media.id)
         .where(
             Media.valid == True,
+            Media.match_status == Media.MATCH_STATUS_MATCHED,
             _missing_thumbnail_condition(),
             _pending_or_due_condition(utc_now_for_db()),
         )
@@ -106,6 +107,7 @@ def _candidate_entries() -> list[tuple[int, tuple[str, int]]]:
         .join(MediaLibrary)
         .where(
             Media.valid == True,
+            Media.match_status == Media.MATCH_STATUS_MATCHED,
             _missing_thumbnail_condition(),
             _pending_or_due_condition(utc_now_for_db()),
         )
@@ -131,7 +133,10 @@ def count_media_states() -> ThumbnailMediaStateCounts:
             .filter(Media.thumbnail_generation_state == Media.THUMBNAIL_STATE_TERMINAL)
             .alias("terminal_failed_media"),
         )
-        .where(_missing_thumbnail_condition())
+        .where(
+            Media.match_status == Media.MATCH_STATUS_MATCHED,
+            _missing_thumbnail_condition(),
+        )
         .dicts()
         .get()
     )

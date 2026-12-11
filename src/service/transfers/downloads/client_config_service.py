@@ -264,6 +264,13 @@ def create_client(payload: DownloadClientCreateRequest) -> DownloadClientResourc
             422, "invalid_download_client_name", "Download client name cannot be empty"
         )
     library = require_library(payload.library_id)
+    if library.library_mode != "managed":
+        raise ApiError(
+            422,
+            "download_client_library_mode_unsupported",
+            "下载器只能绑定托管媒体库",
+            {"library_id": library.id, "library_mode": library.library_mode},
+        )
     bundle = _require_download_bundle(library)
     submitted = _validate_client_config(bundle, payload.provider_config)
     provider_config = _prepare_client_config(
@@ -309,6 +316,13 @@ def update_client(
                 {"client_id": client.id},
             )
         library = require_library(requested_library_id)
+        if library.library_mode != "managed":
+            raise ApiError(
+                422,
+                "download_client_library_mode_unsupported",
+                "下载器只能绑定托管媒体库",
+                {"library_id": library.id, "library_mode": library.library_mode},
+            )
     if "library_id" in update_data or "provider_config" in update_data:
         bundle = _require_download_bundle(library)
         config_submitted = update_data.get("provider_config") is not None

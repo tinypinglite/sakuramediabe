@@ -16,6 +16,7 @@ from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.config.optional_services import image_search_enabled
 from src.model import (
+    LIBRARY_MODE_EXTERNAL_SCAN,
     Actor,
     Image,
     Media,
@@ -83,7 +84,7 @@ MEDIA_LIST_NULLABLE_SORT_FIELDS = {"heat"}
 def _media_owner_display(
     media: Media,
 ) -> tuple[
-    Literal["jav", "video"],
+    Literal["jav", "video", "unmatched"],
     str | None,
     int | None,
     str | None,
@@ -91,7 +92,7 @@ def _media_owner_display(
     ImageResource | None,
     int | None,
 ]:
-    """按归属提取媒体展示字段：JAV 走影片封面与热度，非 JAV 回退 VideoItem。"""
+    """按归属提取媒体展示字段：JAV 走影片封面与热度，非 JAV 回退 VideoItem，未匹配走预览图。"""
     if media.movie_number:
         movie = media.movie
         return (
@@ -107,15 +108,26 @@ def _media_owner_display(
             else None,
             movie.heat,
         )
-    video_item = media.video_item if media.video_item_id else None
+    if media.video_item_id:
+        video_item = media.video_item
+        return (
+            "video",
+            None,
+            media.video_item_id,
+            video_item.title if video_item is not None else None,
+            ImageResource.from_attributes_model(video_item.cover_image)
+            if video_item is not None and video_item.cover_image_id is not None
+            else None,
+            None,
+            None,
+        )
+    preview = media.preview_image if media.preview_image_id is not None else None
     return (
-        "video",
+        "unmatched",
         None,
-        media.video_item_id,
-        video_item.title if video_item is not None else None,
-        ImageResource.from_attributes_model(video_item.cover_image)
-        if video_item is not None and video_item.cover_image_id is not None
-        else None,
+        None,
+        media.file_name or None,
+        ImageResource.from_attributes_model(preview) if preview is not None else None,
         None,
         None,
     )
@@ -146,6 +158,9 @@ def _to_media_list_item_resources(media_rows: Sequence[Media]) -> list[MediaList
                 thin_cover_image=thin_cover_image,
                 library_id=media.library_id,
                 library_name=media.library.name,
+                library_mode=media.library.library_mode,
+                relative_path=media.relative_path,
+                match_status=media.match_status,
                 file_name=media.file_name,
                 file_size_bytes=media.file_size_bytes,
                 duration_seconds=media.duration_seconds,
@@ -174,8 +189,9 @@ def _media_list_query():
     )
     base_query, _thin_cover_alias = with_movie_card_relations(base_query)
     video_cover_alias = Image.alias()
+    preview_image_alias = Image.alias()
     return (
-        base_query.select_extend(MediaLibrary, video_cover_alias)
+        base_query.select_extend(MediaLibrary, video_cover_alias, preview_image_alias)
         .switch(Media)
         .join(VideoItem, peewee.JOIN.LEFT_OUTER)
         .join(
@@ -183,6 +199,13 @@ def _media_list_query():
             peewee.JOIN.LEFT_OUTER,
             on=(VideoItem.cover_image == video_cover_alias.id),
             attr="cover_image",
+        )
+        .switch(Media)
+        .join(
+            preview_image_alias,
+            peewee.JOIN.LEFT_OUTER,
+            on=(Media.preview_image == preview_image_alias.id),
+            attr="preview_image",
         )
         .switch(Media)
         .join(MediaLibrary, peewee.JOIN.LEFT_OUTER)
@@ -208,6 +231,12 @@ def list_media(
         base_query = base_query.where(Media.movie.is_null(False))
     elif kind == MediaPointKind.VIDEO:
         base_query = base_query.where(Media.video_item.is_null(False))
+    elif kind == MediaPointKind.UNMATCHED:
+        base_query = base_query.where(
+            Media.match_status.in_(
+                (Media.MATCH_STATUS_UNMATCHED, Media.MATCH_STATUS_IGNORED)
+            )
+        )
     if library_id is not None:
         base_query = base_query.where(Media.library == library_id)
     if actor_ids is not None:
@@ -447,9 +476,9 @@ def _delete_media_record(
     movie_id: int | None,
     migration_excluded_media_ids: frozenset[int],
 ) -> None:
-    # 已巡检确认远端无对象的媒体不再要求 provider 可达：插件缺失或鉴权失败时
-    # 也允许清理本地记录，否则死库记录永远删不掉。
-    if media.valid:
+    # 已巡检确认远端无对象的媒体不再要求 provider 可达；
+    # 外部扫描库严格只读，删除索引记录绝不调用 storage.delete_media 删除外部原片。
+    if media.valid and media.library.library_mode != LIBRARY_MODE_EXTERNAL_SCAN:
         media_handle = media_handle_for(media)
         try:
             storage = MEDIA_PROVIDER_REGISTRY.storage_for(media_handle.library)

@@ -111,6 +111,13 @@ def _validated_request(
         )
     if target_library.id == source_library.id:
         raise ApiError(422, "media_transfer_same_library", "源和目标媒体库不能相同")
+    if target_library.library_mode != "managed":
+        raise ApiError(
+            422,
+            "media_transfer_target_mode_unsupported",
+            "仅允许迁移至托管媒体库，外部扫描库为只读目录",
+            {"target_library_id": target_library.id},
+        )
     return medias, source_library, target_library
 
 
@@ -493,8 +500,10 @@ def list_candidates(
     _, source_library = _validated_source(request.media_ids)
     _require_source_capability(_storage_for(source_library))
     targets = []
-    for target_library in MediaLibrary.select().order_by(
-        MediaLibrary.created_at.desc(), MediaLibrary.id.desc()
+    for target_library in (
+        MediaLibrary.select()
+        .where(MediaLibrary.library_mode == "managed")
+        .order_by(MediaLibrary.created_at.desc(), MediaLibrary.id.desc())
     ):
         if target_library.id == source_library.id:
             continue

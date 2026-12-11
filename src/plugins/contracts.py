@@ -20,8 +20,9 @@ from src.scheduler.contracts import JobDefinition
 # 18：移除宿主 JavDB 特权，新增电影评论与互动数来源扩展点。
 # 19：新增下载配额耗尽错误码（quota_exceeded / reset_at）与可选下载配额查询协议。
 # 20：新增导入媒体内容哈希回传（StagedMedia）与原生内容哈希探测协议（StorageContentHashesProvider）。
-# 18 是当前兼容基线；声明 18–20 的插件均可正常加载。
-HOST_API_VERSION = 20
+# 21：拆分存储连接层（ConnectionHandle / ConnectionOperations）并新增外部只读扫描原语（StorageExternalScanProvider）。
+# 18 是当前兼容基线；声明 18–21 的插件均可正常加载。
+HOST_API_VERSION = 21
 MIN_SUPPORTED_HOST_API_VERSION = 18
 
 

@@ -167,8 +167,12 @@ def create_login_session(
         raise ApiError(422, "invalid_media_library_provider", "媒体库 Provider 无效")
     bundle = require_media_provider(provider_key)
 
-    login_spec = getattr(bundle, "library_login", None)
-    resolver = getattr(bundle, "resolve_library_login", None)
+    login_spec = getattr(bundle, "connection_login", None) or getattr(
+        bundle, "library_login", None
+    )
+    resolver = getattr(bundle, "resolve_connection_login", None) or getattr(
+        bundle, "resolve_library_login", None
+    )
     if login_spec is None or not callable(resolver):
         raise ApiError(422, "provider_login_unsupported", "该媒体库提供方不支持网页登录")
 

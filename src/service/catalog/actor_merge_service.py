@@ -5,22 +5,155 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from typing import Any
 
 from src.common.errors import ApiError
+from src.common.han_variants import han_script_variants
 from src.common.runtime_time import utc_now_for_db
+from src.metadata.gfriends import get_gfriends_directory
 from src.model import Actor, MovieActor, get_database
 from src.model.catalog.actors import (
     PROTECTED_ACTOR_FIELDS,
     merge_actor_alias_name,
     split_actor_alias_name,
 )
-from src.schema.catalog.actors import ActorDetailResource
+from src.schema.catalog.actors import (
+    ActorDetailResource,
+    ActorMergeCandidateReason,
+    ActorMergeCandidateResource,
+    ActorResource,
+)
 from src.service.catalog import actor_service
+from src.service.catalog.actor_resolution_service import _normalize_actor_name
 from src.service.catalog.ownership_gateway import (
     MANUAL_ACTOR_FIELD_OWNER,
     apply_actor_merge_target_update,
 )
+
+_BRACKET_RE = re.compile(r"[\(（\[【][^\)）\]】]*[\)）\]】]")
+_REASON_WEIGHTS = {
+    ActorMergeCandidateReason.GFRIENDS_ALIAS: 4,
+    ActorMergeCandidateReason.SIMILAR_NAME: 2,
+    ActorMergeCandidateReason.SAME_BIRTHDAY: 1,
+}
+
+
+def _name_variants(names: Sequence[str]) -> tuple[set[str], set[str]]:
+    """生成 (精确归一化变体集, 含去括号基名的归一化变体集)。"""
+    exact_keys: set[str] = set()
+    core_keys: set[str] = set()
+    for raw in names:
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            continue
+        for variant in han_script_variants(cleaned):
+            norm = _normalize_actor_name(variant)
+            if norm:
+                exact_keys.add(norm)
+                core_keys.add(norm)
+        stripped = _BRACKET_RE.sub("", cleaned).strip()
+        if stripped and stripped != cleaned:
+            for variant in han_script_variants(stripped):
+                norm = _normalize_actor_name(variant)
+                if norm:
+                    core_keys.add(norm)
+    return exact_keys, core_keys
+
+
+def _has_similar_name(target_cores: set[str], cand_cores: set[str]) -> bool:
+    if target_cores & cand_cores:
+        return True
+    return any(
+        len(left) >= 3 and len(right) >= 3 and (left in right or right in left)
+        for left in target_cores
+        for right in cand_cores
+    )
+
+
+def get_merge_candidates(
+    actor_id: int,
+    *,
+    limit: int = 15,
+) -> list[ActorMergeCandidateResource]:
+    """按 GFriends 别名交叉、近似名与同生日发现本地疑似重复演员。"""
+    target = actor_service._require_actor(actor_id)
+    target_names = [
+        value.strip()
+        for value in (
+            target.name,
+            target.display_name_override,
+            *split_actor_alias_name(target.alias_name),
+        )
+        if value and value.strip()
+    ]
+    _, target_core_keys = _name_variants(target_names)
+    related_gfriends = get_gfriends_directory().find_related_names(target_names)
+    gfriends_keys, _ = _name_variants(related_gfriends)
+
+    rows = (
+        Actor.select(
+            Actor.id,
+            Actor.name,
+            Actor.alias_name,
+            Actor.display_name_override,
+            Actor.gender,
+            Actor.birthday,
+        )
+        .where(Actor.merged_into.is_null(), Actor.id != target.id)
+        .tuples()
+    )
+
+    scored_candidates: list[tuple[int, int, list[ActorMergeCandidateReason]]] = []
+    for row_id, row_name, row_alias, row_override, row_gender, row_birthday in rows:
+        cand_names = [
+            value.strip()
+            for value in (row_name, row_override, *split_actor_alias_name(row_alias))
+            if value and value.strip()
+        ]
+        cand_exact_keys, cand_core_keys = _name_variants(cand_names)
+        reasons: list[ActorMergeCandidateReason] = []
+        if gfriends_keys and (gfriends_keys & cand_exact_keys):
+            reasons.append(ActorMergeCandidateReason.GFRIENDS_ALIAS)
+        if target_core_keys and _has_similar_name(target_core_keys, cand_core_keys):
+            reasons.append(ActorMergeCandidateReason.SIMILAR_NAME)
+        if (
+            target.birthday is not None
+            and row_birthday == target.birthday
+            and (target.gender == 0 or row_gender == 0 or row_gender == target.gender)
+        ):
+            reasons.append(ActorMergeCandidateReason.SAME_BIRTHDAY)
+        if not reasons:
+            continue
+        weight = sum(_REASON_WEIGHTS[reason] for reason in reasons)
+        scored_candidates.append((weight, row_id, reasons))
+
+    if not scored_candidates:
+        return []
+
+    scored_candidates.sort(key=lambda item: (-item[0], item[1]))
+    preliminary = scored_candidates[: max(limit * 3, 50)]
+    reasons_by_id = {actor_id_val: reasons for _, actor_id_val, reasons in preliminary}
+    weights_by_id = {actor_id_val: weight for weight, actor_id_val, _ in preliminary}
+
+    actors = list(
+        actor_service.actor_query().where(Actor.id.in_(list(reasons_by_id)))
+    )
+    actors.sort(
+        key=lambda actor: (
+            -weights_by_id[actor.id],
+            -(getattr(actor, "movie_count", 0) or 0),
+            actor.id,
+        )
+    )
+    return [
+        ActorMergeCandidateResource(
+            actor=ActorResource.from_actor(actor),
+            reasons=reasons_by_id[actor.id],
+        )
+        for actor in actors[:limit]
+    ]
 
 
 def merge_actors(

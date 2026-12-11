@@ -361,6 +361,7 @@ class MovieListFilter:
     blacklisted: bool = False
     include_blacklisted: bool = False
     rated: bool = False
+    library_id: int | None = None
     search_terms: Sequence[str] = ()
 
     @classmethod
@@ -449,6 +450,16 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
     if f.rated:
         filtered_query = filtered_query.where(
             Movie.id.in_(rating_service.rated_movie_ids())
+        )
+    if f.library_id is not None:
+        filtered_query = filtered_query.where(
+            fn.EXISTS(
+                Media.select(Media.id).where(
+                    Media.movie == Movie.movie_number,
+                    Media.library == f.library_id,
+                    Media.match_status == Media.MATCH_STATUS_MATCHED,
+                )
+            )
         )
     actor_ids = (
         f.actor_ids

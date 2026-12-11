@@ -39,11 +39,13 @@ from src.service.discovery import (
     recommendation_service,
 )
 from src.service.playback import (
+    external_scan_service,
     media_maintenance_service,
     media_point_claim_service,
     media_tag_service,
     media_thumbnail_service,
     strm_export_sync_service,
+    unmatched_media_service,
 )
 from src.service.system import activity_cleanup_service
 from src.service.system.plugin_test_service import PluginTestService
@@ -59,6 +61,7 @@ LANE_IMPORT = "import"
 LANE_TRANSFER = "transfer"
 LANE_BATCH = "batch"
 LANE_REDOWNLOAD = "redownload"
+LANE_SCAN = "scan"
 
 # batch / redownload 道各自单并发：避免长耗时批量重投堵死常规批量操作。
 LANE_CONCURRENCY: dict[str, int] = {
@@ -67,6 +70,7 @@ LANE_CONCURRENCY: dict[str, int] = {
     LANE_TRANSFER: 1,
     LANE_BATCH: 1,
     LANE_REDOWNLOAD: 1,
+    LANE_SCAN: 2,
 }
 
 
@@ -91,6 +95,36 @@ def _run_library_import(reporter, params: dict[str, Any]) -> dict:
             )
         )
     return result
+
+
+def _run_external_library_scan(reporter, params: dict[str, Any]) -> dict[str, Any]:
+    result = external_scan_service.execute_scan_task(reporter, params)
+    if isinstance(result, dict) and int(result.get("matched_media_added") or 0) > 0:
+        from src.service.system.job_service import trigger_pipeline_job
+
+        trigger_pipeline_job(
+            JOB_REGISTRY_BY_KEY.get(
+                media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY
+            )
+        )
+    return result
+
+
+def _run_external_unmatched_retry(reporter, params: dict[str, Any]) -> dict[str, Any]:
+    result = unmatched_media_service.execute_retry_task(reporter, params)
+    if isinstance(result, dict) and int(result.get("matched_media_added") or 0) > 0:
+        from src.service.system.job_service import trigger_pipeline_job
+
+        trigger_pipeline_job(
+            JOB_REGISTRY_BY_KEY.get(
+                media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY
+            )
+        )
+    return result
+
+
+def _should_record_external_auto_scan_tick(result: Any) -> bool:
+    return isinstance(result, dict) and int(result.get("queued_scans") or 0) > 0
 
 
 def _run_download_task_sync(_reporter, _params: dict[str, Any]) -> dict[str, object]:
@@ -187,6 +221,24 @@ QUEUE_TASK_REGISTRY: dict[str, JobDefinition] = {
             handler=_run_library_import,
             business_recovery=_recover_library_imports,
             lane=LANE_IMPORT,
+        ),
+        JobDefinition(
+            task_key=external_scan_service.EXTERNAL_LIBRARY_SCAN_TASK_KEY,
+            log_name="external-library-scan",
+            cli_name="external-library-scan",
+            cli_help="执行一次外部扫描媒体库增量对账",
+            manual_only=True,
+            handler=_run_external_library_scan,
+            lane=LANE_SCAN,
+        ),
+        JobDefinition(
+            task_key=unmatched_media_service.EXTERNAL_LIBRARY_UNMATCHED_RETRY_TASK_KEY,
+            log_name="external-library-unmatched-retry",
+            cli_name="external-library-unmatched-retry",
+            cli_help="重试外部扫描媒体库未匹配媒体",
+            manual_only=True,
+            handler=_run_external_unmatched_retry,
+            lane=LANE_SCAN,
         ),
         JobDefinition(
             task_key="media_storage_transfer",
@@ -333,6 +385,17 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         handler=lambda reporter, _params: media_maintenance_service.scan_media_validity(
             reporter=reporter,
         ),
+    ),
+    JobDefinition(
+        task_key=external_scan_service.EXTERNAL_LIBRARY_AUTO_SCAN_TICK_TASK_KEY,
+        log_name="external-library-auto-scan",
+        cli_name="auto-scan-external-libraries",
+        cli_help="检查并入队到期的外部扫描媒体库",
+        cron_setting="external_library_auto_scan_cron",
+        handler=lambda _reporter, _params: external_scan_service.enqueue_due_auto_scans(),
+        should_enqueue=external_scan_service.has_due_auto_scan_libraries,
+        scheduled_mode="lightweight_poll",
+        should_record_run=_should_record_external_auto_scan_tick,
     ),
     JobDefinition(
         task_key=media_point_claim_service.MEDIA_POINT_CLAIM_TASK_KEY,

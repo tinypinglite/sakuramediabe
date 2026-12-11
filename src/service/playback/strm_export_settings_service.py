@@ -49,11 +49,12 @@ def _managed_root_paths() -> list[Path]:
     ]
     for library in MediaLibrary.select(
         MediaLibrary.provider_key,
-        MediaLibrary.provider_config,
+        MediaLibrary.library_mode,
+        MediaLibrary.library_config,
     ):
         if not _is_local_filesystem_library(library.provider_key):
             continue
-        config = library.provider_config
+        config = library.library_config
         if not isinstance(config, dict):
             continue
         for key in _MANAGED_LIBRARY_PATH_KEYS:
@@ -66,6 +67,26 @@ def _managed_root_paths() -> list[Path]:
             candidate = Path(stripped)
             if candidate.is_absolute():
                 managed.append(candidate.resolve(strict=False))
+        # 外部扫描库的扫描根目录同样禁止与 STRM 导出目录重叠。
+        scan_roots = config.get("scan_roots")
+        if isinstance(scan_roots, list):
+            for entry in scan_roots:
+                if not isinstance(entry, dict):
+                    continue
+                root_ref = entry.get("root_ref")
+                raw_path = (
+                    root_ref.get("path")
+                    if isinstance(root_ref, dict)
+                    else entry.get("display_path")
+                )
+                if not isinstance(raw_path, str):
+                    continue
+                stripped = raw_path.strip()
+                if not stripped or "\x00" in stripped:
+                    continue
+                candidate = Path(stripped)
+                if candidate.is_absolute():
+                    managed.append(candidate.resolve(strict=False))
     return managed
 
 

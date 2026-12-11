@@ -197,3 +197,58 @@ def test_merge_preserves_profile_image_override_owner_and_bumps_revision(test_db
     assert merged.profile_image_override_id == source_image.id
     assert (merged.field_owners or {}).get("profile_image_override") == "plugin:avatar_plugin"
     assert merged.mutation_revision == 1
+
+
+def test_get_merge_candidates_discovers_gfriends_similar_and_birthday_matches(
+    test_db, monkeypatch
+):
+    class _FakeDirectory:
+        def find_related_names(self, names, *, limit=20):
+            if any("三上" in name for name in names):
+                return ["三上悠亜", "鬼頭桃菜"]
+            return []
+
+    monkeypatch.setattr(
+        actor_merge_service, "get_gfriends_directory", lambda: _FakeDirectory()
+    )
+
+    target = Actor.create(
+        name="三上悠亚",
+        gender=1,
+        birthday=date(1993, 8, 16),
+    )
+    # 不同名字但通过 GFriends 同人别名交叉命中，且挂有最多影片。
+    gfriends_hit = Actor.create(name="鬼头桃菜", gender=1)
+    m1 = _create_movie("CAND-1")
+    m2 = _create_movie("CAND-2")
+    MovieActor.create(movie=m1, actor=gfriends_hit)
+    MovieActor.create(movie=m2, actor=gfriends_hit)
+
+    # 去括号/繁简近似名 + 同生日双命中。
+    similar_and_bday = Actor.create(
+        name="三上悠亜（旧）",
+        gender=1,
+        birthday=date(1993, 8, 16),
+    )
+    # 仅同生日且性别兼容。
+    bday_only = Actor.create(name="同年同月同日生", gender=1, birthday=date(1993, 8, 16))
+    # 同生日但性别明确不兼容（男优），以及已合并墓碑、两字短名子串均不应误报。
+    Actor.create(name="同日男优", gender=2, birthday=date(1993, 8, 16))
+    Actor.create(name="已合并旧卡", gender=1, birthday=date(1993, 8, 16), merged_into=target)
+    short_target = Actor.create(name="佐藤", gender=1)
+    Actor.create(name="佐藤遥希", gender=1)
+
+    candidates = actor_merge_service.get_merge_candidates(target.id, limit=10)
+
+    assert [item.actor.id for item in candidates] == [
+        gfriends_hit.id,
+        similar_and_bday.id,
+        bday_only.id,
+    ]
+    assert [r.value for r in candidates[0].reasons] == ["gfriends_alias"]
+    assert candidates[0].actor.movie_count == 2
+    assert [r.value for r in candidates[1].reasons] == ["similar_name", "same_birthday"]
+    assert [r.value for r in candidates[2].reasons] == ["same_birthday"]
+
+    # 两字短名不会触发任意包含子串误报。
+    assert actor_merge_service.get_merge_candidates(short_target.id, limit=10) == []

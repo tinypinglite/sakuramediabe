@@ -42,11 +42,14 @@ def _initial_index_status(media: Media) -> int:
 
 
 def thumbnail_directory(media: Media) -> Path:
-    namespace = (
-        Path(movie_asset_relative_dir(normalize_asset_dir_name(media.movie_number)))
-        if media.movie_number
-        else Path("videos") / str(media.video_item_id)
-    )
+    if media.movie_number:
+        namespace = Path(
+            movie_asset_relative_dir(normalize_asset_dir_name(media.movie_number))
+        )
+    elif media.video_item_id is not None:
+        namespace = Path("videos") / str(media.video_item_id)
+    else:
+        namespace = Path("unmatched") / str(media.id)
     return (
         media_image_root_path()
         / namespace

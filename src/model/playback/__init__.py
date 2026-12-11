@@ -1,5 +1,21 @@
-from .libraries import MediaLibrary
+from .libraries import (
+    LIBRARY_CONTENT_KIND_JAV,
+    LIBRARY_CONTENT_KIND_VIDEO,
+    LIBRARY_MODE_EXTERNAL_SCAN,
+    LIBRARY_MODE_MANAGED,
+    LIBRARY_VIEW_MODE_AUTO,
+    LIBRARY_VIEW_MODE_FLAT,
+    LIBRARY_VIEW_MODE_FOLDER_COLLECTION,
+    LIBRARY_VIEW_MODE_FOLDER_TREE,
+    LIBRARY_VIEW_MODE_POSTER_WALL,
+    VALID_LIBRARY_CONTENT_KINDS,
+    VALID_LIBRARY_MODES,
+    VALID_LIBRARY_VIEW_MODES,
+    MediaLibrary,
+    StorageConnection,
+)
 from .media import (
+    LibraryFolderMeta,
     Media,
     MediaClip,
     MediaPoint,
@@ -11,6 +27,19 @@ from .media_tags import MediaMediaTag, MediaTag
 from .strm_export import StrmExportSettings, generate_strm_signing_secret
 
 __all__ = [
+    "LIBRARY_CONTENT_KIND_JAV",
+    "LIBRARY_CONTENT_KIND_VIDEO",
+    "LIBRARY_MODE_EXTERNAL_SCAN",
+    "LIBRARY_MODE_MANAGED",
+    "LIBRARY_VIEW_MODE_AUTO",
+    "LIBRARY_VIEW_MODE_FLAT",
+    "LIBRARY_VIEW_MODE_FOLDER_COLLECTION",
+    "LIBRARY_VIEW_MODE_FOLDER_TREE",
+    "LIBRARY_VIEW_MODE_POSTER_WALL",
+    "VALID_LIBRARY_CONTENT_KINDS",
+    "VALID_LIBRARY_MODES",
+    "VALID_LIBRARY_VIEW_MODES",
+    "LibraryFolderMeta",
     "Media",
     "MediaClip",
     "MediaLibrary",
@@ -20,6 +49,7 @@ __all__ = [
     "MediaTag",
     "MediaThumbnail",
     "MediaThumbnailArchive",
+    "StorageConnection",
     "StrmExportSettings",
     "generate_strm_signing_secret",
 ]

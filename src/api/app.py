@@ -53,8 +53,14 @@ from src.api.routers.files.subtitles import router as file_subtitles_router
 from src.api.routers.playback.media import router as media_router
 from src.api.routers.playback.media_clips import router as media_clips_router
 from src.api.routers.playback.media_libraries import router as media_libraries_router
+from src.api.routers.playback.media_library_browse import (
+    router as media_library_browse_router,
+)
 from src.api.routers.playback.media_points import router as media_points_router
 from src.api.routers.playback.media_tags import router as media_tags_router
+from src.api.routers.playback.storage_connections import (
+    router as storage_connections_router,
+)
 from src.api.routers.playback.strm import router as strm_router
 from src.api.routers.playback.strm_export import router as strm_export_router
 from src.api.routers.system.account import router as account_router
@@ -149,7 +155,9 @@ def create_app() -> FastAPI:
     app.include_router(media_router)
     app.include_router(media_clips_router)
     app.include_router(media_points_router)
+    app.include_router(storage_connections_router)
     app.include_router(media_libraries_router)
+    app.include_router(media_library_browse_router)
     app.include_router(media_tags_router)
     app.include_router(strm_export_router)
     app.include_router(strm_router)

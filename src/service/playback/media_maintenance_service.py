@@ -783,7 +783,11 @@ def scan_media_validity(*, reporter) -> dict[str, Any]:
                 stats["failed_media"],
             )
 
-    for library in MediaLibrary.select().order_by(MediaLibrary.id):
+    for library in (
+        MediaLibrary.select()
+        .where(MediaLibrary.library_mode == "managed")
+        .order_by(MediaLibrary.id)
+    ):
         try:
             with media_operation_lock(LIBRARY_LOCK, library.id):
                 library = MediaLibrary.get_or_none(MediaLibrary.id == library.id)

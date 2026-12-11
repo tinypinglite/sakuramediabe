@@ -13,9 +13,10 @@ from src.schema.videos.items import VideoCollectionRef
 
 
 class MediaPointKind(str, Enum):
-    # 时刻归属过滤：JAV 仅影片媒体、VIDEO 仅非 JAV 视频媒体、ALL 不限。
+    # 归属过滤：JAV 仅影片媒体、VIDEO 仅非 JAV 视频媒体、UNMATCHED 仅未匹配外部扫描媒体、ALL 不限。
     JAV = "jav"
     VIDEO = "video"
+    UNMATCHED = "unmatched"
     ALL = "all"
 
 
@@ -97,8 +98,8 @@ class InvalidMediaResource(SchemaModel):
 
 class MediaListItemResource(SchemaModel):
     id: int
-    # 归属判别：jav 关联 movie_number，video 关联 video_item_id，二者互斥。
-    kind: Literal["jav", "video"]
+    # 归属判别：jav 关联 movie_number，video 关联 video_item_id，unmatched 二者皆空。
+    kind: Literal["jav", "video", "unmatched"]
     movie_number: str | None = None
     video_item_id: int | None = None
     title: str | None = None
@@ -106,6 +107,9 @@ class MediaListItemResource(SchemaModel):
     thin_cover_image: ImageResource | None = None
     library_id: int | None = None
     library_name: str | None = None
+    library_mode: Literal["managed", "external_scan"] = "managed"
+    relative_path: str | None = None
+    match_status: Literal["matched", "unmatched", "ignored"] = "matched"
     file_name: str
     file_size_bytes: int
     duration_seconds: int

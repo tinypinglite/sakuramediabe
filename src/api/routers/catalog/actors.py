@@ -8,6 +8,7 @@ from src.schema.catalog.actors import (
     ActorFilterOptionsResource,
     ActorListGender,
     ActorListSubscriptionStatus,
+    ActorMergeCandidateResource,
     ActorMergeRequest,
     ActorResource,
     ActorUpdateRequest,
@@ -134,6 +135,18 @@ def delete_local_actor(actor_id: int):
 )
 def update_actor(actor_id: int, payload: ActorUpdateRequest):
     return actor_service.update_profile(actor_id, payload)
+
+
+@router.get(
+    "/{actor_id}/merge-candidates",
+    response_model=list[ActorMergeCandidateResource],
+    response_model_by_alias=False,
+)
+def get_actor_merge_candidates(
+    actor_id: int,
+    limit: int = Query(default=15, ge=1, le=50),
+):
+    return actor_merge_service.get_merge_candidates(actor_id, limit=limit)
 
 
 @router.post(

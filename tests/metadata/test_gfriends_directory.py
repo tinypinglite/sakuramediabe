@@ -239,3 +239,30 @@ def test_corrupted_sqlite_index_self_heals_on_next_query(tmp_path):
     assert directory.search("三上") == []
     assert not directory.index_path.exists()
     assert directory.search("三上")[0].name == "三上悠亚"
+
+
+def test_find_related_names_returns_grouped_aliases_without_network(tmp_path):
+    bundled_path = tmp_path / "gfriends-filetree.json.gz"
+    _write_bundled_filetree(
+        bundled_path,
+        {
+            "Content": {
+                "S1": {
+                    "三上悠亜.jpg": "S1/三上悠亜.jpg",
+                    "鬼頭桃菜.jpg": "S1/三上悠亜.jpg",
+                },
+                "MOODYZ": {
+                    "葵.jpg": "MOODYZ/葵.jpg",
+                    "葵つかさ.jpg": "MOODYZ/葵つかさ.jpg",
+                },
+            }
+        },
+    )
+    directory = _resolver(tmp_path, bundled_path=bundled_path)
+
+    related = directory.find_related_names(["三上悠亚"])
+
+    assert set(related) == {"三上悠亜", "鬼頭桃菜"}
+    assert "葵" not in related
+    assert directory.find_related_names(["葵"]) == ["葵"]
+    assert directory.find_related_names(["不存在的演员"]) == []

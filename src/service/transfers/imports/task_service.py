@@ -95,6 +95,13 @@ def _require_import_library(library_id: int) -> MediaLibrary:
         raise ApiError(404, "media_library_not_found", "媒体库不存在")
     if library.provider_key == "":
         raise ApiError(422, "invalid_media_library_provider", "媒体库缺少 provider_key")
+    if library.library_mode != "managed":
+        raise ApiError(
+            422,
+            "media_library_mode_unsupported",
+            "手动导入仅支持托管媒体库，外部目录请通过扫描媒体库同步",
+            {"library_id": library.id, "library_mode": library.library_mode},
+        )
     return library
 
 

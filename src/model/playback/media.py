@@ -1,4 +1,5 @@
 import peewee
+from peewee import SQL
 
 from src.model.base import BaseModel, JsonTextField
 from src.model.catalog.images import Image
@@ -15,7 +16,15 @@ class Media(TimestampedMixin, BaseModel):
     THUMBNAIL_STATE_TERMINAL = "terminal"
     THUMBNAIL_STATE_SUCCEEDED = "succeeded"
 
-    # 解耦后一条 Media 归属 movie（JAV）或 video_item（非 JAV）之一，由 service 层保证恰好其一。
+    # 外部扫描库支持三态归属：matched（已绑定 movie/video_item）、unmatched（待匹配）、ignored（已忽略）。
+    MATCH_STATUS_MATCHED = "matched"
+    MATCH_STATUS_UNMATCHED = "unmatched"
+    MATCH_STATUS_IGNORED = "ignored"
+    VALID_MATCH_STATUSES = frozenset(
+        {MATCH_STATUS_MATCHED, MATCH_STATUS_UNMATCHED, MATCH_STATUS_IGNORED}
+    )
+
+    # 已匹配 Media 归属 movie（JAV）或 video_item（非 JAV）之一；外部扫描 JAV 未匹配态二者皆空。
     movie = peewee.ForeignKeyField(
         Movie,
         field=Movie.movie_number,
@@ -40,6 +49,27 @@ class Media(TimestampedMixin, BaseModel):
     # storage_ref 的结构完全由 provider 定义，宿主只负责原样保存和回传。
     storage_ref = JsonTextField(default=dict)
     file_name = peewee.CharField(max_length=1024, default="")
+    # 外部扫描目录结构与身份重链字段（托管库恒为 NULL）。
+    scan_root_key = peewee.CharField(max_length=255, null=True)
+    relative_path = peewee.CharField(max_length=2048, null=True)
+    folder_path = peewee.CharField(max_length=2048, null=True)
+    external_file_id = peewee.CharField(max_length=512, null=True)
+    match_status = peewee.CharField(
+        max_length=32,
+        default=MATCH_STATUS_MATCHED,
+        constraints=[SQL("DEFAULT 'matched'")],
+    )
+    match_error_reason = peewee.CharField(max_length=64, null=True)
+    match_error_detail = peewee.TextField(null=True)
+    parsed_movie_number = peewee.CharField(max_length=255, null=True)
+    nfo_fingerprint = peewee.CharField(max_length=128, null=True)
+    preview_image = peewee.ForeignKeyField(
+        Image,
+        null=True,
+        backref="preview_medias",
+        on_delete="SET NULL",
+        column_name="preview_image_id",
+    )
     resolution = peewee.CharField(max_length=32, null=True)
     file_size_bytes = peewee.BigIntegerField(default=0)
     file_hash = peewee.CharField(max_length=64, null=True, index=True)
@@ -90,10 +120,23 @@ class Media(TimestampedMixin, BaseModel):
         }
 
     def save(self, *args, **kwargs):
-        # 恰好其一不变量：一条 Media 必须归属 movie(JAV) 或 video_item(非 JAV) 之一，
-        # 不能两者都空或都非空。读外键原始列值判断，不触发关联加载。
-        if (self.movie_number is None) == (self.video_item_id is None):
-            raise ValueError("Media must belong to exactly one of movie / video_item")
+        # 三态归属护栏：禁止同时归属 movie 和 video_item；
+        # matched 必须归属其一；unmatched/ignored 必须二者皆空。
+        if self.movie_number is not None and self.video_item_id is not None:
+            raise ValueError("Media cannot belong to both movie and video_item")
+        status = self.match_status or self.MATCH_STATUS_MATCHED
+        if status not in self.VALID_MATCH_STATUSES:
+            raise ValueError(f"Invalid media match_status: {status!r}")
+        if status == self.MATCH_STATUS_MATCHED:
+            if (self.movie_number is None) == (self.video_item_id is None):
+                raise ValueError(
+                    "Media must belong to exactly one of movie / video_item"
+                )
+        else:
+            if self.movie_number is not None or self.video_item_id is not None:
+                raise ValueError(
+                    "Unmatched or ignored Media cannot be bound to movie / video_item"
+                )
         return super().save(*args, **kwargs)
 
     class Meta:
@@ -101,7 +144,74 @@ class Media(TimestampedMixin, BaseModel):
         indexes = (
             (("thumbnail_generation_state", "thumbnail_next_retry_at"), False),
             (("library", "import_source_identity"), False),
+            (("library", "match_status", "valid"), False),
         )
+        constraints = [
+            SQL(
+                "CONSTRAINT media_owner_match_status_check CHECK ("
+                "NOT (movie_number IS NOT NULL AND video_item_id IS NOT NULL) AND ("
+                "(match_status = 'matched' AND (movie_number IS NOT NULL OR video_item_id IS NOT NULL)) OR "
+                "(match_status IN ('unmatched', 'ignored') AND movie_number IS NULL AND video_item_id IS NULL)"
+                "))"
+            )
+        ]
+
+
+Media.add_index(
+    peewee.ModelIndex(
+        Media,
+        (Media.library, Media.folder_path),
+        name="media_library_folder_path",
+        where=Media.folder_path.is_null(False),
+    )
+)
+Media.add_index(
+    peewee.ModelIndex(
+        Media,
+        (Media.library, Media.external_file_id),
+        name="media_library_external_file_id",
+        where=Media.external_file_id.is_null(False),
+    )
+)
+Media.add_index(
+    peewee.ModelIndex(
+        Media,
+        (Media.library, Media.scan_root_key, Media.relative_path),
+        name="media_library_scan_root_relpath",
+        where=Media.relative_path.is_null(False),
+    )
+)
+
+
+class LibraryFolderMeta(TimestampedMixin, BaseModel):
+    """外部扫描媒体库目录展示元数据（自定义别名与封面，不承担成员关系）。"""
+
+    library = peewee.ForeignKeyField(
+        MediaLibrary,
+        backref="folder_metas",
+        on_delete="CASCADE",
+        column_name="library_id",
+    )
+    folder_path = peewee.CharField(max_length=2048)
+    display_name = peewee.CharField(max_length=255, null=True)
+    cover_media = peewee.ForeignKeyField(
+        Media,
+        null=True,
+        backref="folder_meta_covers",
+        on_delete="SET NULL",
+        column_name="cover_media_id",
+    )
+    cover_image = peewee.ForeignKeyField(
+        Image,
+        null=True,
+        backref="folder_meta_images",
+        on_delete="SET NULL",
+        column_name="cover_image_id",
+    )
+
+    class Meta:
+        table_name = "library_folder_meta"
+        indexes = ((("library", "folder_path"), True),)
 
 
 class MediaThumbnail(TimestampedMixin, BaseModel):

@@ -237,6 +237,17 @@ class GfriendsActorImportRequest(SchemaModel):
         return normalized
 
 
+class ActorMergeCandidateReason(str, Enum):
+    GFRIENDS_ALIAS = "gfriends_alias"
+    SIMILAR_NAME = "similar_name"
+    SAME_BIRTHDAY = "same_birthday"
+
+
+class ActorMergeCandidateResource(SchemaModel):
+    actor: ActorResource
+    reasons: list[ActorMergeCandidateReason] = Field(default_factory=list)
+
+
 class ActorMergeRequest(SchemaModel):
     source_actor_ids: list[int] = Field(
         min_length=1,

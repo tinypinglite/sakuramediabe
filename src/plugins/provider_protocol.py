@@ -21,6 +21,8 @@ JsonObject: TypeAlias = dict[str, Any]
 ScanProgressCallback: TypeAlias = Callable[[JsonObject], None]
 PlaybackDelivery: TypeAlias = Literal["proxy", "redirect"]
 MergedPlaybackFormat: TypeAlias = Literal["mp4", "hls"]
+LibraryMode: TypeAlias = Literal["managed", "external_scan"]
+ExternalScanEntryKind: TypeAlias = Literal["video", "subtitle", "nfo", "image", "other"]
 DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
 DownloadQuotaPeriod: TypeAlias = Literal["day", "month", "unknown"]
 ContentHashKind: TypeAlias = Literal["md5", "sha1", "gcid"]
@@ -35,11 +37,36 @@ MEDIA_PROVIDER_EXTENSION_KEY = "media.provider"
 
 
 @dataclass(frozen=True)
+class ConnectionHandle:
+    """存储连接句柄：承载账号凭据、限流归属与连接级配置。"""
+
+    connection_id: int
+    provider_key: str
+    connection_config: JsonObject
+    account_key: str | None = None
+
+
+@dataclass(frozen=True)
 class LibraryHandle:
     library_id: int
     provider_key: str
     provider_config: JsonObject
-    account_key: str | None
+    account_key: str | None = None
+    library_mode: LibraryMode = "managed"
+    library_config: JsonObject | None = None
+    connection: ConnectionHandle | None = None
+
+    @property
+    def effective_library_config(self) -> JsonObject:
+        if self.library_config is not None:
+            return self.library_config
+        return self.provider_config
+
+    @property
+    def effective_connection_config(self) -> JsonObject:
+        if self.connection is not None:
+            return self.connection.connection_config
+        return self.provider_config
 
 
 @dataclass(frozen=True)
@@ -95,6 +122,62 @@ class ProviderDiagnosticCheck:
 class ProviderDiagnosticReport:
     status: ProviderDiagnosticStatus
     checks: tuple[ProviderDiagnosticCheck, ...]
+
+
+@dataclass(frozen=True)
+class PreparedConnection:
+    """连接级配置校验与标准化结果。"""
+
+    connection_config: JsonObject
+    account_key: str | None
+    account_label: str | None = None
+
+
+@dataclass(frozen=True)
+class PreparedLibraryConfig:
+    """库级配置校验与标准化结果（不再包含账号凭据与 account_key）。"""
+
+    library_config: JsonObject
+
+
+@dataclass(frozen=True)
+class ScanRootSpec:
+    """外部扫描库单个扫描根目录声明。"""
+
+    root_key: str
+    root_ref: JsonObject
+    display_path: str
+
+
+@dataclass(frozen=True)
+class ExternalScanEntry:
+    """外部目录树快照中的单个常规文件条目。"""
+
+    source_ref: JsonObject
+    relative_path: str
+    name: str
+    kind: ExternalScanEntryKind
+    size_bytes: int
+    modified_at: datetime | None
+    external_file_id: str | None = None
+    content_md5: str | None = None
+    content_sha1: str | None = None
+    content_gcid: str | None = None
+
+
+@dataclass(frozen=True)
+class IndexedExternalMedia:
+    """原地只读索引外部文件的结果，不发生复制或搬运。"""
+
+    storage_ref: JsonObject
+    size_bytes: int
+    duration_seconds: int | None
+    video_info: JsonObject | None
+    resolution: str | None = None
+    external_file_id: str | None = None
+    content_md5: str | None = None
+    content_sha1: str | None = None
+    content_gcid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -603,6 +686,59 @@ class StorageSpaceProvider(Protocol):
     def get_space_usage(self) -> StorageSpaceUsage: ...
 
 
+class ConnectionOperations(Protocol):
+    """绑定在 ConnectionHandle 上的连接级能力（与具体媒体库无关）。"""
+
+    def browse(
+        self,
+        *,
+        parent_ref: JsonObject | None,
+        cursor: str | None,
+        limit: int,
+    ) -> BrowsePage: ...
+
+    def get_space_usage(self) -> StorageSpaceUsage | None: ...
+
+    def test_connection(self) -> ProviderDiagnosticReport: ...
+
+
+class StorageExternalScanProvider(Protocol):
+    """存储 Provider 的外部只读扫描原语（Local / Cloud115 / Guangyapan）。"""
+
+    def validate_scan_roots(
+        self,
+        *,
+        scan_roots: tuple[ScanRootSpec, ...],
+    ) -> tuple[ScanRootSpec, ...]: ...
+
+    def check_scan_root_available(
+        self,
+        *,
+        root_ref: JsonObject,
+    ) -> None: ...
+
+    def scan_external_root(
+        self,
+        *,
+        root_ref: JsonObject,
+        progress_callback: ScanProgressCallback | None = None,
+    ) -> Iterable[ExternalScanEntry]: ...
+
+    def index_external_media(
+        self,
+        *,
+        entry: ExternalScanEntry,
+        probe_metadata: bool = True,
+    ) -> IndexedExternalMedia: ...
+
+    def read_sidecar_bytes(
+        self,
+        *,
+        source_ref: JsonObject,
+        max_bytes: int,
+    ) -> bytes: ...
+
+
 class DownloadComponent(Protocol):
     config_fields: tuple[ConfigField, ...]
     # 缺省由宿主按 magnet/torrent 处理；新 provider 显式声明可接受的来源类型。
@@ -722,6 +858,38 @@ def supports_download_quota(provider: object) -> TypeGuard[DownloadQuotaProvider
     return callable(getattr(provider, "get_download_quota", None))
 
 
+def is_v21_connection_bundle(bundle: object) -> bool:
+    """判断 bundle 是否实现了 Host API 21 连接拆层协议。"""
+    return callable(getattr(bundle, "prepare_connection", None)) and hasattr(
+        bundle, "connection_config_fields"
+    )
+
+
+def supports_connection_ops(bundle: object) -> bool:
+    return callable(getattr(bundle, "build_connection_ops", None))
+
+
+def supports_external_scan_bundle(bundle: object) -> bool:
+    return bool(getattr(bundle, "supports_external_scan", False))
+
+
+_EXTERNAL_SCAN_METHODS: tuple[str, ...] = (
+    "validate_scan_roots",
+    "check_scan_root_available",
+    "scan_external_root",
+    "index_external_media",
+    "read_sidecar_bytes",
+)
+
+
+def supports_external_scan_storage(
+    provider: object,
+) -> TypeGuard[StorageExternalScanProvider]:
+    return all(
+        callable(getattr(provider, name, None)) for name in _EXTERNAL_SCAN_METHODS
+    )
+
+
 def supported_content_hashes_for(provider: object) -> frozenset[ContentHashKind]:
     """Return provider-declared native content hash kinds when probe is callable."""
     declared = getattr(provider, "supported_content_hashes", None)
@@ -747,6 +915,11 @@ class MediaProviderRegistry:
         return entry is not None and bool(
             getattr(entry[1], "supports_in_place_import", False)
         )
+
+    def supports_external_scan(self, provider_key: str) -> bool:
+        """Whether the active bundle declares external read-only scan support."""
+        entry = self._bundles.get(provider_key)
+        return entry is not None and supports_external_scan_bundle(entry[1])
 
     def supports_torrent_bytes(self, provider_key: str) -> bool:
         """Whether the active download component accepts uploaded torrent bytes."""
@@ -818,6 +991,27 @@ class MediaProviderRegistry:
         bundle = self.require(library.provider_key)
         return _validate_storage_provider(bundle.build_storage(library=library))
 
+    def connection_ops_for(
+        self, connection: ConnectionHandle
+    ) -> ConnectionOperations:
+        bundle = self.require(connection.provider_key)
+        builder = getattr(bundle, "build_connection_ops", None)
+        if not callable(builder):
+            raise ProviderOperationError(
+                provider_key=connection.provider_key,
+                operation="connection_ops",
+                code="unsupported",
+                safe_message="该存储提供方不支持连接级浏览与探测",
+                retryable=False,
+            )
+        ops = builder(connection=connection)
+        _require_methods(
+            ops,
+            ("browse", "get_space_usage", "test_connection"),
+            "ConnectionOperations",
+        )
+        return ops  # type: ignore[return-value]
+
     def download_for(self, client: DownloadClientHandle) -> DownloadProvider:
         bundle = self.require(client.library.provider_key)
         if bundle.downloads is None:
@@ -850,6 +1044,8 @@ __all__ = [
     "BrowsePage",
     "ClipArtifact",
     "ConfigField",
+    "ConnectionHandle",
+    "ConnectionOperations",
     "ContentHashKind",
     "DownloadClientHandle",
     "DownloadComponent",
@@ -859,12 +1055,16 @@ __all__ = [
     "DownloadQuotaProvider",
     "DownloadSourceKind",
     "DownloadSubmission",
+    "ExternalScanEntry",
+    "ExternalScanEntryKind",
     "ImportFile",
     "ImportFileContent",
     "ImportPlacement",
+    "IndexedExternalMedia",
     "JsonObject",
     "LibraryHandle",
     "LibraryLoginSpec",
+    "LibraryMode",
     "MediaContentHashes",
     "MediaHandle",
     "MediaProviderBundle",
@@ -874,17 +1074,21 @@ __all__ = [
     "MediaTransferSourceInfo",
     "PlaybackContext",
     "PlaybackDelivery",
+    "PreparedConnection",
     "PreparedLibrary",
+    "PreparedLibraryConfig",
     "PreparedLibraryLogin",
     "ProviderDiagnosticCheck",
     "ProviderDiagnosticReport",
     "ProviderOperationError",
     "ProviderUnavailableError",
     "RemoteDownloadTask",
+    "ScanRootSpec",
     "StagedMedia",
     "StagedMediaTransfer",
     "StorageContentHashesProvider",
     "StorageDurationProbeProvider",
+    "StorageExternalScanProvider",
     "StorageImportSourceIdentityProvider",
     "StorageImportSourceValidationProvider",
     "StorageManagedMediaRefScanner",
@@ -901,9 +1105,13 @@ __all__ = [
     "ThumbnailGeneration",
     "WebLoginCookieCapture",
     "WebLoginLocalStorageCapture",
+    "is_v21_connection_bundle",
     "refresh_media_provider_registry",
     "supported_content_hashes_for",
+    "supports_connection_ops",
     "supports_download_quota",
+    "supports_external_scan_bundle",
+    "supports_external_scan_storage",
     "supports_import_source_validation",
     "supports_media_transfer_source",
     "supports_media_transfer_source_cleanup",

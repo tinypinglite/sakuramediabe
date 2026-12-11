@@ -255,11 +255,21 @@ def list_videos(
     query: str | None = None,
     sort: str | None = None,
     uncollected: bool = False,
+    library_id: int | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PageResponse[VideoItemListItemResource]:
     validate_page(page, page_size, error_code="invalid_video_filter")
     base_query = _filtered_query(query=query)
+    if library_id is not None:
+        base_query = base_query.where(
+            fn.EXISTS(
+                Media.select(Media.id).where(
+                    Media.video_item == VideoItem.id,
+                    Media.library == library_id,
+                )
+            )
+        )
     if uncollected:
         base_query = base_query.where(
             VideoItem.id.not_in(

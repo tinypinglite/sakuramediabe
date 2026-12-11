@@ -8,6 +8,7 @@ from src.model import get_database
 MEDIA_LOCK = 17001
 LIBRARY_LOCK = 17002
 MOVIE_MEDIA_LOCK = 17003
+STORAGE_CONNECTION_LOCK = 17004
 
 
 class MediaOperationBusy(ApiError):

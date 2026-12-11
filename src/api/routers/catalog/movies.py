@@ -78,6 +78,7 @@ def list_movies(
     include_blacklisted: bool = False,
     query: str | None = Query(default=None),
     rated: bool = Query(default=False),
+    library_id: int | None = Query(default=None, ge=1),
     page: int = 1,
     page_size: int = 20,
 ):
@@ -108,6 +109,7 @@ def list_movies(
         blacklisted=blacklisted,
         include_blacklisted=include_blacklisted,
         rated=rated,
+        library_id=library_id,
     )
     return movie_query_service.list_movies(
         filters,
