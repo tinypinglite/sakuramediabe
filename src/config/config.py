@@ -414,6 +414,28 @@ def _ensure_auth_secrets() -> dict[str, str]:
     return updates
 
 
+def disable_persisted_plugin(plugin_id: str) -> bool:
+    """从持久化 config.toml 的 plugins.enabled 中移除指定插件并同步运行时快照。"""
+    with settings_write_lock():
+        path = Path(Settings.model_config["toml_file"])
+        if not path.is_file():
+            return False
+        values = toml.load(path)
+        plugins_section = values.get("plugins")
+        if not isinstance(plugins_section, dict):
+            return False
+        enabled = plugins_section.get("enabled")
+        if not isinstance(enabled, list) or plugin_id not in enabled:
+            return False
+        plugins_section["enabled"] = [item for item in enabled if item != plugin_id]
+        _atomic_write_toml(path, values)
+        if plugin_id in settings.plugins.enabled:
+            settings.plugins.enabled = [
+                item for item in settings.plugins.enabled if item != plugin_id
+            ]
+        return True
+
+
 def initialize_optional_services(*, existing_deployment: bool) -> None:
     """为旧配置补写可选服务开关，只补缺失键，重复执行保留用户选择。"""
     with settings_write_lock():

@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
+import toml
+from loguru import logger
 from peewee import IntegrityError
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
+from src.config.config import (
+    Settings,
+    disable_persisted_plugin,
+    settings_write_lock,
+)
 from src.model import (
     DEFAULT_TRANSLATION_API_TYPE,
     DEFAULT_TRANSLATION_BASE_URL,
@@ -28,11 +39,15 @@ from src.schema.system.movie_translation import (
 )
 
 DEEPSEEK_API_HOST = "api.deepseek.com"
+LEGACY_TRANSLATE_PLUGIN_ID = "sakuramedia_movie_scrape_translate"
 _ENDPOINT_SUFFIXES = ("/chat/completions", "/responses")
 _VALID_API_TYPES: frozenset[str] = frozenset({"chat_completions", "responses"})
 _VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
     {"none", "low", "medium", "high", "max", "auto"}
 )
+_MAX_API_KEY_LENGTH = 512
+_MAX_BASE_URL_LENGTH = 1024
+_MAX_MODEL_LENGTH = 255
 
 
 @dataclass(frozen=True)
@@ -45,6 +60,18 @@ class EffectiveTranslationConfig:
     reasoning_effort: TranslationReasoningEffort
     timeout_seconds: float
     min_release_year: int | None
+
+
+_DEFAULT_EFFECTIVE_CONFIG = EffectiveTranslationConfig(
+    enabled=False,
+    api_key="",
+    base_url=DEFAULT_TRANSLATION_BASE_URL,
+    model=DEFAULT_TRANSLATION_MODEL,
+    api_type=DEFAULT_TRANSLATION_API_TYPE,
+    reasoning_effort=DEFAULT_TRANSLATION_REASONING_EFFORT,
+    timeout_seconds=float(DEFAULT_TRANSLATION_TIMEOUT_SECONDS),
+    min_release_year=DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
+)
 
 
 def seed_default_movie_translation_settings(database=None) -> None:
@@ -295,6 +322,265 @@ def get_resource() -> MovieTranslationSettingsResource:
     return _to_resource(_get_or_create_row())
 
 
+def _save_effective_config(
+    row: MovieTranslationSettings,
+    config: EffectiveTranslationConfig,
+) -> None:
+    row.enabled = config.enabled
+    row.api_key = config.api_key
+    row.base_url = config.base_url
+    row.model = config.model
+    row.api_type = config.api_type
+    row.reasoning_effort = config.reasoning_effort
+    row.timeout_seconds = config.timeout_seconds
+    row.min_release_year = config.min_release_year
+    row.save(
+        only=[
+            MovieTranslationSettings.enabled,
+            MovieTranslationSettings.api_key,
+            MovieTranslationSettings.base_url,
+            MovieTranslationSettings.model,
+            MovieTranslationSettings.api_type,
+            MovieTranslationSettings.reasoning_effort,
+            MovieTranslationSettings.timeout_seconds,
+            MovieTranslationSettings.min_release_year,
+        ]
+    )
+
+
+def _matches_effective_config(
+    row: MovieTranslationSettings,
+    config: EffectiveTranslationConfig,
+) -> bool:
+    return (
+        bool(row.enabled) == config.enabled
+        and (row.api_key or "").strip() == config.api_key
+        and (row.base_url or "").strip() == config.base_url
+        and (row.model or "").strip() == config.model
+        and (row.api_type or DEFAULT_TRANSLATION_API_TYPE) == config.api_type
+        and (row.reasoning_effort or DEFAULT_TRANSLATION_REASONING_EFFORT)
+        == config.reasoning_effort
+        and float(row.timeout_seconds or DEFAULT_TRANSLATION_TIMEOUT_SECONDS)
+        == config.timeout_seconds
+        and row.min_release_year == config.min_release_year
+    )
+
+
+def _load_legacy_plugin_state() -> tuple[bool, dict[str, Any] | None]:
+    """读取 config.toml 中旧翻译插件的启用状态与私有配置；未配置时返回 (False, None)。"""
+    path = Path(Settings.model_config["toml_file"])
+    if not path.is_file():
+        return False, None
+    try:
+        values = toml.load(path)
+    except (OSError, toml.TomlDecodeError) as exc:
+        logger.warning(
+            "读取配置文件失败，跳过旧翻译插件配置迁移 path={} error={}",
+            path,
+            exc,
+        )
+        return False, None
+
+    plugins_section = values.get("plugins")
+    if not isinstance(plugins_section, dict):
+        return False, None
+
+    enabled_list = plugins_section.get("enabled")
+    was_enabled = (
+        isinstance(enabled_list, list)
+        and LEGACY_TRANSLATE_PLUGIN_ID in enabled_list
+    )
+
+    settings_section = plugins_section.get("settings")
+    raw_plugin_settings = (
+        settings_section.get(LEGACY_TRANSLATE_PLUGIN_ID)
+        if isinstance(settings_section, dict)
+        else None
+    )
+    if raw_plugin_settings is not None and not isinstance(raw_plugin_settings, dict):
+        logger.warning(
+            "旧翻译插件配置格式异常，已忽略其字段值 plugin_id={}",
+            LEGACY_TRANSLATE_PLUGIN_ID,
+        )
+        raw_plugin_settings = None
+    return was_enabled, raw_plugin_settings
+
+
+def _build_migrated_config(
+    raw_settings: Mapping[str, Any],
+    *,
+    plugin_enabled: bool,
+) -> EffectiveTranslationConfig:
+    """将旧插件配置映射为内置翻译配置；字段非法时回退默认值并保持关闭，防止错发密钥。"""
+    force_disable = False
+
+    def _warn_fallback(field_name: str, reason: str, *, disable: bool = True) -> None:
+        nonlocal force_disable
+        logger.warning(
+            "旧翻译插件 {} {}，已回退默认值{}",
+            field_name,
+            reason,
+            "并保持关闭" if disable else "",
+        )
+        if disable:
+            force_disable = True
+
+    raw_enabled = raw_settings.get("translation_enabled", False)
+    if isinstance(raw_enabled, bool):
+        translation_enabled = raw_enabled
+    else:
+        _warn_fallback("translation_enabled", "值非法")
+        translation_enabled = False
+
+    raw_api_key = raw_settings.get("api_key", "")
+    if isinstance(raw_api_key, str) and len(raw_api_key.strip()) <= _MAX_API_KEY_LENGTH:
+        api_key = raw_api_key.strip()
+    else:
+        _warn_fallback("api_key", "值非法或超长")
+        api_key = ""
+
+    raw_base_url = raw_settings.get("base_url")
+    base_url = DEFAULT_TRANSLATION_BASE_URL
+    if raw_base_url is not None:
+        if not isinstance(raw_base_url, str):
+            _warn_fallback("base_url", "类型非法")
+        elif not raw_base_url.strip():
+            if translation_enabled:
+                _warn_fallback("base_url", "启用时为空")
+        else:
+            try:
+                normalized_url = _normalize_and_validate_base_url(
+                    raw_base_url, required=False
+                )
+                if len(normalized_url) > _MAX_BASE_URL_LENGTH:
+                    raise ApiError(422, "invalid_translation_settings", "翻译服务地址超长")
+                base_url = normalized_url
+            except ApiError as exc:
+                _warn_fallback("base_url", f"校验失败({exc.message})")
+
+    raw_model = raw_settings.get("model")
+    model = DEFAULT_TRANSLATION_MODEL
+    if raw_model is not None:
+        if not isinstance(raw_model, str) or len(raw_model.strip()) > _MAX_MODEL_LENGTH:
+            _warn_fallback("model", "非法或超长")
+        elif not raw_model.strip():
+            if translation_enabled:
+                _warn_fallback("model", "启用时为空")
+        else:
+            model = raw_model.strip()
+
+    raw_api_type = raw_settings.get("api_type")
+    api_type = DEFAULT_TRANSLATION_API_TYPE
+    if raw_api_type is not None:
+        if isinstance(raw_api_type, str) and raw_api_type.strip() in _VALID_API_TYPES:
+            api_type = raw_api_type.strip()
+        else:
+            _warn_fallback("api_type", "值非法")
+
+    # 与旧插件一致：非 DeepSeek 服务且未显式指定思考强度时按 auto 处理，避免 400。
+    hostname = (urlsplit(base_url).hostname or "").lower()
+    reasoning_effort = (
+        DEFAULT_TRANSLATION_REASONING_EFFORT
+        if hostname == DEEPSEEK_API_HOST
+        else "auto"
+    )
+    raw_effort = raw_settings.get("reasoning_effort")
+    if raw_effort is not None:
+        if isinstance(raw_effort, str) and raw_effort.strip() in _VALID_REASONING_EFFORTS:
+            reasoning_effort = raw_effort.strip()
+        else:
+            _warn_fallback("reasoning_effort", "值非法")
+
+    raw_timeout = raw_settings.get("translation_timeout_seconds")
+    timeout_seconds = DEFAULT_TRANSLATION_TIMEOUT_SECONDS
+    if raw_timeout is not None:
+        if (
+            isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            and 0 < float(raw_timeout) <= 300
+        ):
+            timeout_seconds = float(raw_timeout)
+        else:
+            _warn_fallback("translation_timeout_seconds", "值非法", disable=False)
+
+    validate_args = {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+        "api_type": api_type,
+        "reasoning_effort": reasoning_effort,
+        "timeout_seconds": timeout_seconds,
+        "min_release_year": DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
+        "require_target": False,
+    }
+    desired_enabled = plugin_enabled and translation_enabled and not force_disable
+    try:
+        return _validate_effective_config(enabled=desired_enabled, **validate_args)
+    except ApiError as exc:
+        logger.warning(
+            "旧翻译插件配置未通过启用校验，已保留字段并保持关闭 reason={}",
+            exc.message,
+        )
+        return _validate_effective_config(enabled=False, **validate_args)
+
+
+def migrate_legacy_translate_plugin_settings(database=None) -> bool:
+    """一次性迁移旧翻译插件配置至内置设置，并停用旧插件以防双任务并发冲突。"""
+    with settings_write_lock():
+        was_enabled, raw_settings = _load_legacy_plugin_state()
+        if not was_enabled and not raw_settings:
+            return False
+
+        db = database or get_database()
+        if "movie_translation_settings" not in db.get_tables():
+            return False
+
+        migrated_settings = False
+        migrated_enabled = False
+        with db.bind_ctx(
+            [MovieTranslationSettings], bind_refs=False, bind_backrefs=False
+        ):
+            if raw_settings:
+                with db.atomic():
+                    row = _get_or_create_row(for_update=True)
+                    if _matches_effective_config(row, _DEFAULT_EFFECTIVE_CONFIG):
+                        migrated = _build_migrated_config(
+                            raw_settings, plugin_enabled=was_enabled
+                        )
+                        if not _matches_effective_config(row, migrated):
+                            _save_effective_config(row, migrated)
+                            migrated_settings = True
+                            migrated_enabled = migrated.enabled
+                    else:
+                        logger.info(
+                            "内置翻译配置已存在自定义值，保留现状并跳过旧插件字段覆盖 plugin_id={}",
+                            LEGACY_TRANSLATE_PLUGIN_ID,
+                        )
+
+        disabled_plugin = False
+        if was_enabled:
+            try:
+                disabled_plugin = disable_persisted_plugin(LEGACY_TRANSLATE_PLUGIN_ID)
+            except (OSError, toml.TomlDecodeError) as exc:
+                logger.warning(
+                    "停用旧翻译插件写盘失败，请在插件管理页手动停用 plugin_id={} error={}",
+                    LEGACY_TRANSLATE_PLUGIN_ID,
+                    exc,
+                )
+
+        if migrated_settings or disabled_plugin:
+            logger.info(
+                "旧翻译插件迁移完成 plugin_id={} migrated_settings={} builtin_enabled={} disabled_plugin={}",
+                LEGACY_TRANSLATE_PLUGIN_ID,
+                migrated_settings,
+                migrated_enabled,
+                disabled_plugin,
+            )
+            return True
+        return False
+
+
 def update(
     payload: MovieTranslationSettingsUpdateRequest,
 ) -> MovieTranslationSettingsResource:
@@ -360,24 +646,5 @@ def update(
             require_target=False,
         )
 
-        row.enabled = validated.enabled
-        row.api_key = validated.api_key
-        row.base_url = validated.base_url
-        row.model = validated.model
-        row.api_type = validated.api_type
-        row.reasoning_effort = validated.reasoning_effort
-        row.timeout_seconds = validated.timeout_seconds
-        row.min_release_year = validated.min_release_year
-        row.save(
-            only=[
-                MovieTranslationSettings.enabled,
-                MovieTranslationSettings.api_key,
-                MovieTranslationSettings.base_url,
-                MovieTranslationSettings.model,
-                MovieTranslationSettings.api_type,
-                MovieTranslationSettings.reasoning_effort,
-                MovieTranslationSettings.timeout_seconds,
-                MovieTranslationSettings.min_release_year,
-            ]
-        )
+        _save_effective_config(row, validated)
         return _to_resource(row)

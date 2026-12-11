@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 from datetime import datetime
+from importlib import import_module
 
 import httpx
 import pytest
+import toml
 
+from src.config.config import Settings, settings
 from src.model import (
     BACKFILL_STATUS_FOUND,
     BACKFILL_STATUS_NOT_FOUND,
+    DEFAULT_TRANSLATION_BASE_URL,
+    DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
     TRANSLATION_STATUS_PENDING,
     TRANSLATION_STATUS_SKIPPED,
     TRANSLATION_STATUS_TRANSLATED,
     Movie,
     MovieTranslation,
+    MovieTranslationSettings,
 )
 from src.service.catalog import (
     movie_translation_service,
@@ -283,3 +289,269 @@ def test_translation_sync_skips_legacy_plugin_and_manual_and_translates_fc2(
     assert MovieTranslation.get(MovieTranslation.movie == m_legacy.id).title_status == (
         TRANSLATION_STATUS_SKIPPED
     )
+
+
+def _write_legacy_config(tmp_path, monkeypatch, payload: dict):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(toml.dumps(payload), encoding="utf-8")
+    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
+    enabled = list(payload.get("plugins", {}).get("enabled", []))
+    monkeypatch.setattr(settings.plugins, "enabled", enabled)
+    return config_path
+
+
+def test_legacy_translation_plugin_migration_copies_settings_and_disables_plugin(
+    test_db, tmp_path, monkeypatch
+):
+    movie_translation_settings_service.seed_default_movie_translation_settings(test_db)
+    config_path = _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": [
+                    "sakuramedia_javbus_metadata",
+                    "sakuramedia_movie_scrape_translate",
+                ],
+                "settings": {
+                    "sakuramedia_movie_scrape_translate": {
+                        "translation_enabled": True,
+                        "api_key": "sk-legacy-123",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "model": "deepseek-chat",
+                        "api_type": "responses",
+                        "reasoning_effort": "low",
+                        "translation_timeout_seconds": 45.0,
+                        "request_timeout_seconds": 15.0,
+                        "request_interval_seconds": 2.0,
+                    }
+                },
+            }
+        },
+    )
+
+    migration = import_module(
+        "src.start.migrations.versions.20261213_02_migrate_legacy_translation_plugin_settings"
+    )
+    migration.migrate(test_db)
+
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is True
+    assert row.api_key == "sk-legacy-123"
+    assert row.base_url == "https://api.deepseek.com"
+    assert row.model == "deepseek-chat"
+    assert row.api_type == "responses"
+    assert row.reasoning_effort == "low"
+    assert row.timeout_seconds == 45.0
+    assert row.min_release_year == DEFAULT_TRANSLATION_MIN_RELEASE_YEAR
+
+    persisted = toml.load(config_path)
+    assert persisted["plugins"]["enabled"] == ["sakuramedia_javbus_metadata"]
+    assert "sakuramedia_movie_scrape_translate" in persisted["plugins"]["settings"]
+    assert settings.plugins.enabled == ["sakuramedia_javbus_metadata"]
+
+
+def test_legacy_translation_plugin_migration_defaults_non_deepseek_effort_to_auto(
+    test_db, tmp_path, monkeypatch
+):
+    movie_translation_settings_service.seed_default_movie_translation_settings(test_db)
+    config_path = _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": ["sakuramedia_movie_scrape_translate"],
+                "settings": {
+                    "sakuramedia_movie_scrape_translate": {
+                        "translation_enabled": True,
+                        "api_key": "",
+                        "base_url": "http://ollama:11434/v1",
+                        "model": "qwen3:8b",
+                    }
+                },
+            }
+        },
+    )
+
+    assert movie_translation_settings_service.migrate_legacy_translate_plugin_settings(
+        test_db
+    ) is True
+
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is True
+    assert row.api_key == ""
+    assert row.base_url == "http://ollama:11434"
+    assert row.model == "qwen3:8b"
+    assert row.reasoning_effort == "auto"
+    assert toml.load(config_path)["plugins"]["enabled"] == []
+
+
+def test_legacy_translation_plugin_migration_keeps_disabled_when_plugin_was_disabled(
+    test_db, tmp_path, monkeypatch
+):
+    movie_translation_settings_service.seed_default_movie_translation_settings(test_db)
+    config_path = _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": ["sakuramedia_javbus_metadata"],
+                "settings": {
+                    "sakuramedia_movie_scrape_translate": {
+                        "translation_enabled": True,
+                        "api_key": "sk-disabled-plugin",
+                        "base_url": "https://api.deepseek.com",
+                        "model": "deepseek-flash",
+                    }
+                },
+            }
+        },
+    )
+    before_text = config_path.read_text(encoding="utf-8")
+
+    assert movie_translation_settings_service.migrate_legacy_translate_plugin_settings(
+        test_db
+    ) is True
+
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is False
+    assert row.api_key == "sk-disabled-plugin"
+    # 插件本来就未启用时，不应改写 config.toml。
+    assert config_path.read_text(encoding="utf-8") == before_text
+
+
+def test_legacy_translation_plugin_migration_preserves_existing_builtin_config_but_disables_plugin(
+    test_db, tmp_path, monkeypatch
+):
+    from src.schema.system.movie_translation import (
+        MovieTranslationSettingsUpdateRequest,
+    )
+
+    movie_translation_settings_service.update(
+        MovieTranslationSettingsUpdateRequest(
+            enabled=False,
+            api_key="",
+            base_url="http://local-ollama:11434",
+            model="qwen3:4b",
+        )
+    )
+    config_path = _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": ["sakuramedia_movie_scrape_translate"],
+                "settings": {
+                    "sakuramedia_movie_scrape_translate": {
+                        "translation_enabled": True,
+                        "api_key": "sk-should-not-overwrite",
+                        "base_url": "https://api.deepseek.com",
+                        "model": "deepseek-flash",
+                    }
+                },
+            }
+        },
+    )
+
+    assert movie_translation_settings_service.migrate_legacy_translate_plugin_settings(
+        test_db
+    ) is True
+
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is False
+    assert row.api_key == ""
+    assert row.base_url == "http://local-ollama:11434"
+    assert row.model == "qwen3:4b"
+    assert toml.load(config_path)["plugins"]["enabled"] == []
+
+
+@pytest.mark.parametrize(
+    "legacy_settings",
+    [
+        {
+            "translation_enabled": True,
+            "api_key": "sk-custom-provider",
+            "base_url": "ftp://invalid-scheme",
+            "model": "custom-model",
+        },
+        {
+            "translation_enabled": True,
+            "api_key": "",
+            "base_url": "https://api.deepseek.com",
+            "model": "deepseek-flash",
+        },
+    ],
+)
+def test_legacy_translation_plugin_migration_falls_back_safely_on_invalid_config(
+    test_db, tmp_path, monkeypatch, legacy_settings
+):
+    movie_translation_settings_service.seed_default_movie_translation_settings(test_db)
+    config_path = _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": ["sakuramedia_movie_scrape_translate"],
+                "settings": {"sakuramedia_movie_scrape_translate": legacy_settings},
+            }
+        },
+    )
+
+    assert movie_translation_settings_service.migrate_legacy_translate_plugin_settings(
+        test_db
+    ) is True
+
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is False
+    assert row.base_url == DEFAULT_TRANSLATION_BASE_URL
+    assert toml.load(config_path)["plugins"]["enabled"] == []
+
+
+def test_legacy_translation_plugin_migration_runs_once_via_schema_migration(
+    clean_db, tmp_path, monkeypatch
+):
+    from src.schema.system.movie_translation import (
+        MovieTranslationSettingsUpdateRequest,
+    )
+    from src.start.migrations.runner import run_pending_migrations
+    from tests.conftest import TEST_MODELS
+
+    run_pending_migrations(clean_db)
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+
+    _write_legacy_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "plugins": {
+                "enabled": ["sakuramedia_movie_scrape_translate"],
+                "settings": {
+                    "sakuramedia_movie_scrape_translate": {
+                        "translation_enabled": True,
+                        "api_key": "sk-once",
+                        "base_url": "https://api.deepseek.com",
+                        "model": "deepseek-flash",
+                    }
+                },
+            }
+        },
+    )
+
+    summary_first = run_pending_migrations(clean_db)
+    assert any(
+        item.name == "20261213_02_migrate_legacy_translation_plugin_settings"
+        and item.applied
+        for item in summary_first.executed
+    )
+    assert MovieTranslationSettings.get_by_id(1).api_key == "sk-once"
+
+    # 用户之后手动清空密钥并关闭翻译，再次跑迁移绝不能把旧插件配置复活回来。
+    movie_translation_settings_service.update(
+        MovieTranslationSettingsUpdateRequest(enabled=False, api_key="")
+    )
+    summary_second = run_pending_migrations(clean_db)
+    assert summary_second.applied_count == 0
+    row = MovieTranslationSettings.get_by_id(1)
+    assert row.enabled is False
+    assert row.api_key == ""
