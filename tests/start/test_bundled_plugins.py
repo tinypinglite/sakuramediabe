@@ -172,6 +172,8 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_fc2db_metadata",
         "sakuramedia_local_provider",
+        "sakuramedia_115_provider",
+        "sakuramedia_guangyapan_provider",
         "sakuramedia_javdb_ranking",
         "sakuramedia_more_rank_movies",
     ]
@@ -192,6 +194,8 @@ def test_bundled_plugin_order_and_minimal_set():
         "sakuramedia_fc2cmadb_metadata",
         "sakuramedia_fc2db_metadata",
         "sakuramedia_local_provider",
+        "sakuramedia_115_provider",
+        "sakuramedia_guangyapan_provider",
     }
 
 

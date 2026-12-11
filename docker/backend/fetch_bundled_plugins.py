@@ -159,6 +159,16 @@ BUNDLED_PLUGINS: tuple[BundledPluginSpec, ...] = (
         release_repo="tinypinglite/sakuramedia-open-plugins",
         prefixed_tags=True,
     ),
+    BundledPluginSpec(
+        "sakuramedia_115_provider",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
+    BundledPluginSpec(
+        "sakuramedia_guangyapan_provider",
+        release_repo="tinypinglite/sakuramedia-open-plugins",
+        prefixed_tags=True,
+    ),
     BundledPluginSpec("sakuramedia_javdb_ranking"),
     BundledPluginSpec("sakuramedia_more_rank_movies"),
 )
