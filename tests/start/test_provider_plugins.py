@@ -488,3 +488,26 @@ def test_download_quota_protocol_and_error_mapping():
         "operation": "submit_download",
         "reset_at": "2026-12-11T00:00:00+00:00",
     }
+
+
+def test_supported_content_hashes_for_validates_declaration_and_probe():
+    from src.plugins.provider_protocol import (
+        MediaContentHashes,
+        supported_content_hashes_for,
+    )
+
+    assert supported_content_hashes_for(object()) == frozenset()
+
+    class BadProbeOnly:
+        supported_content_hashes = frozenset({"sha1"})
+
+    assert supported_content_hashes_for(BadProbeOnly()) == frozenset()
+
+    class GoodStorage:
+        supported_content_hashes = {"sha1", "unknown_kind"}
+
+        def probe_content_hashes(self, *, media):
+            return MediaContentHashes(content_sha1="a" * 40)
+
+    assert supported_content_hashes_for(GoodStorage()) == frozenset({"sha1"})
+

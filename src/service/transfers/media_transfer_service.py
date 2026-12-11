@@ -44,6 +44,7 @@ from src.service.playback.operation_locks import (
 from src.service.playback.provider_helpers import (
     library_import_scope_key,
     media_handle_for,
+    normalize_content_hashes,
     storage_provider,
 )
 from src.service.system.activity import task_runs
@@ -136,27 +137,14 @@ def _validate_source(
         or info.size_bytes != expected_size_bytes
     ):
         raise RuntimeError("media_transfer_source_snapshot_mismatch")
-    for value, expected_len in (
-        (info.content_md5, 32),
-        (info.content_sha1, 40),
-        (info.content_gcid, 40),
-    ):
-        if value is not None and (
-            not isinstance(value, str)
-            or len(value) != expected_len
-            or not all(ch in "0123456789abcdefABCDEF" for ch in value)
-        ):
-            raise TypeError("media_transfer_source_invalid_hashes")
+    try:
+        normalize_content_hashes(info, strict=True)
+    except TypeError as exc:
+        raise TypeError("media_transfer_source_invalid_hashes") from exc
 
 
 def _persist_source_hashes(media: Media, info: MediaTransferSourceInfo) -> None:
-    fields = {}
-    if info.content_md5 is not None:
-        fields["content_md5"] = info.content_md5.lower()
-    if info.content_sha1 is not None:
-        fields["content_sha1"] = info.content_sha1.lower()
-    if info.content_gcid is not None:
-        fields["content_gcid"] = info.content_gcid.upper()
+    fields = normalize_content_hashes(info, strict=True)
     if not fields or all(getattr(media, name) == value for name, value in fields.items()):
         return
     for name, value in fields.items():

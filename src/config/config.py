@@ -170,6 +170,7 @@ class Scheduler(BaseModel):
     download_task_auto_import_cron: str = "* * * * *"
     movie_stats_sync_cron: str = "0 5 * * *"
     media_file_hash_backfill_cron: str = "0 3 * * *"
+    media_content_hash_backfill_cron: str = "15 3 * * *"
     # 115 使用整库远端清单对账；每天一次且 Provider 内部限速，避免逐条探测触发风控。
     media_file_scan_cron: str = "0 4 * * *"
     # 在文件巡检之后认领孤儿时刻：巡检可能刚把媒体恢复为有效。

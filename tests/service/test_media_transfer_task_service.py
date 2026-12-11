@@ -733,3 +733,61 @@ def test_recover_interrupted_transfers_advances_across_throttled_switched_items(
         "cleanup_incomplete",
         "unexecuted",
     ]
+
+
+def test_same_provider_cross_account_transfer_persists_hashes_and_switches_library(
+    test_db, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(settings.plugins, "root_dir", str(tmp_path / "plugins"))
+    lib_a = MediaLibrary.create(
+        name="网盘账号 A",
+        provider_key="guangyapan",
+        provider_config={},
+        account_key="acc-a",
+    )
+    lib_b = MediaLibrary.create(
+        name="网盘账号 B",
+        provider_key="guangyapan",
+        provider_config={},
+        account_key="acc-b",
+    )
+    video = VideoItem.create(title="cross-account")
+    media = Media.create(
+        library=lib_a,
+        video_item=video,
+        storage_ref={"file_id": "src-1"},
+        file_name="source.mp4",
+        file_size_bytes=10,
+        duration_seconds=60,
+        file_hash="f" * 64,
+    )
+    source = Source()
+    target = Target()
+    monkeypatch.setattr(
+        Service,
+        "_storage_for",
+        lambda lib: source if lib.id == lib_a.id else target,
+    )
+
+    candidates = Service.list_candidates(
+        MediaStorageTransferCandidatesRequest(media_ids=[media.id])
+    )
+    assert [t.id for t in candidates.targets] == [lib_b.id]
+
+    accepted = Service.enqueue(
+        MediaStorageTransferRequest(media_ids=[media.id], target_library_id=lib_b.id)
+    )
+    run = BackgroundTaskRun.get_by_id(accepted.task_run_id)
+    run.state = "running"
+    run.save(only=[BackgroundTaskRun.state])
+
+    result = execute(run)
+    assert result["transferred_count"] == 1
+    assert source.cleaned is True
+    assert target.finalized == 1
+
+    updated = Media.get_by_id(media.id)
+    assert updated.library_id == lib_b.id
+    assert updated.content_md5 == TRANSFER_MD5
+    assert updated.content_sha1 == TRANSFER_SHA1
+    assert updated.content_gcid == TRANSFER_GCID

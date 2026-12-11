@@ -68,6 +68,7 @@ from src.service.playback.media_tag_service import MediaTagRule
 from src.service.playback.provider_helpers import (
     library_handle_for,
     media_handle_for,
+    normalize_content_hashes,
     provider_error,
     storage_provider,
 )
@@ -416,6 +417,19 @@ def _create_media(
     download_task_id: int | None = None,
     tag_rules: Sequence[MediaTagRule] = (),
 ) -> Media:
+    content_hashes = normalize_content_hashes(staged)
+    ignored_hash_attrs = [
+        attr
+        for attr in ("content_md5", "content_sha1", "content_gcid")
+        if getattr(staged, attr, None) is not None and attr not in content_hashes
+    ]
+    if ignored_hash_attrs:
+        logger.warning(
+            "Ignored invalid staged content hashes library_id={} file={} fields={}",
+            library.id,
+            source.name,
+            ignored_hash_attrs,
+        )
     with get_database().atomic():
         media = Media.create(
             movie=movie,
@@ -427,6 +441,7 @@ def _create_media(
             duration_seconds=max(0, staged.duration_seconds or 0),
             video_info=staged.video_info,
             resolution=normalize_media_resolution(staged.resolution),
+            **content_hashes,
             valid=True,
             release_title=(
                 source_snapshot.release_title if source_snapshot is not None else None

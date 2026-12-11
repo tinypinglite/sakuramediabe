@@ -12,13 +12,15 @@ MergedPlaybackFormat: TypeAlias = Literal["mp4", "hls"]
 ProviderDiagnosticCheckStatus: TypeAlias = Literal["ok", "warning", "failed", "skipped"]
 ProviderDiagnosticStatus: TypeAlias = Literal["ok", "warning", "failed"]
 
-__all__ = ['DEFAULT_DOWNLOAD_SOURCE_KINDS', 'DOWNLOAD_SOURCE_KINDS', 'MEDIA_PROVIDER_EXTENSION_KEY', 'MEDIA_PROVIDER_REGISTRY', 'BrowseEntry', 'BrowsePage', 'ClipArtifact', 'ConfigField', 'DownloadClientHandle', 'DownloadComponent', 'DownloadProvider', 'DownloadQuota', 'DownloadQuotaPeriod', 'DownloadQuotaProvider', 'DownloadSourceKind', 'DownloadSubmission', 'ImportFile', 'ImportFileContent', 'ImportPlacement', 'JsonObject', 'LibraryHandle', 'LibraryLoginSpec', 'MediaHandle', 'MediaProviderBundle', 'MediaProviderRegistry', 'MediaTransferReader', 'MediaTransferSource', 'MediaTransferSourceInfo', 'PlaybackContext', 'PlaybackDelivery', 'PreparedLibrary', 'PreparedLibraryLogin', 'ProviderDiagnosticCheck', 'ProviderDiagnosticReport', 'ProviderOperationError', 'ProviderUnavailableError', 'RemoteDownloadTask', 'StagedMedia', 'StagedMediaTransfer', 'StorageDurationProbeProvider', 'StorageImportSourceIdentityProvider', 'StorageImportSourceValidationProvider', 'StorageManagedMediaRefScanner', 'StorageMediaTransferSourceCleanupProvider', 'StorageMediaTransferSourceProvider', 'StorageMediaTransferTargetProvider', 'StorageMergedPlaybackPreflightProvider', 'StorageProvider', 'StorageResolutionProbeProvider', 'StorageSpaceProvider', 'StorageSpaceUsage', 'StorageVideoInfoProbeProvider', 'ThumbnailArtifact', 'ThumbnailGeneration', 'WebLoginCookieCapture', 'WebLoginLocalStorageCapture', 'refresh_media_provider_registry', 'supports_download_quota', 'supports_import_source_validation', 'supports_media_transfer_source', 'supports_media_transfer_source_cleanup', 'supports_media_transfer_target', 'supports_space_usage']
+__all__ = ['CONTENT_HASH_KINDS', 'DEFAULT_DOWNLOAD_SOURCE_KINDS', 'DOWNLOAD_SOURCE_KINDS', 'MEDIA_PROVIDER_EXTENSION_KEY', 'MEDIA_PROVIDER_REGISTRY', 'BrowseEntry', 'BrowsePage', 'ClipArtifact', 'ConfigField', 'ContentHashKind', 'DownloadClientHandle', 'DownloadComponent', 'DownloadProvider', 'DownloadQuota', 'DownloadQuotaPeriod', 'DownloadQuotaProvider', 'DownloadSourceKind', 'DownloadSubmission', 'ImportFile', 'ImportFileContent', 'ImportPlacement', 'JsonObject', 'LibraryHandle', 'LibraryLoginSpec', 'MediaContentHashes', 'MediaHandle', 'MediaProviderBundle', 'MediaProviderRegistry', 'MediaTransferReader', 'MediaTransferSource', 'MediaTransferSourceInfo', 'PlaybackContext', 'PlaybackDelivery', 'PreparedLibrary', 'PreparedLibraryLogin', 'ProviderDiagnosticCheck', 'ProviderDiagnosticReport', 'ProviderOperationError', 'ProviderUnavailableError', 'RemoteDownloadTask', 'StagedMedia', 'StagedMediaTransfer', 'StorageContentHashesProvider', 'StorageDurationProbeProvider', 'StorageImportSourceIdentityProvider', 'StorageImportSourceValidationProvider', 'StorageManagedMediaRefScanner', 'StorageMediaTransferSourceCleanupProvider', 'StorageMediaTransferSourceProvider', 'StorageMediaTransferTargetProvider', 'StorageMergedPlaybackPreflightProvider', 'StorageProvider', 'StorageResolutionProbeProvider', 'StorageSpaceProvider', 'StorageSpaceUsage', 'StorageVideoInfoProbeProvider', 'ThumbnailArtifact', 'ThumbnailGeneration', 'WebLoginCookieCapture', 'WebLoginLocalStorageCapture', 'refresh_media_provider_registry', 'supported_content_hashes_for', 'supports_download_quota', 'supports_import_source_validation', 'supports_media_transfer_source', 'supports_media_transfer_source_cleanup', 'supports_media_transfer_target', 'supports_space_usage']
 
 JsonObject: TypeAlias = dict[str, Any]
 ScanProgressCallback: TypeAlias = Callable[[JsonObject], None]
 PlaybackDelivery: TypeAlias = Literal["proxy", "redirect"]
 DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
 DownloadQuotaPeriod: TypeAlias = Literal["day", "month", "unknown"]
+ContentHashKind: TypeAlias = Literal["md5", "sha1", "gcid"]
+CONTENT_HASH_KINDS: frozenset[ContentHashKind]
 DOWNLOAD_SOURCE_KINDS: frozenset[DownloadSourceKind]
 DEFAULT_DOWNLOAD_SOURCE_KINDS: frozenset[DownloadSourceKind]
 MEDIA_PROVIDER_EXTENSION_KEY: str
@@ -146,6 +148,15 @@ class StagedMedia:
     duration_seconds: int | None
     video_info: JsonObject | None
     resolution: str | None = ...
+    content_md5: str | None = ...
+    content_sha1: str | None = ...
+    content_gcid: str | None = ...
+
+@dataclass(frozen=True)
+class MediaContentHashes:
+    content_md5: str | None = ...
+    content_sha1: str | None = ...
+    content_gcid: str | None = ...
 
 @dataclass(frozen=True)
 class MediaTransferSourceInfo:
@@ -304,6 +315,10 @@ class StorageResolutionProbeProvider(Protocol):
 class StorageVideoInfoProbeProvider(Protocol):
     def probe_video_info(self, *, media: MediaHandle) -> JsonObject | None: ...
 
+class StorageContentHashesProvider(Protocol):
+    supported_content_hashes: frozenset[ContentHashKind]
+    def probe_content_hashes(self, *, media: MediaHandle) -> MediaContentHashes | None: ...
+
 @dataclass(frozen=True)
 class StorageSpaceUsage:
     total_bytes: int | None = ...
@@ -337,6 +352,7 @@ def supports_media_transfer_target(provider: object) -> TypeGuard[StorageMediaTr
 def supports_import_source_validation(provider: object) -> TypeGuard[StorageImportSourceValidationProvider]: ...
 def supports_space_usage(provider: object) -> TypeGuard[StorageSpaceProvider]: ...
 def supports_download_quota(provider: object) -> TypeGuard[DownloadQuotaProvider]: ...
+def supported_content_hashes_for(provider: object) -> frozenset[ContentHashKind]: ...
 
 class ProviderUnavailableError(LookupError): ...
 

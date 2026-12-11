@@ -23,6 +23,8 @@ PlaybackDelivery: TypeAlias = Literal["proxy", "redirect"]
 MergedPlaybackFormat: TypeAlias = Literal["mp4", "hls"]
 DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
 DownloadQuotaPeriod: TypeAlias = Literal["day", "month", "unknown"]
+ContentHashKind: TypeAlias = Literal["md5", "sha1", "gcid"]
+CONTENT_HASH_KINDS: frozenset[ContentHashKind] = frozenset({"md5", "sha1", "gcid"})
 DOWNLOAD_SOURCE_KINDS: frozenset[DownloadSourceKind] = frozenset(
     {"magnet", "torrent", "ed2k", "http"}
 )
@@ -186,6 +188,18 @@ class StagedMedia:
     # Optional provider-observed dimensions. The host validates and persists a
     # canonical "WxH" value when creating Media.
     resolution: str | None = None
+    content_md5: str | None = None
+    content_sha1: str | None = None
+    content_gcid: str | None = None
+
+
+@dataclass(frozen=True)
+class MediaContentHashes:
+    """Provider-reported native content hashes without downloading file bytes."""
+
+    content_md5: str | None = None
+    content_sha1: str | None = None
+    content_gcid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -561,6 +575,16 @@ class StorageVideoInfoProbeProvider(Protocol):
     def probe_video_info(self, *, media: MediaHandle) -> JsonObject | None: ...
 
 
+class StorageContentHashesProvider(Protocol):
+    """Optional capability for reporting provider-native content hashes."""
+
+    supported_content_hashes: frozenset[ContentHashKind]
+
+    def probe_content_hashes(
+        self, *, media: MediaHandle
+    ) -> MediaContentHashes | None: ...
+
+
 @dataclass(frozen=True)
 class StorageSpaceUsage:
     """Provider-reported capacity of the storage backend behind one library.
@@ -698,6 +722,15 @@ def supports_download_quota(provider: object) -> TypeGuard[DownloadQuotaProvider
     return callable(getattr(provider, "get_download_quota", None))
 
 
+def supported_content_hashes_for(provider: object) -> frozenset[ContentHashKind]:
+    """Return provider-declared native content hash kinds when probe is callable."""
+    declared = getattr(provider, "supported_content_hashes", None)
+    probe = getattr(provider, "probe_content_hashes", None)
+    if not callable(probe) or not isinstance(declared, (frozenset, set)):
+        return frozenset()
+    return frozenset(kind for kind in declared if kind in CONTENT_HASH_KINDS)
+
+
 class ProviderUnavailableError(LookupError):
     """No active bundle is registered for a provider key."""
 
@@ -808,6 +841,7 @@ def refresh_media_provider_registry(
 
 
 __all__ = [
+    "CONTENT_HASH_KINDS",
     "DEFAULT_DOWNLOAD_SOURCE_KINDS",
     "DOWNLOAD_SOURCE_KINDS",
     "MEDIA_PROVIDER_EXTENSION_KEY",
@@ -816,6 +850,7 @@ __all__ = [
     "BrowsePage",
     "ClipArtifact",
     "ConfigField",
+    "ContentHashKind",
     "DownloadClientHandle",
     "DownloadComponent",
     "DownloadProvider",
@@ -830,6 +865,7 @@ __all__ = [
     "JsonObject",
     "LibraryHandle",
     "LibraryLoginSpec",
+    "MediaContentHashes",
     "MediaHandle",
     "MediaProviderBundle",
     "MediaProviderRegistry",
@@ -847,6 +883,7 @@ __all__ = [
     "RemoteDownloadTask",
     "StagedMedia",
     "StagedMediaTransfer",
+    "StorageContentHashesProvider",
     "StorageDurationProbeProvider",
     "StorageImportSourceIdentityProvider",
     "StorageImportSourceValidationProvider",
@@ -865,6 +902,7 @@ __all__ = [
     "WebLoginCookieCapture",
     "WebLoginLocalStorageCapture",
     "refresh_media_provider_registry",
+    "supported_content_hashes_for",
     "supports_download_quota",
     "supports_import_source_validation",
     "supports_media_transfer_source",

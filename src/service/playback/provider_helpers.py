@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from datetime import timezone
 from pathlib import Path, PurePosixPath
@@ -234,3 +234,40 @@ def safe_relative_subpath(root: Path, relative_path: str) -> Path | None:
     except ValueError:
         return None
     return candidate
+
+
+CONTENT_HASH_SPECS: tuple[tuple[str, str, int, bool], ...] = (
+    ("md5", "content_md5", 32, False),
+    ("sha1", "content_sha1", 40, False),
+    ("gcid", "content_gcid", 40, True),
+)
+
+
+def is_valid_hex_hash(value: object, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def normalize_content_hashes(
+    source: object,
+    *,
+    allowed_kinds: Collection[str] | None = None,
+    strict: bool = False,
+) -> dict[str, str]:
+    """校验并规范化 ``content_md5``/``content_sha1``/``content_gcid`` 更新字典。"""
+    fields: dict[str, str] = {}
+    for kind, attr, length, uppercase in CONTENT_HASH_SPECS:
+        if allowed_kinds is not None and kind not in allowed_kinds:
+            continue
+        raw = getattr(source, attr, None)
+        if raw is None:
+            continue
+        if not is_valid_hex_hash(raw, length):
+            if strict:
+                raise TypeError(f"invalid content hash: {attr}")
+            continue
+        fields[attr] = raw.upper() if uppercase else raw.lower()
+    return fields

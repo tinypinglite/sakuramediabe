@@ -294,6 +294,17 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         ),
     ),
     JobDefinition(
+        task_key=media_maintenance_service.MEDIA_CONTENT_HASH_BACKFILL_TASK_KEY,
+        log_name="media-content-hash-backfill",
+        cli_name="backfill-media-content-hashes",
+        cli_help="执行一次媒体原生内容哈希补齐",
+        cron_setting="media_content_hash_backfill_cron",
+        handler=lambda reporter, _params: media_maintenance_service.backfill_missing_content_hashes(
+            reporter=reporter,
+        ),
+        should_enqueue=media_maintenance_service.has_missing_content_hashes,
+    ),
+    JobDefinition(
         task_key=media_tag_service.MEDIA_TAG_RETAG_TASK_KEY,
         log_name="media-tag-retag",
         cli_name="retag-media",

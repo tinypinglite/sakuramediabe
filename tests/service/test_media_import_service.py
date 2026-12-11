@@ -593,3 +593,31 @@ def test_import_from_source_flushes_failed_files_on_unexpected_mid_loop_exceptio
     failed_files = progress_events[-1]["summary_patch"]["failed_files"]
     assert len(failed_files) == 1
     assert failed_files[0]["name"] == "unknown-video.mp4"
+
+
+def test_import_persists_normalized_staged_content_hashes(test_db, monkeypatch):
+    from src.config.config import settings
+
+    monkeypatch.setattr(settings.media, "allowed_min_video_file_size", 10)
+    library = _library("staged-hashes")
+    movie = Movie.create(movie_number="HASH-001", title="HASH-001")
+    _stub_metadata_batch(monkeypatch, {"HASH-001": movie})
+
+    storage = _FakeStorage(
+        sources=(_source("HASH-001.mp4", size_bytes=100),),
+        staged=_staged(
+            content_md5="ABCDEF0123456789ABCDEF0123456789",
+            content_sha1="1234567890ABCDEF1234567890ABCDEF12345678",
+            content_gcid="abcdef0123456789abcdef0123456789abcdef01",
+        ),
+    )
+    result = MediaImportService(provider=storage, catalog_import_service=object()).import_from_source(
+        {"path": "/src"}, library.id
+    )
+
+    assert result.imported_count == 1
+    media = Media.get(Media.movie == movie.movie_number)
+    assert media.content_md5 == "abcdef0123456789abcdef0123456789"
+    assert media.content_sha1 == "1234567890abcdef1234567890abcdef12345678"
+    assert media.content_gcid == "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+

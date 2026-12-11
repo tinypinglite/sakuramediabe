@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import operator
 import os
 import uuid
 import zipfile
@@ -20,7 +22,11 @@ from src.i18n import translate
 from src.model import Image, Media, MediaLibrary, MediaThumbnail
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
+    ContentHashKind,
+    MediaContentHashes,
     ProviderOperationError,
+    ProviderUnavailableError,
+    supported_content_hashes_for,
 )
 from src.service.playback.operation_locks import (
     LIBRARY_LOCK,
@@ -28,19 +34,30 @@ from src.service.playback.operation_locks import (
     MediaOperationBusy,
     media_operation_lock,
 )
-from src.service.playback.provider_helpers import library_handle_for, media_handle_for
+from src.service.playback.provider_helpers import (
+    library_handle_for,
+    media_handle_for,
+    normalize_content_hashes,
+)
 
 MEDIA_FILE_HASH_BACKFILL_TASK_KEY = "media_file_hash_backfill"
+MEDIA_CONTENT_HASH_BACKFILL_TASK_KEY = "media_content_hash_backfill"
 MEDIA_VIDEO_INFO_BACKFILL_TASK_KEY = "media_video_info_backfill"
 MEDIA_THUMBNAIL_PACK_BACKFILL_TASK_KEY = "media_thumbnail_pack_backfill"
 MEDIA_FILE_SCAN_TASK_KEY = "media_file_scan"
 
+_CONTENT_HASH_FIELDS: dict[ContentHashKind, tuple[str, Any]] = {
+    "md5": ("content_md5", Media.content_md5),
+    "sha1": ("content_sha1", Media.content_sha1),
+    "gcid": ("content_gcid", Media.content_gcid),
+}
 
-def _cached_storage(storage_by_library: dict[int, Any], handle) -> Any:
-    storage = storage_by_library.get(handle.library.library_id)
+
+def _cached_storage(storage_by_library: dict[int, Any], library_handle) -> Any:
+    storage = storage_by_library.get(library_handle.library_id)
     if storage is None:
-        storage = MEDIA_PROVIDER_REGISTRY.storage_for(handle.library)
-        storage_by_library[handle.library.library_id] = storage
+        storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle)
+        storage_by_library[library_handle.library_id] = storage
     return storage
 
 
@@ -117,7 +134,7 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
             stats["skipped_media"] += 1
             return
         handle = media_handle_for(media)
-        file_hash = _cached_storage(storage_by_library, handle).compute_file_hash(media=handle)
+        file_hash = _cached_storage(storage_by_library, handle.library).compute_file_hash(media=handle)
         if not isinstance(file_hash, str) or not file_hash:
             raise ValueError("provider returned an invalid media file hash")
         media.file_hash = file_hash
@@ -146,6 +163,213 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
         busy_key="skipped_media",
         process=process,
         emit_progress=emit_progress,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1.5 原生内容哈希补齐
+# ---------------------------------------------------------------------------
+
+
+def _missing_content_hash_condition(supported_kinds: frozenset[ContentHashKind]):
+    return functools.reduce(
+        operator.or_,
+        (
+            field.is_null(True) | (fn.TRIM(field) == "")
+            for kind in sorted(supported_kinds)
+            for _attr, field in (_CONTENT_HASH_FIELDS[kind],)
+        ),
+    )
+
+
+def has_missing_content_hashes() -> bool:
+    """只读检查是否存在支持原生哈希且仍有缺失列的在线媒体，供定时调度门控跳过空转。"""
+    for library in MediaLibrary.select().order_by(MediaLibrary.id):
+        if not (
+            Media.select(Media.id)
+            .where(Media.library == library.id, Media.valid == True)
+            .exists()
+        ):
+            continue
+        try:
+            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
+        except Exception as exc:
+            logger.debug(
+                "Media content hash probe skipped library_id={} provider_key={} detail={}",
+                library.id,
+                library.provider_key,
+                exc,
+            )
+            continue
+        supported_kinds = supported_content_hashes_for(storage)
+        if not supported_kinds:
+            continue
+        if (
+            Media.select(Media.id)
+            .where(
+                Media.library == library.id,
+                Media.valid == True,
+                _missing_content_hash_condition(supported_kinds),
+            )
+            .limit(1)
+            .exists()
+        ):
+            return True
+    return False
+
+
+def backfill_missing_content_hashes(*, reporter) -> dict[str, Any]:
+    """按各存储插件原生支持的哈希类型，补齐缺失的 content_md5/content_sha1/content_gcid。"""
+    storage_by_library: dict[int, Any] = {}
+    supported_by_library: dict[int, frozenset[ContentHashKind]] = {}
+    aborted_libraries: set[int] = set()
+    media_ids: list[int] = []
+    failed_libraries = 0
+
+    for library in MediaLibrary.select().order_by(MediaLibrary.id):
+        if not (
+            Media.select(Media.id)
+            .where(Media.library == library.id, Media.valid == True)
+            .exists()
+        ):
+            continue
+        try:
+            storage = _cached_storage(storage_by_library, library_handle_for(library))
+        except Exception as exc:
+            failed_libraries += 1
+            logger.warning(
+                "Media content hash backfill skipped library_id={} provider_key={} detail={}",
+                library.id,
+                library.provider_key,
+                exc,
+            )
+            continue
+        supported_kinds = supported_content_hashes_for(storage)
+        if not supported_kinds:
+            continue
+        supported_by_library[library.id] = supported_kinds
+        media_ids.extend(
+            media_id
+            for (media_id,) in (
+                Media.select(Media.id)
+                .where(
+                    Media.library == library.id,
+                    Media.valid == True,
+                    _missing_content_hash_condition(supported_kinds),
+                )
+                .order_by(Media.id)
+                .tuples()
+            )
+        )
+    media_ids.sort()
+
+    stats: dict[str, Any] = {
+        "missing_media": len(media_ids),
+        "updated_media": 0,
+        "failed_media": 0,
+        "skipped_media": 0,
+        "incomplete_media": 0,
+        "failed_libraries": failed_libraries,
+    }
+
+    def process(media_id: int) -> None:
+        media = (
+            Media.select(Media, MediaLibrary)
+            .join(MediaLibrary)
+            .where(Media.id == media_id, Media.valid == True)
+            .get_or_none()
+        )
+        if media is None:
+            stats["skipped_media"] += 1
+            return
+        if media.library_id in aborted_libraries:
+            stats["skipped_media"] += 1
+            return
+        storage = storage_by_library.get(media.library_id)
+        supported_kinds = supported_by_library.get(media.library_id)
+        if storage is None or not supported_kinds:
+            stats["skipped_media"] += 1
+            return
+        missing_kinds = {
+            kind
+            for kind in supported_kinds
+            if not (getattr(media, _CONTENT_HASH_FIELDS[kind][0]) or "").strip()
+        }
+        if not missing_kinds:
+            stats["skipped_media"] += 1
+            return
+
+        try:
+            probed = storage.probe_content_hashes(media=media_handle_for(media))
+        except ProviderUnavailableError:
+            aborted_libraries.add(media.library_id)
+            raise
+        except ProviderOperationError as exc:
+            if exc.code == "authentication_failed":
+                aborted_libraries.add(media.library_id)
+            raise
+        if probed is None:
+            stats["skipped_media"] += 1
+            return
+        if not isinstance(probed, MediaContentHashes):
+            raise TypeError("provider returned invalid media content hashes")
+
+        normalized = normalize_content_hashes(
+            probed, allowed_kinds=supported_kinds, strict=True
+        )
+        updates = {
+            attr: value
+            for attr, value in normalized.items()
+            if not (getattr(media, attr) or "").strip()
+        }
+        if not updates:
+            stats["skipped_media"] += 1
+            return
+
+        # 哈希缓存不是用户可见的媒体修改，不推进 updated_at 改变列表排序。
+        affected = (
+            Media.update(**updates)
+            .where(Media.id == media.id, Media.valid == True)
+            .execute()
+        )
+        if affected != 1:
+            stats["skipped_media"] += 1
+            return
+        stats["updated_media"] += 1
+        still_incomplete = any(
+            not (
+                updates.get(_CONTENT_HASH_FIELDS[kind][0])
+                or (getattr(media, _CONTENT_HASH_FIELDS[kind][0]) or "").strip()
+            )
+            for kind in supported_kinds
+        )
+        if still_incomplete:
+            stats["incomplete_media"] += 1
+
+    def emit_progress(completed: int) -> None:
+        reporter.emit(
+            current=completed,
+            total=len(media_ids),
+            text=translate(
+                "tasks.media_content_hash_backfill.progress.completed",
+                current=completed,
+                total=len(media_ids),
+                updated=stats["updated_media"],
+                skipped=stats["skipped_media"],
+                failed=stats["failed_media"],
+                incomplete=stats["incomplete_media"],
+            ),
+            summary_patch=stats,
+        )
+
+    return _run_locked_media_batch(
+        media_ids,
+        task_label="Media content hash backfill",
+        stats=stats,
+        busy_key="skipped_media",
+        process=process,
+        emit_progress=emit_progress,
+        emit_initial=True,
     )
 
 
@@ -257,7 +481,7 @@ def backfill_missing_video_infos(*, reporter) -> dict[str, Any]:
             return
         handle = media_handle_for(media)
         probe_video_info = getattr(
-            _cached_storage(storage_by_library, handle), "probe_video_info", None
+            _cached_storage(storage_by_library, handle.library), "probe_video_info", None
         )
         if not callable(probe_video_info):
             stats["skipped_media"] += 1
@@ -599,12 +823,15 @@ def scan_media_validity(*, reporter) -> dict[str, Any]:
 
 
 __all__ = [
+    "MEDIA_CONTENT_HASH_BACKFILL_TASK_KEY",
     "MEDIA_FILE_HASH_BACKFILL_TASK_KEY",
     "MEDIA_FILE_SCAN_TASK_KEY",
     "MEDIA_THUMBNAIL_PACK_BACKFILL_TASK_KEY",
     "MEDIA_VIDEO_INFO_BACKFILL_TASK_KEY",
     "backfill_media_thumbnail_packs",
+    "backfill_missing_content_hashes",
     "backfill_missing_file_hashes",
     "backfill_missing_video_infos",
+    "has_missing_content_hashes",
     "scan_media_validity",
 ]
