@@ -1,16 +1,28 @@
 name: Docker Publish
-run-name: Release ${{ github.event.release.tag_name }}
+run-name: ${{ github.event_name == 'release' && format('Release {0}', github.event.release.tag_name) || format('Sync GHCR {0}', inputs.tag) }}
 
 on:
   release:
     types:
       - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Docker Hub tag to mirror to GHCR (e.g. v0.18.0)"
+        required: true
+        type: string
+      update_latest:
+        description: "Also update ghcr.io :latest tag"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
-  group: docker-publish-${{ github.event.release.tag_name }}
+  group: docker-publish-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -19,6 +31,7 @@ env:
 
 jobs:
   validate:
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     steps:
       - name: Validate release request
@@ -94,14 +107,27 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Resolve GHCR image name
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_IMAGE=ghcr.io/${owner}/${IMAGE_NAME}" >> "$GITHUB_ENV"
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push by digest
-        id: build
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to Docker Hub by digest
+        id: build_dockerhub
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -110,6 +136,7 @@ jobs:
           outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.version=${{ github.event.release.tag_name }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           # 只有 CI 发布构建内置官方插件：本地手动 docker build 不带该参数即不下载任何插件。
           # REFRESH 随发版 tag 变化，让内置插件每次发版都重新读取插件市场 index.json，
           # 否则 BuildKit 会复用旧层、把上一版插件固化进镜像。
@@ -128,18 +155,40 @@ jobs:
           cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
-      - name: Export digest
+      - name: Push to GHCR by digest
+        id: build_ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./docker/backend/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.version=${{ github.event.release.tag_name }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          build-args: |
+            SAKURAMEDIA_BACKEND_VERSION=${{ github.event.release.tag_name }}
+            SAKURAMEDIA_BUNDLED_PLUGINS=1
+            SAKURAMEDIA_BUNDLED_PLUGINS_REFRESH=${{ github.event.release.tag_name }}
+            SAKURAMEDIA_BUNDLED_PLUGINS_INCLUDE_PRERELEASE=${{ github.event.release.prerelease && '1' || '0' }}
+          secrets: |
+            github_token=${{ github.token }}
+          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
+
+      - name: Export digests
         run: |
           set -euo pipefail
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          mkdir -p /tmp/digests/dockerhub /tmp/digests/ghcr
+          dh_digest="${{ steps.build_dockerhub.outputs.digest }}"
+          ghcr_digest="${{ steps.build_ghcr.outputs.digest }}"
+          touch "/tmp/digests/dockerhub/${dh_digest#sha256:}"
+          touch "/tmp/digests/ghcr/${ghcr_digest#sha256:}"
 
-      - name: Upload digest
+      - name: Upload digests
         uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
+          path: /tmp/digests
           if-no-files-found: error
           retention-days: 1
 
@@ -154,6 +203,12 @@ jobs:
           pattern: digest-*
           merge-multiple: true
 
+      - name: Resolve GHCR image name
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_IMAGE=ghcr.io/${owner}/${IMAGE_NAME}" >> "$GITHUB_ENV"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -163,19 +218,81 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create multi-arch manifest
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifests
         env:
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          DOCKERHUB_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
           VERSION: ${{ github.event.release.tag_name }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
-          refs=()
-          for file in /tmp/digests/*; do
-            refs+=("$IMAGE@sha256:$(basename "$file")")
-          done
-          tags=(-t "$IMAGE:$VERSION")
-          if [ "$IS_PRERELEASE" != "true" ]; then
-            tags+=(-t "$IMAGE:latest")
+          push_manifest() {
+            local image="$1"
+            local digest_dir="$2"
+            local refs=()
+            for file in "$digest_dir"/*; do
+              refs+=("$image@sha256:$(basename "$file")")
+            done
+            local tags=(-t "$image:$VERSION")
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              tags+=(-t "$image:latest")
+            fi
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              "${tags[@]}" "${refs[@]}"
+          }
+          push_manifest "$DOCKERHUB_IMAGE" /tmp/digests/dockerhub
+          push_manifest "$GHCR_IMAGE" /tmp/digests/ghcr
+
+  sync_ghcr:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve GHCR image name
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_IMAGE=ghcr.io/${owner}/${IMAGE_NAME}" >> "$GITHUB_ENV"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mirror multi-arch image from Docker Hub to GHCR
+        env:
+          DOCKERHUB_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          TAG: ${{ inputs.tag }}
+          UPDATE_LATEST: ${{ inputs.update_latest }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^(v[0-9].*|latest)$'; then
+            echo "::error::Tag must match ^v[0-9].* or latest"
+            exit 1
           fi
-          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          tags=(-t "$GHCR_IMAGE:$TAG")
+          if [ "$UPDATE_LATEST" = "true" ] && [ "$TAG" != "latest" ]; then
+            tags+=(-t "$GHCR_IMAGE:latest")
+          fi
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            "${tags[@]}" \
+            "$DOCKERHUB_IMAGE:$TAG"
+          docker buildx imagetools inspect "$GHCR_IMAGE:$TAG"
