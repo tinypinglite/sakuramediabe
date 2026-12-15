@@ -15,6 +15,7 @@ from src.plugins.provider_protocol import DownloadSourceKind
 
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
 MAX_HTTP_REDIRECTS = 5
+BT_SOURCE_KINDS: frozenset[DownloadSourceKind] = frozenset({"magnet", "torrent"})
 
 _ED2K_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HTTP_SCHEMES = {"http", "https"}
@@ -28,6 +29,7 @@ class ResolvedDownloadSource:
     resource_key: str
     info_hash: str | None
     display_name: str | None
+    torrent_bytes: bytes | None = None
 
 
 def _invalid_source(message: str) -> ApiError:
@@ -83,60 +85,38 @@ def resolve_torrent_upload(payload: bytes) -> tuple[str, str | None]:
     return _torrent_info(payload)
 
 
-def resolve_resource(source_uri: str) -> tuple[str, str | None]:
-    """解析索引器给出的磁力/种子 URL，返回 info hash 与可用的种子名称。"""
-    source_uri = source_uri.strip()
-    if source_uri.lower().startswith("magnet:"):
-        return resolve_magnet(source_uri)
-    try:
-        with httpx.Client(
-            timeout=120.0, follow_redirects=False, trust_env=False
-        ) as client:
-            for _ in range(MAX_HTTP_REDIRECTS + 1):
-                parsed = urlsplit(source_uri)
-                if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.netloc:
-                    raise _invalid_source("种子链接不受支持")
-                with client.stream("GET", source_uri) as response:
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise _invalid_source("种子链接重定向地址无效")
-                        source_uri = urljoin(source_uri, location)
-                        if source_uri.lower().startswith("magnet:"):
-                            return resolve_magnet(source_uri)
-                        continue
-                    if response.status_code == 404:
-                        raise ApiError(
-                            404, "download_source_not_found", "种子文件不存在"
-                        )
-                    if response.status_code >= 500:
-                        raise ApiError(
-                            503, "download_source_unavailable", "种子文件服务暂不可用"
-                        )
-                    if not 200 <= response.status_code < 300:
-                        raise _invalid_source("种子文件获取失败")
-                    payload = bytearray()
-                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                        if len(payload) + len(chunk) > MAX_TORRENT_BYTES:
-                            raise ApiError(
-                                422,
-                                "download_torrent_too_large",
-                                "种子文件超过大小限制",
-                            )
-                        payload.extend(chunk)
-                    return _torrent_info(bytes(payload))
-        raise _invalid_source("种子链接重定向次数过多")
-    except httpx.HTTPError as exc:
-        raise ApiError(
-            503, "download_source_unavailable", "种子文件获取失败"
-        ) from exc
+def _resolve_magnet_source(source_uri: str) -> ResolvedDownloadSource:
+    info_hash, name = resolve_magnet(source_uri)
+    return ResolvedDownloadSource(
+        kind="magnet",
+        source_uri=source_uri,
+        resource_key=f"bt:{info_hash}",
+        info_hash=info_hash,
+        display_name=name,
+    )
 
 
-def resolve_resource_hash(source_uri: str) -> str:
-    return resolve_resource(source_uri)[0]
+def infer_candidate_source_kind(source_uri: str) -> DownloadSourceKind | None:
+    """纯本地静态识别候选链接协议，不发起网络请求。
+
+    Torznab 语境下 http/https 链接指向种子下载或代理重定向地址，按 torrent 预期处理，
+    不当作 HTTP 视频直链。
+    """
+    text = (source_uri or "").strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower.startswith("magnet:"):
+        return "magnet"
+    if lower.startswith("ed2k://"):
+        return "ed2k"
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() in _HTTP_SCHEMES and parsed.netloc:
+        return "torrent"
+    return None
 
 
-def _resolve_ed2k(source_uri: str) -> ResolvedDownloadSource:
+def _parse_ed2k_parts(source_uri: str) -> tuple[str, int, str]:
     parts = source_uri.split("|")
     if (
         len(parts) < 6
@@ -157,13 +137,98 @@ def _resolve_ed2k(source_uri: str) -> ResolvedDownloadSource:
     info_hash = parts[4].strip().lower()
     if _ED2K_HASH_RE.fullmatch(info_hash) is None:
         raise _invalid_source("eD2k 链接缺少有效的 MD4 hash")
+    return info_hash, size, unquote(name)
+
+
+def extract_ed2k_size_bytes(source_uri: str) -> int | None:
+    """从合法 eD2k 文件链接中提取文件字节数，格式无效时返回 None。"""
+    text = (source_uri or "").strip()
+    if not text.lower().startswith("ed2k://"):
+        return None
+    try:
+        _, size, _ = _parse_ed2k_parts(text)
+    except ApiError:
+        return None
+    return size
+
+
+def _resolve_ed2k(source_uri: str) -> ResolvedDownloadSource:
+    info_hash, size, display_name = _parse_ed2k_parts(source_uri)
     return ResolvedDownloadSource(
         kind="ed2k",
         source_uri=source_uri,
         resource_key=f"ed2k:{info_hash}:{size}",
         info_hash=None,
-        display_name=unquote(name),
+        display_name=display_name,
     )
+
+
+def resolve_candidate_download_source(source_uri: str) -> ResolvedDownloadSource:
+    """解析索引器候选链接（magnet / eD2k / HTTP 种子与重定向）为宿主统一来源标识。"""
+    text = (source_uri or "").strip()
+    if not text:
+        raise _invalid_source("下载链接不能为空")
+    lower = text.lower()
+    if lower.startswith("magnet:"):
+        return _resolve_magnet_source(text)
+    if lower.startswith("ed2k://"):
+        return _resolve_ed2k(text)
+
+    current_uri = text
+    try:
+        with httpx.Client(
+            timeout=120.0, follow_redirects=False, trust_env=False
+        ) as client:
+            for _ in range(MAX_HTTP_REDIRECTS + 1):
+                parsed = urlsplit(current_uri)
+                if parsed.scheme.lower() not in _HTTP_SCHEMES or not parsed.netloc:
+                    raise _invalid_source("种子链接不受支持")
+                with client.stream("GET", current_uri) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise _invalid_source("种子链接重定向地址无效")
+                        current_uri = urljoin(current_uri, location).strip()
+                        lower_target = current_uri.lower()
+                        if lower_target.startswith("magnet:"):
+                            return _resolve_magnet_source(current_uri)
+                        if lower_target.startswith("ed2k://"):
+                            return _resolve_ed2k(current_uri)
+                        continue
+                    if response.status_code == 404:
+                        raise ApiError(
+                            404, "download_source_not_found", "种子文件不存在"
+                        )
+                    if response.status_code >= 500:
+                        raise ApiError(
+                            503, "download_source_unavailable", "种子文件服务暂不可用"
+                        )
+                    if not 200 <= response.status_code < 300:
+                        raise _invalid_source("种子文件获取失败")
+                    payload = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        if len(payload) + len(chunk) > MAX_TORRENT_BYTES:
+                            raise ApiError(
+                                422,
+                                "download_torrent_too_large",
+                                "种子文件超过大小限制",
+                            )
+                        payload.extend(chunk)
+                    torrent_bytes = bytes(payload)
+                    info_hash, name = _torrent_info(torrent_bytes)
+                    return ResolvedDownloadSource(
+                        kind="torrent",
+                        source_uri=current_uri,
+                        resource_key=f"bt:{info_hash}",
+                        info_hash=info_hash,
+                        display_name=name,
+                        torrent_bytes=torrent_bytes,
+                    )
+        raise _invalid_source("种子链接重定向次数过多")
+    except httpx.HTTPError as exc:
+        raise ApiError(
+            503, "download_source_unavailable", "种子文件获取失败"
+        ) from exc
 
 
 def _resolve_http(source_uri: str) -> ResolvedDownloadSource:
@@ -217,6 +282,7 @@ def resolve_manual_download_source(
             resource_key=f"bt:{info_hash}",
             info_hash=info_hash,
             display_name=torrent_name,
+            torrent_bytes=torrent_bytes,
         )
 
     if not text:
@@ -226,14 +292,7 @@ def resolve_manual_download_source(
     if lower.startswith("magnet:"):
         if source_kind not in {None, "magnet"}:
             raise _invalid_source("来源类型与磁力链接不匹配")
-        info_hash, name = resolve_magnet(text)
-        return ResolvedDownloadSource(
-            kind="magnet",
-            source_uri=text,
-            resource_key=f"bt:{info_hash}",
-            info_hash=info_hash,
-            display_name=name,
-        )
+        return _resolve_magnet_source(text)
     if lower.startswith("ed2k://"):
         if source_kind not in {None, "ed2k"}:
             raise _invalid_source("来源类型与 eD2k 链接不匹配")
@@ -244,6 +303,35 @@ def resolve_manual_download_source(
         return _resolve_http(text)
 
     raise _invalid_source("仅支持 magnet、eD2k、HTTP 直链或种子文件")
+
+
+def resolve_submission_resource_identity(
+    *,
+    resource_key: str | None,
+    info_hash: str | None,
+) -> tuple[str, str | None] | None:
+    """从提交记录字段解析规范化的 (resource_key, bt_info_hash)；无法识别返回 None。"""
+    raw_key = (resource_key or "").strip()
+    raw_hash = (info_hash or "").strip()
+    canonical_hash: str | None = None
+    if raw_hash:
+        try:
+            canonical_hash = canonical_info_hash(raw_hash)
+        except ApiError:
+            canonical_hash = None
+    if raw_key:
+        if raw_key.lower().startswith("bt:"):
+            if canonical_hash is None:
+                try:
+                    canonical_hash = canonical_info_hash(raw_key[3:])
+                except ApiError:
+                    canonical_hash = None
+            if canonical_hash is not None:
+                return f"bt:{canonical_hash}", canonical_hash
+        return raw_key, canonical_hash
+    if canonical_hash is not None:
+        return f"bt:{canonical_hash}", canonical_hash
+    return None
 
 
 def resource_suffix(resource_key: str) -> str:

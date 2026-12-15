@@ -164,7 +164,10 @@ DownloadSubmissionRecord.add_index(
 
 
 class DownloadResourceBlacklist(TimestampedMixin, BaseModel):
-    info_hash = peewee.CharField(max_length=40, unique=True)
+    # 协议无关唯一标识（bt:<40hex> / ed2k:<md4>:<size> / http:<sha256>）。
+    resource_key = peewee.CharField(max_length=255, unique=True)
+    # 仅 BT 资源保留 40 位 info_hash 以兼容存量查询；非 BT 资源为空。
+    info_hash = peewee.CharField(max_length=40, null=True, index=True)
 
     class Meta:
         table_name = "download_resource_blacklist"

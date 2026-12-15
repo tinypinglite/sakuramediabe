@@ -109,11 +109,6 @@ def _patch_provider(monkeypatch, provider: FakeDownloadProvider, supported_kinds
         "supported_source_kinds",
         lambda _provider_key: supported_kinds,
     )
-    monkeypatch.setattr(
-        resource_library_service.MEDIA_PROVIDER_REGISTRY,
-        "supported_source_kinds",
-        lambda _provider_key: supported_kinds,
-    )
 
 
 def test_list_download_resources_dedup_protocols_filters_and_availability(
@@ -252,7 +247,7 @@ def test_list_download_resources_dedup_protocols_filters_and_availability(
     )
 
     # 5) 已拉黑资源（默认隐藏）
-    DownloadResourceBlacklist.create(info_hash=HASH_D)
+    DownloadResourceBlacklist.create(resource_key=f"bt:{HASH_D}", info_hash=HASH_D)
     DownloadSubmissionRecord.create(
         client_id=client_a.id,
         movie_number="ABC-004",
@@ -828,3 +823,77 @@ def test_download_client_quota_exhausted_until_serializes_with_utc_z_and_batch_r
         headers=auth_headers,
     )
     assert bad_batch.status_code == 422
+
+
+def test_ed2k_blacklist_hides_resource_and_blocks_redownload(
+    client, auth_headers, make_library, monkeypatch
+):
+    download_client = _create_client(make_library, "115-ed2k-bl")
+    provider = FakeDownloadProvider()
+    _patch_provider(monkeypatch, provider, {"magnet", "torrent", "ed2k", "http"})
+    ed2k_key = "ed2k:0123456789abcdef0123456789abcdef:4096"
+    ed2k_uri = "ed2k://|file|ABC-999.mp4|4096|0123456789abcdef0123456789abcdef|/"
+    record = DownloadSubmissionRecord.create(
+        client_id=download_client.id,
+        movie_number="ABC-999",
+        indexer_name="ltxlib",
+        title="ABC-999-LTX",
+        source_uri=ed2k_uri,
+        info_hash="",
+        source_kind="ed2k",
+        resource_key=ed2k_key,
+        state="submitted",
+    )
+    DownloadResourceBlacklist.create(resource_key=ed2k_key, info_hash=None)
+
+    hidden = client.get("/download-resources", headers=auth_headers)
+    assert hidden.status_code == 200
+    assert hidden.json()["items"] == []
+
+    shown = client.get(
+        "/download-resources",
+        params={"include_blacklisted": True},
+        headers=auth_headers,
+    )
+    assert shown.status_code == 200
+    assert shown.json()["items"][0]["is_blacklisted"] is True
+
+    blocked = client.post(
+        f"/download-resources/{record.id}/redownload",
+        json={"client_id": download_client.id},
+        headers=auth_headers,
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "download_source_blacklisted"
+
+    # 历史非 BT 记录缺少 resource_key 时，也必须在删除旧终态任务前就被黑名单拦截。
+    legacy_task = DownloadTask.create(
+        client=download_client,
+        movie="ABC-999",
+        name="ABC-999-LEGACY",
+        remote_id="legacy-remote-ed2k",
+        state="failed",
+        progress=0,
+        import_status="failed",
+    )
+    legacy_record = DownloadSubmissionRecord.create(
+        client_id=download_client.id,
+        task_id=legacy_task.id,
+        movie_number="ABC-999",
+        indexer_name="manual",
+        title="ABC-999-LEGACY",
+        source_uri=ed2k_uri,
+        info_hash="",
+        source_kind="ed2k",
+        resource_key=None,
+        state="submitted",
+    )
+    legacy_blocked = client.post(
+        f"/download-resources/{legacy_record.id}/redownload",
+        json={"client_id": download_client.id},
+        headers=auth_headers,
+    )
+    assert legacy_blocked.status_code == 422
+    assert legacy_blocked.json()["error"]["code"] == "download_source_blacklisted"
+    assert DownloadTask.get_or_none(DownloadTask.id == legacy_task.id) is not None
+    assert provider.deleted_tasks == []

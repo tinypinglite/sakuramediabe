@@ -10,6 +10,7 @@ from src.model import (
     IndexerDownloadClient,
     MediaLibrary,
 )
+from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.service.transfers.downloads import search_service
 from src.service.transfers.downloads.search_service import (
     TorznabClient,
@@ -156,3 +157,112 @@ def test_torznab_client_default_uses_configured_timeout(monkeypatch):
 
     with TorznabClient()._request_client() as http_client:
         assert http_client.timeout.read == 75.0
+
+
+def test_torznab_search_routes_by_capability_falls_back_ed2k_size_and_ignores_non_uri_guid(
+    test_db, monkeypatch
+):
+    bt_library = MediaLibrary.create(
+        name="bt-lib", provider_key="local", provider_config={}
+    )
+    cloud_library = MediaLibrary.create(
+        name="cloud-lib", provider_key="cloud115", provider_config={}
+    )
+    qb_client = DownloadClient.create(
+        name="qB", library=bt_library, provider_config={}
+    )
+    cloud_client = DownloadClient.create(
+        name="115", library=cloud_library, provider_config={}
+    )
+    mixed_indexer = Indexer.create(
+        name="mixed-indexer", url="http://mixed-indexer/api", kind="bt"
+    )
+    bt_only_indexer = Indexer.create(
+        name="bt-only-indexer", url="http://bt-only-indexer/api", kind="bt"
+    )
+    IndexerDownloadClient.create(indexer=mixed_indexer, download_client=qb_client)
+    IndexerDownloadClient.create(indexer=mixed_indexer, download_client=cloud_client)
+    IndexerDownloadClient.create(indexer=bt_only_indexer, download_client=qb_client)
+
+    monkeypatch.setattr(
+        MEDIA_PROVIDER_REGISTRY,
+        "supported_source_kinds",
+        lambda provider_key: (
+            frozenset({"magnet", "torrent", "ed2k", "http"})
+            if provider_key == "cloud115"
+            else frozenset({"magnet", "torrent"})
+        ),
+    )
+
+    ed2k_size = 5 * 1024**3
+    ed2k_uri = (
+        f"ed2k://|file|SSNI-001.mp4|{ed2k_size}|0123456789abcdef0123456789abcdef|/"
+    )
+    mixed_xml = f"""
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>SSNI-001-LTX</title>
+          <guid isPermaLink="false">{ed2k_uri}</guid>
+          <link>{ed2k_uri}</link>
+          <size>0</size>
+          <torznab:attr name="seeders" value="0" />
+        </item>
+        <item>
+          <title>SSNI-001 Magnet</title>
+          <guid isPermaLink="false">ltxlib:SSNI-001</guid>
+          <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" />
+          <size>2048</size>
+          <torznab:attr name="seeders" value="8" />
+        </item>
+      </channel>
+    </rss>
+    """
+    bt_only_xml = f"""
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>SSNI-001-ED2K-ONLY</title>
+          <link>{ed2k_uri}</link>
+          <size>0</size>
+          <torznab:attr name="seeders" value="0" />
+        </item>
+      </channel>
+    </rss>
+    """
+
+    class _RoutingHttpClient:
+        def get(self, url, *, params):
+            body = mixed_xml if "mixed-indexer" in url else bt_only_xml
+            return httpx.Response(
+                200, text=body, request=httpx.Request("GET", url, params=params)
+            )
+
+    candidates = search_service.search_candidates(
+        movie_number="SSNI-001",
+        torznab_client=TorznabClient(client=_RoutingHttpClient()),
+    )
+    by_title = {item.title: item for item in candidates}
+
+    ed2k_mixed = by_title["SSNI-001-LTX"]
+    assert ed2k_mixed.source_kind == "ed2k"
+    assert ed2k_mixed.has_compatible_client is True
+    assert ed2k_mixed.resolved_client_id == cloud_client.id
+    assert [c.id for c in ed2k_mixed.download_clients] == [cloud_client.id]
+    assert ed2k_mixed.size_bytes == ed2k_size
+
+    magnet_mixed = by_title["SSNI-001 Magnet"]
+    assert magnet_mixed.source_uri.startswith("magnet:")
+    assert magnet_mixed.source_kind == "magnet"
+    assert magnet_mixed.has_compatible_client is True
+    assert magnet_mixed.resolved_client_id == qb_client.id
+    assert [c.id for c in magnet_mixed.download_clients] == [
+        qb_client.id,
+        cloud_client.id,
+    ]
+
+    ed2k_bt_only = by_title["SSNI-001-ED2K-ONLY"]
+    assert ed2k_bt_only.source_kind == "ed2k"
+    assert ed2k_bt_only.has_compatible_client is False
+    assert ed2k_bt_only.resolved_client_id == qb_client.id
+    assert [c.id for c in ed2k_bt_only.download_clients] == [qb_client.id]

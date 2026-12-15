@@ -28,6 +28,8 @@ def _candidate(
     *,
     title: str,
     source_uri: str,
+    source_kind: str | None = None,
+    has_compatible_client: bool = True,
     client_ids: tuple[int, ...] = (1,),
     size_bytes: int = MIN_SIZE_BYTES,
     release_title: str | None = None,
@@ -35,6 +37,8 @@ def _candidate(
 ):
     return SimpleNamespace(
         source_uri=source_uri,
+        source_kind=source_kind,
+        has_compatible_client=has_compatible_client,
         resolved_client_id=client_ids[0],
         download_clients=[
             SimpleNamespace(id=client_id, name=f"client-{client_id}")
@@ -88,7 +92,7 @@ def _run_for_movie(
 def test_auto_download_records_submit_failure_once(test_db):
     submit = Mock(side_effect=ApiError(500, "provider_submit_failed", "submit exploded"))
     _, summary = _run_for_movie(
-        candidates=[_candidate(title="submit", source_uri="provider://submit")],
+        candidates=[_candidate(title="submit", source_uri="magnet:?xt=submit")],
         submit_fn=submit,
     )
 
@@ -348,7 +352,7 @@ def test_auto_download_skips_submission_when_media_arrives_during_search(test_db
             file_size_bytes=100,
         )
         return _search_result(
-            [_candidate(title="MEDIA-001", source_uri="provider://candidate")]
+            [_candidate(title="MEDIA-001", source_uri="magnet:?xt=candidate")]
         )
 
     summary = auto_download_service.run(
@@ -524,3 +528,41 @@ def test_auto_download_blacklisted_candidate_not_misclassified_as_quota_exhauste
     stored = Movie.get_by_id(movie.id)
     assert stored.subscription_search_error_code == "no_candidate_found"
     assert stored.subscription_search_attempt_count == 1
+
+
+def test_auto_download_skips_incompatible_ed2k_before_submission_and_submits_compatible_ed2k(
+    test_db,
+):
+    ed2k_uri = (
+        f"ed2k://|file|LTX-001.mp4|{MIN_SIZE_BYTES}|0123456789abcdef0123456789abcdef|/"
+    )
+    submit = Mock(return_value=SimpleNamespace(created=True))
+    _, summary = _run_for_movie(
+        candidates=[
+            _candidate(
+                title="LTX-001 incompatible",
+                source_uri=ed2k_uri,
+                source_kind="ed2k",
+                has_compatible_client=False,
+                size_bytes=MIN_SIZE_BYTES * 4,
+            ),
+            _candidate(
+                title="LTX-001 compatible",
+                source_uri=ed2k_uri,
+                source_kind="ed2k",
+                has_compatible_client=True,
+                client_ids=(2,),
+                size_bytes=MIN_SIZE_BYTES * 2,
+            ),
+        ],
+        submit_fn=submit,
+    )
+
+    assert summary["submitted_movies"] == 1
+    assert summary["policy_rejection_counts"] == {
+        "download_client_unsupported_source": 1
+    }
+    assert submit.call_count == 1
+    submitted_payload = submit.call_args.args[0]
+    assert submitted_payload.client_id == 2
+    assert submitted_payload.candidate.title == "LTX-001 compatible"

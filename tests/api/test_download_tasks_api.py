@@ -107,17 +107,25 @@ def test_download_tasks_state_filters_and_movie_cover(client, auth_headers, make
     assert item["movie_thin_cover"]["origin"] == "/files/images/thin-cover.jpg"
 
 
-def test_download_tasks_exposes_blacklistable_for_failed_bt_tasks(
+def test_download_tasks_exposes_blacklistable_for_failed_and_skipped_resources(
     client, auth_headers, make_library
 ):
     download_client = _create_client(make_library)
     rows = (
-        ("bt-failed", "failed", "magnet", "a" * 40),
-        ("http-failed", "failed", "http", ""),
-        ("bt-skipped", "skipped", "magnet", "b" * 40),
-        ("bt-pending", "pending", "magnet", "c" * 40),
+        ("bt-failed", "failed", "magnet", "a" * 40, f"bt:{'a' * 40}"),
+        (
+            "ed2k-failed",
+            "failed",
+            "ed2k",
+            "",
+            "ed2k:0123456789abcdef0123456789abcdef:4096",
+        ),
+        ("http-failed", "failed", "http", "", "http:abc123"),
+        ("no-key-failed", "failed", "http", "", None),
+        ("bt-skipped", "skipped", "magnet", "b" * 40, f"bt:{'b' * 40}"),
+        ("bt-pending", "pending", "magnet", "c" * 40, f"bt:{'c' * 40}"),
     )
-    for remote_id, import_status, source_kind, info_hash in rows:
+    for remote_id, import_status, source_kind, info_hash, resource_key in rows:
         task = _create_task(
             download_client,
             movie="TEST-001",
@@ -135,13 +143,13 @@ def test_download_tasks_exposes_blacklistable_for_failed_bt_tasks(
             source_uri=(
                 f"magnet:?xt=urn:btih:{info_hash}"
                 if info_hash
+                else "ed2k://|file|a.mp4|4096|0123456789abcdef0123456789abcdef|/"
+                if source_kind == "ed2k"
                 else "https://cdn.example/movie.mp4"
             ),
             info_hash=info_hash,
             source_kind=source_kind,
-            resource_key=(
-                f"bt:{info_hash}" if source_kind in {"magnet", "torrent"} else "http:abc123"
-            ),
+            resource_key=resource_key,
         )
 
     response = client.get(
@@ -153,7 +161,9 @@ def test_download_tasks_exposes_blacklistable_for_failed_bt_tasks(
         item["remote_id"]: item["blacklistable"] for item in response.json()["items"]
     } == {
         "bt-failed": True,
-        "http-failed": False,
+        "ed2k-failed": True,
+        "http-failed": True,
+        "no-key-failed": False,
         "bt-skipped": True,
         "bt-pending": False,
     }

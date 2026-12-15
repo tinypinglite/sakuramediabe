@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from peewee import fn
+
 from src.common.errors import ApiError
 from src.common.media_import_status import (
     IMPORT_STATUS_FAILED,
@@ -37,7 +39,10 @@ from src.service.transfers.downloads.common import (
     require_task,
     resolve_task_sort,
 )
-from src.service.transfers.downloads.source_resolver import canonical_info_hash
+from src.service.transfers.downloads.source_resolver import (
+    canonical_info_hash,
+    resolve_submission_resource_identity,
+)
 from src.service.transfers.imports import task_service as import_task_service
 
 DEFAULT_IMPORTABLE_STATUSES = {
@@ -60,19 +65,36 @@ def list_blacklist_items(
         )
         .paginate(query.page, query.page_size)
     )
-    hashes = [row.info_hash for row in rows]
+    keys = [row.resource_key for row in rows]
+    hashes = [row.info_hash for row in rows if row.info_hash]
     latest_submissions: dict[str, DownloadSubmissionRecord] = {}
-    if hashes:
+    if keys:
         for record in (
             DownloadSubmissionRecord.select()
-            .where(DownloadSubmissionRecord.info_hash.in_(hashes))
+            .where(DownloadSubmissionRecord.resource_key.in_(keys))
             .order_by(DownloadSubmissionRecord.id.desc())
         ):
-            latest_submissions.setdefault(record.info_hash, record)
+            if record.resource_key:
+                latest_submissions.setdefault(record.resource_key, record)
+    missing_hashes = [
+        info_hash.lower()
+        for info_hash in hashes
+        if f"bt:{info_hash.lower()}" not in latest_submissions
+    ]
+    if missing_hashes:
+        for record in (
+            DownloadSubmissionRecord.select()
+            .where(fn.LOWER(DownloadSubmissionRecord.info_hash).in_(missing_hashes))
+            .order_by(DownloadSubmissionRecord.id.desc())
+        ):
+            if record.info_hash:
+                latest_submissions.setdefault(
+                    f"bt:{record.info_hash.lower()}", record
+                )
 
     items: list[DownloadResourceBlacklistItemResource] = []
     for row in rows:
-        record = latest_submissions.get(row.info_hash)
+        record = latest_submissions.get(row.resource_key)
         latest_submission = (
             DownloadResourceBlacklistSubmissionResource(
                 movie_number=record.movie_number,
@@ -87,6 +109,7 @@ def list_blacklist_items(
         )
         items.append(
             DownloadResourceBlacklistItemResource(
+                resource_key=row.resource_key,
                 info_hash=row.info_hash,
                 blacklisted_at=row.created_at,
                 latest_submission=latest_submission,
@@ -119,24 +142,26 @@ def _load_blacklistable_task_ids(tasks) -> set[int]:
     ]
     if not task_ids:
         return set()
-    latest_sources: dict[int, tuple[str, str]] = {}
+    latest_records: dict[int, DownloadSubmissionRecord] = {}
     for record in (
         DownloadSubmissionRecord.select(
             DownloadSubmissionRecord.task_id,
-            DownloadSubmissionRecord.source_kind,
+            DownloadSubmissionRecord.resource_key,
             DownloadSubmissionRecord.info_hash,
         )
         .where(DownloadSubmissionRecord.task_id.in_(task_ids))
         .order_by(DownloadSubmissionRecord.id.desc())
     ):
         if record.task_id is not None:
-            latest_sources.setdefault(
-                record.task_id, (record.source_kind, record.info_hash)
-            )
+            latest_records.setdefault(record.task_id, record)
     return {
         task_id
-        for task_id, (source_kind, info_hash) in latest_sources.items()
-        if source_kind in {"magnet", "torrent"} and info_hash.strip()
+        for task_id, record in latest_records.items()
+        if resolve_submission_resource_identity(
+            resource_key=record.resource_key,
+            info_hash=record.info_hash,
+        )
+        is not None
     }
 
 
@@ -181,7 +206,7 @@ def delete_task(task_id: int, *, delete_files: bool) -> dict:
             "Cannot delete a download task while importing media",
             {"task_id": task.id},
         )
-    info_hash = None
+    blacklist_identity: tuple[str, str | None] | None = None
     if task.import_status in {IMPORT_STATUS_FAILED, IMPORT_STATUS_SKIPPED}:
         record = (
             DownloadSubmissionRecord.select()
@@ -189,10 +214,16 @@ def delete_task(task_id: int, *, delete_files: bool) -> dict:
             .order_by(DownloadSubmissionRecord.id.desc())
             .first()
         )
-        if record is None or record.source_kind in {"magnet", "torrent"}:
-            candidate = ((record.info_hash if record else "") or task.remote_id).strip()
+        if record is not None:
+            blacklist_identity = resolve_submission_resource_identity(
+                resource_key=record.resource_key,
+                info_hash=record.info_hash,
+            )
+        else:
+            candidate = (task.remote_id or "").strip()
             if candidate:
                 info_hash = canonical_info_hash(candidate)
+                blacklist_identity = (f"bt:{info_hash}", info_hash)
     try:
         download_provider(task.client).delete_task(
             remote_id=task.remote_id, delete_files=delete_files
@@ -207,9 +238,11 @@ def delete_task(task_id: int, *, delete_files: bool) -> dict:
         "remote_id": task.remote_id,
     }
     with get_database().atomic():
-        if info_hash is not None:
+        if blacklist_identity is not None:
+            resource_key, info_hash = blacklist_identity
             DownloadResourceBlacklist.insert(
-                info_hash=info_hash
+                resource_key=resource_key,
+                info_hash=info_hash,
             ).on_conflict_ignore().execute()
         task.delete_instance()
     return removed

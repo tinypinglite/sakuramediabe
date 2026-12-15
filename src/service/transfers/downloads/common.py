@@ -10,13 +10,16 @@ from src.common.errors import ApiError
 from src.common.runtime_time import to_db_utc_naive, utc_now_for_db
 from src.model import (
     DownloadClient,
+    DownloadResourceBlacklist,
     DownloadTask,
     Indexer,
     IndexerDownloadClient,
+    MediaLibrary,
 )
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     DownloadClientHandle,
+    DownloadSourceKind,
     ProviderOperationError,
     ProviderUnavailableError,
     RemoteDownloadTask,
@@ -100,8 +103,11 @@ def list_indexer_clients(indexer: Indexer) -> list[DownloadClient]:
     return [
         link.download_client
         for link in (
-            IndexerDownloadClient.select(IndexerDownloadClient, DownloadClient)
+            IndexerDownloadClient.select(
+                IndexerDownloadClient, DownloadClient, MediaLibrary
+            )
             .join(DownloadClient)
+            .join(MediaLibrary)
             .where(IndexerDownloadClient.indexer == indexer.id)
             .order_by(IndexerDownloadClient.id.asc())
         )
@@ -116,6 +122,50 @@ def resolve_preferred_client(clients: Sequence[DownloadClient]) -> DownloadClien
             "Indexer has no bound download clients",
         )
     return clients[0]
+
+
+def resolve_compatible_clients(
+    clients: Sequence[DownloadClient],
+    source_kind: DownloadSourceKind | None,
+) -> tuple[bool, DownloadClient, list[DownloadClient]]:
+    """按下载器声明的协议能力筛选兼容客户端；无兼容项时回退首选客户端以便展示原因。"""
+    if source_kind is not None:
+        compatible = [
+            client
+            for client in clients
+            if source_kind
+            in MEDIA_PROVIDER_REGISTRY.supported_source_kinds(
+                client.library.provider_key
+            )
+        ]
+        if compatible:
+            return True, compatible[0], compatible
+    return False, resolve_preferred_client(clients), list(clients)
+
+
+def ensure_client_supports_source_kind(
+    client: DownloadClient,
+    source_kind: DownloadSourceKind,
+) -> None:
+    if source_kind not in MEDIA_PROVIDER_REGISTRY.supported_source_kinds(
+        client.library.provider_key
+    ):
+        raise ApiError(
+            422,
+            "download_source_unsupported",
+            "当前下载器不支持该来源类型",
+            {"source_kind": source_kind},
+        )
+
+
+def ensure_source_not_blacklisted(resource_key: str | None) -> None:
+    if (
+        resource_key
+        and DownloadResourceBlacklist.select()
+        .where(DownloadResourceBlacklist.resource_key == resource_key)
+        .exists()
+    ):
+        raise ApiError(422, "download_source_blacklisted", "该资源已被拉黑")
 
 
 def require_indexer(indexer_name: str) -> Indexer:

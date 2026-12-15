@@ -1081,3 +1081,53 @@ def test_download_client_quota_cooldown_migration_is_idempotent(clean_db):
     assert {"quota_exhausted_until", "quota_exhausted_reason"} <= _column_names(
         clean_db, "download_client"
     )
+
+
+def test_download_blacklist_resource_key_migration_backfills_and_is_idempotent(clean_db):
+    from src.model import DownloadResourceBlacklist
+
+    clean_db.bind(TEST_MODELS, bind_refs=False, bind_backrefs=False)
+    clean_db.create_tables(TEST_MODELS)
+    # 还原成旧结构：无 resource_key、info_hash 非空且唯一。
+    clean_db.execute_sql(
+        "DROP INDEX IF EXISTS downloadresourceblacklist_resource_key"
+    )
+    clean_db.execute_sql(
+        "ALTER TABLE download_resource_blacklist DROP COLUMN IF EXISTS resource_key"
+    )
+    clean_db.execute_sql(
+        "DROP INDEX IF EXISTS downloadresourceblacklist_info_hash"
+    )
+    clean_db.execute_sql(
+        "CREATE UNIQUE INDEX downloadresourceblacklist_info_hash "
+        "ON download_resource_blacklist (info_hash)"
+    )
+    clean_db.execute_sql(
+        "ALTER TABLE download_resource_blacklist ALTER COLUMN info_hash SET NOT NULL"
+    )
+    bt_hash = "A" * 40
+    for raw_hash in (bt_hash, bt_hash.lower(), ""):
+        clean_db.execute_sql(
+            "INSERT INTO download_resource_blacklist (created_at, updated_at, info_hash) "
+            "VALUES (NOW(), NOW(), %s)",
+            (raw_hash,),
+        )
+
+    migration = _load_migration_module(
+        "20261215_01_add_download_blacklist_resource_key"
+    )
+    migration.migrate(clean_db)
+    migration.migrate(clean_db)
+
+    assert DownloadResourceBlacklist.select().count() == 1
+    bt_row = DownloadResourceBlacklist.get(
+        DownloadResourceBlacklist.resource_key == f"bt:{bt_hash.lower()}"
+    )
+    assert bt_row.info_hash == bt_hash.lower()
+
+    # 迁移后允许写入多条 info_hash=NULL 的非 BT 黑名单记录。
+    DownloadResourceBlacklist.create(
+        resource_key="ed2k:0123456789abcdef0123456789abcdef:1024", info_hash=None
+    )
+    DownloadResourceBlacklist.create(resource_key="http:deadbeef", info_hash=None)
+    assert DownloadResourceBlacklist.select().count() == 3

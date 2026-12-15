@@ -5,6 +5,7 @@ from pydantic import Field, computed_field, field_serializer
 
 from src.common.media_import_status import describe_import_status
 from src.common.runtime_time import utc_now_for_db
+from src.plugins.provider_protocol import DownloadSourceKind
 from src.schema.catalog.actors import ImageResource
 from src.schema.common.base import SchemaModel, StrictPositiveInt
 from src.schema.common.batch import MAX_BATCH_ITEMS
@@ -127,6 +128,8 @@ class DownloadCandidateSelectionEvaluationResource(SchemaModel):
 
 class DownloadCandidateResource(SchemaModel):
     source_uri: str
+    source_kind: DownloadSourceKind | None = None
+    has_compatible_client: bool = True
     indexer_name: str
     indexer_kind: str
     resolved_client_id: int
@@ -163,7 +166,8 @@ class DownloadResourceBlacklistSubmissionResource(SchemaModel):
 
 
 class DownloadResourceBlacklistItemResource(SchemaModel):
-    info_hash: str
+    resource_key: str
+    info_hash: str | None = None
     blacklisted_at: datetime
     latest_submission: DownloadResourceBlacklistSubmissionResource | None = None
 

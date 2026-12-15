@@ -356,3 +356,29 @@ def test_list_tasks_and_submit_source_match_numbers_and_active_state(
         download_client_id=client.id,
     )
     assert reused == PluginDownloadResult(task_id=fc2_task.id, created=False)
+
+
+def test_plugin_search_candidates_skips_incompatible_candidates(
+    test_db, tmp_path, monkeypatch
+):
+    client = _client("client-a")
+    compatible = _raw_candidate(client)
+    incompatible = compatible.model_copy(
+        update={
+            "source_uri": "ed2k://|file|ABC-001.mp4|1024|0123456789abcdef0123456789abcdef|/",
+            "source_kind": "ed2k",
+            "has_compatible_client": False,
+        }
+    )
+    monkeypatch.setattr(
+        search_service,
+        "search_candidates",
+        lambda **_kwargs: [incompatible, compatible],
+    )
+    downloads = PluginContext("download_demo", {}, tmp_path).downloads
+
+    results = downloads.search_candidates(
+        movie_number="ABC-001", download_client_id=client.id
+    )
+    assert len(results) == 1
+    assert results[0].source_uri == compatible.source_uri

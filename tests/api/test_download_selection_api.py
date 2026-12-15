@@ -132,14 +132,49 @@ def test_download_resource_blacklist_is_read_only_and_joined_to_latest_submissio
         title="ABC-001 1080p",
         source_uri="magnet:?xt=abc",
         info_hash="a" * 40,
+        source_kind="magnet",
+        resource_key=f"bt:{'a' * 40}",
     )
-    DownloadResourceBlacklist.create(info_hash=record.info_hash)
+    DownloadResourceBlacklist.create(
+        resource_key=record.resource_key, info_hash=record.info_hash
+    )
+    ed2k_key = "ed2k:0123456789abcdef0123456789abcdef:2048"
+    DownloadSubmissionRecord.create(
+        client_id=9,
+        movie_number="ABC-002",
+        indexer_name="ltxlib",
+        title="ABC-002-LTX",
+        source_uri="ed2k://|file|ABC-002.mp4|2048|0123456789abcdef0123456789abcdef|/",
+        info_hash="",
+        source_kind="ed2k",
+        resource_key=ed2k_key,
+    )
+    DownloadResourceBlacklist.create(resource_key=ed2k_key, info_hash=None)
+    # 兼容老提交记录无 resource_key 且与黑名单 info_hash 大小写不同的历史数据。
+    legacy_hash = "b" * 40
+    DownloadSubmissionRecord.create(
+        client_id=9,
+        movie_number="ABC-003",
+        indexer_name="legacy",
+        title="ABC-003-LEGACY",
+        source_uri=f"magnet:?xt=urn:btih:{legacy_hash}",
+        info_hash=legacy_hash,
+        source_kind="magnet",
+        resource_key=None,
+    )
+    DownloadResourceBlacklist.create(
+        resource_key=f"bt:{legacy_hash}", info_hash=legacy_hash.upper()
+    )
 
     response = client.get("/download-resource-blacklist", headers=auth_headers)
     assert response.status_code == 200
     body = response.json()
-    assert body["total"] == 1
-    assert body["items"][0]["info_hash"] == record.info_hash
-    assert body["items"][0]["latest_submission"]["movie_number"] == "ABC-001"
-    assert body["items"][0]["latest_submission"]["task_id"] is None
+    assert body["total"] == 3
+    by_key = {item["resource_key"]: item for item in body["items"]}
+    assert by_key[record.resource_key]["info_hash"] == record.info_hash
+    assert by_key[record.resource_key]["latest_submission"]["movie_number"] == "ABC-001"
+    assert by_key[record.resource_key]["latest_submission"]["task_id"] is None
+    assert by_key[ed2k_key]["info_hash"] is None
+    assert by_key[ed2k_key]["latest_submission"]["movie_number"] == "ABC-002"
+    assert by_key[f"bt:{legacy_hash}"]["latest_submission"]["movie_number"] == "ABC-003"
     assert client.delete("/download-resource-blacklist", headers=auth_headers).status_code == 405

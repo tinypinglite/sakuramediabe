@@ -20,8 +20,25 @@ from src.schema.transfers.downloads import (
     DownloadCandidateResource,
     DownloadSelectionRejectionResource,
 )
+from src.service.transfers.downloads.source_resolver import (
+    BT_SOURCE_KINDS,
+    infer_candidate_source_kind,
+)
 
 _ASCII_TERM_PATTERN = re.compile(r"^[a-z0-9 ]+$")
+_SOURCE_KIND_DEFAULT_LABELS: dict[str, str] = {
+    "ed2k": "eD2k",
+    "magnet": "Magnet",
+    "torrent": "Torrent",
+    "http": "HTTP",
+}
+
+
+def _source_kind_label(source_kind: str) -> str:
+    return translate(
+        f"download_selection.source_kind.{source_kind}",
+        default=_SOURCE_KIND_DEFAULT_LABELS.get(source_kind, source_kind),
+    )
 
 
 def normalize_match_text(value: str | None) -> str:
@@ -108,6 +125,32 @@ def evaluate_candidate(
     now: datetime,
 ) -> CandidateEvaluation:
     reasons: list[DownloadSelectionRejectionResource] = []
+    source_kind = (
+        candidate.source_kind
+        if candidate.source_kind is not None
+        else infer_candidate_source_kind(candidate.source_uri)
+    )
+    if source_kind is None:
+        reasons.append(
+            _rejection(
+                "unsupported_download_source",
+                "download_selection.rejection.unsupported_download_source",
+                default="Download link protocol is not supported",
+                field="source_uri",
+            )
+        )
+    elif not candidate.has_compatible_client:
+        reasons.append(
+            _rejection(
+                "download_client_unsupported_source",
+                "download_selection.rejection.download_client_unsupported_source",
+                default="Bound download clients do not support {source_label} links",
+                field="source_kind",
+                actual=source_kind,
+                source_label=_source_kind_label(source_kind),
+            )
+        )
+
     indexer_kind = candidate.indexer_kind
     indexer_name = candidate.indexer_name
     if rules.indexer_kinds and indexer_kind not in {
@@ -157,7 +200,8 @@ def evaluate_candidate(
         )
 
     seeders = candidate.seeders
-    if seeders < rules.min_seeders:
+    # 仅 BT/PT 协议存在做种数概念，eD2k、HTTP 及不受支持协议不校验最低做种数。
+    if source_kind in BT_SOURCE_KINDS and seeders < rules.min_seeders:
         reasons.append(
             _rejection(
                 "seeders_below_min",

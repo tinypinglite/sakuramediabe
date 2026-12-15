@@ -88,7 +88,9 @@ def test_manual_jav_magnet_creates_task_and_preserves_dn_release_title(manual_co
 
 def test_indexer_submission_persists_clean_release_fields(manual_context, monkeypatch):
     monkeypatch.setattr(
-        request_service_module, "_resolve_client", lambda _payload: manual_context.client
+        request_service_module,
+        "_resolve_client",
+        lambda _payload, **_kw: manual_context.client,
     )
 
     request_service_module.create_request(

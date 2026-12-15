@@ -31,7 +31,6 @@ from src.model import (
     VideoItem,
 )
 from src.plugins.provider_protocol import (
-    MEDIA_PROVIDER_REGISTRY,
     DownloadSourceKind,
     ProviderOperationError,
 )
@@ -52,12 +51,15 @@ from src.service.system.activity import task_runs
 from src.service.transfers.downloads import request_service
 from src.service.transfers.downloads.common import (
     download_provider,
+    ensure_client_supports_source_kind,
+    ensure_source_not_blacklisted,
     is_client_quota_exhausted,
     quota_exhausted_error,
     require_client,
 )
 from src.service.transfers.downloads.source_resolver import (
     resolve_manual_download_source,
+    resolve_submission_resource_identity,
 )
 
 DOWNLOAD_RESOURCE_BATCH_REDOWNLOAD_TASK_KEY = "download_resource_batch_redownload"
@@ -115,12 +117,12 @@ def _normalize_info_hash(value: str | None) -> str | None:
 
 
 def _effective_resource_key(record: DownloadSubmissionRecord) -> str:
-    key = (record.resource_key or "").strip()
-    if key:
-        return key
-    info_hash = _normalize_info_hash(record.info_hash)
-    if info_hash is not None:
-        return f"bt:{info_hash}"
+    identity = resolve_submission_resource_identity(
+        resource_key=record.resource_key,
+        info_hash=record.info_hash,
+    )
+    if identity is not None:
+        return identity[0]
     return f"record:{record.id}"
 
 
@@ -528,12 +530,12 @@ def list_resources(
     normalized_search = (search or "").strip().lower()
 
     groups = _aggregate_submission_records()
-    blacklisted_hashes = {
-        value.strip().lower()
+    blacklisted_keys = {
+        value.strip()
         for (value,) in DownloadResourceBlacklist.select(
-            DownloadResourceBlacklist.info_hash
+            DownloadResourceBlacklist.resource_key
         ).tuples()
-        if value
+        if value and value.strip()
     }
     clients_by_id = _load_clients_with_libraries()
 
@@ -544,10 +546,7 @@ def list_resources(
     for group in groups:
         if not include_failed_only and not group.has_submitted:
             continue
-        is_blacklisted = (
-            group.classified.info_hash is not None
-            and group.classified.info_hash in blacklisted_hashes
-        )
+        is_blacklisted = group.resource_key in blacklisted_keys
         if not include_blacklisted and is_blacklisted:
             continue
         base_entries.append((group, is_blacklisted))
@@ -877,36 +876,24 @@ def redownload_resource(
             "invalid_download_resource_hash",
             "种子记录缺少有效的 BT hash，无法转换为磁力链接重投",
         )
-    if classified.redownload_source_kind not in MEDIA_PROVIDER_REGISTRY.supported_source_kinds(
-        client.library.provider_key
-    ):
-        raise ApiError(
-            422,
-            "download_source_unsupported",
-            "当前下载器不支持该来源类型",
-            {"source_kind": classified.redownload_source_kind},
-        )
-    if (
-        classified.info_hash is not None
-        and DownloadResourceBlacklist.select()
-        .where(DownloadResourceBlacklist.info_hash == classified.info_hash)
-        .exists()
-    ):
-        raise ApiError(422, "download_source_blacklisted", "该资源已被拉黑")
+    ensure_client_supports_source_kind(client, classified.redownload_source_kind)
+    resource_key = _effective_resource_key(record)
+    ensure_source_not_blacklisted(resource_key)
     if respect_quota_cooldown and is_client_quota_exhausted(client):
         raise quota_exhausted_error(client)
 
     movie_number = (record.movie_number or "").strip() or None
     media_kind: Literal["jav", "video"] = "jav" if movie_number else "video"
-    # 所有纯本地校验须在清理旧终态任务前完成，避免无效链接或非法番号先误删旧任务。
+    # 所有纯本地校验须在清理旧终态任务前完成，避免无效链接、黑名单或非法番号先误删旧任务。
     if media_kind == "jav":
         movie_number = request_service.resolve_manual_movie_number(movie_number)
-    resolve_manual_download_source(
+    resolved = resolve_manual_download_source(
         classified.redownload_uri,
         source_kind=classified.redownload_source_kind,
     )
+    if resolved.resource_key != resource_key:
+        ensure_source_not_blacklisted(resolved.resource_key)
 
-    resource_key = _effective_resource_key(record)
     preserved_collection_id = _cleanup_terminal_tasks_before_redownload(
         client,
         record=record,

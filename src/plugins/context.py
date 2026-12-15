@@ -780,6 +780,8 @@ class PluginDownloadService:
         clients = {client.id: client} if client is not None else {}
         candidates = []
         for candidate in raw_candidates:
+            if not candidate.has_compatible_client:
+                continue
             target_id = client.id if client is not None else candidate.resolved_client_id
             if target_id not in clients:
                 clients[target_id] = require_client(target_id)

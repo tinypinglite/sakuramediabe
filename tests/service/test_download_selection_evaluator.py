@@ -226,3 +226,59 @@ def test_indexer_priority_uses_configured_order_then_unlisted_names():
     result = evaluate_and_rank([site_c, site_a, site_b], rules, now=NOW)
 
     assert result.ranked_eligible == [site_b, site_a, site_c]
+
+
+def test_ed2k_skips_min_seeders_and_capability_gating_rejects_incompatible_sources():
+    rules = DownloadSelectionRules(min_size_bytes=2 * GIB, min_seeders=5)
+    ed2k_uri = (
+        f"ed2k://|file|ABC-001.mp4|{5 * GIB}|0123456789abcdef0123456789abcdef|/"
+    )
+
+    compatible_ed2k = _candidate("ABC-001 eD2k", size_gib=5, seeders=0).model_copy(
+        update={
+            "source_uri": ed2k_uri,
+            "source_kind": "ed2k",
+            "has_compatible_client": True,
+        }
+    )
+    incompatible_ed2k = compatible_ed2k.model_copy(
+        update={"has_compatible_client": False}
+    )
+    unsupported_scheme = _candidate("ABC-001 FTP", size_gib=5, seeders=10).model_copy(
+        update={
+            "source_uri": "ftp://example.test/ABC-001.mp4",
+            "source_kind": None,
+            "has_compatible_client": False,
+        }
+    )
+
+    ok_eval = evaluate_candidate(compatible_ed2k, rules, now=NOW)
+    assert ok_eval.eligible is True
+
+    incompat_eval = evaluate_candidate(incompatible_ed2k, rules, now=NOW)
+    assert incompat_eval.eligible is False
+    assert [reason.code for reason in incompat_eval.rejection_reasons] == [
+        "download_client_unsupported_source"
+    ]
+    assert incompat_eval.rejection_reasons[0].actual == "ed2k"
+
+    scheme_eval = evaluate_candidate(unsupported_scheme, rules, now=NOW)
+    assert scheme_eval.eligible is False
+    assert [reason.code for reason in scheme_eval.rejection_reasons] == [
+        "unsupported_download_source"
+    ]
+
+    # 不受支持协议与 HTTP 直链都不应额外叠加 seeders_below_min。
+    http_candidate = _candidate("ABC-001 HTTP", size_gib=5, seeders=0).model_copy(
+        update={
+            "source_uri": "https://cdn.example/ABC-001.mp4",
+            "source_kind": "http",
+            "has_compatible_client": True,
+        }
+    )
+    assert evaluate_candidate(http_candidate, rules, now=NOW).eligible is True
+    unsupported_zero_seeders = unsupported_scheme.model_copy(update={"seeders": 0})
+    assert [
+        reason.code
+        for reason in evaluate_candidate(unsupported_zero_seeders, rules, now=NOW).rejection_reasons
+    ] == ["unsupported_download_source"]

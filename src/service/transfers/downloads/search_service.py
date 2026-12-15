@@ -21,14 +21,18 @@ from src.common.movie_numbers import (
 )
 from src.common.runtime_time import to_db_utc_naive
 from src.config.config import settings
-from src.model import DownloadClient, Indexer, IndexerDownloadClient
+from src.model import DownloadClient, Indexer, IndexerDownloadClient, MediaLibrary
 from src.schema.transfers.downloads import (
     DownloadCandidateClientResource,
     DownloadCandidateResource,
 )
 from src.service.transfers.downloads.common import (
-    resolve_preferred_client,
+    resolve_compatible_clients,
     validate_non_empty,
+)
+from src.service.transfers.downloads.source_resolver import (
+    extract_ed2k_size_bytes,
+    infer_candidate_source_kind,
 )
 
 _FC2_QUERY_PATTERN = re.compile(r"^FC2-?(\d+)$", re.IGNORECASE)
@@ -127,22 +131,29 @@ def _parse_published_at(value) -> datetime | None:
 
 def _resolve_source_uri(*raw_links) -> str:
     magnet_url = ""
+    fallback_uri = ""
     for raw in raw_links:
         link = _coerce_text(raw)
         if not link:
             continue
-        if link.lower().startswith("magnet:"):
+        kind = infer_candidate_source_kind(link)
+        if kind == "magnet":
             magnet_url = magnet_url or link
-        else:
+        elif kind is not None:
             return link
-    return magnet_url
+        elif "://" in link and not fallback_uri:
+            fallback_uri = link
+    return magnet_url or fallback_uri
 
 
 def _load_clients_by_indexer() -> dict[int, list[DownloadClient]]:
     clients_by_indexer: dict[int, list[DownloadClient]] = {}
     for link in (
-        IndexerDownloadClient.select(IndexerDownloadClient, DownloadClient)
+        IndexerDownloadClient.select(
+            IndexerDownloadClient, DownloadClient, MediaLibrary
+        )
         .join(DownloadClient)
+        .join(MediaLibrary)
         .order_by(IndexerDownloadClient.id.asc())
     ):
         clients_by_indexer.setdefault(link.indexer_id, []).append(
@@ -165,7 +176,6 @@ def _build_candidate(
     indexer: Indexer,
     item: dict,
     *,
-    resolved_client: DownloadClient,
     download_clients: list[DownloadClient],
 ) -> DownloadCandidateResource:
     attr_map = _coerce_attr_map(item.get("torznab:attr"))
@@ -175,22 +185,33 @@ def _build_candidate(
     source_uri = _resolve_source_uri(
         attr_map.get("magneturl"), item.get("link"), item.get("guid")
     )
+    source_kind = infer_candidate_source_kind(source_uri)
+    has_compatible_client, resolved_client, exposed_clients = (
+        resolve_compatible_clients(download_clients, source_kind)
+    )
+    size_bytes = _coerce_int(item.get("size"))
+    if size_bytes <= 0 and source_kind == "ed2k":
+        ed2k_size = extract_ed2k_size_bytes(source_uri)
+        if ed2k_size is not None:
+            size_bytes = ed2k_size
     return DownloadCandidateResource(
         source_uri=source_uri,
+        source_kind=source_kind,
+        has_compatible_client=has_compatible_client,
         indexer_name=indexer.name,
         indexer_kind=indexer.kind,
         resolved_client_id=resolved_client.id,
         resolved_client_name=resolved_client.name,
         download_clients=[
             DownloadCandidateClientResource(id=client.id, name=client.name)
-            for client in download_clients
+            for client in exposed_clients
         ],
         movie_number=movie_number.strip(),
         title=full_title or title,
         release_title=title,
         description=description,
         published_at=_parse_published_at(item.get("pubDate")),
-        size_bytes=_coerce_int(item.get("size")),
+        size_bytes=size_bytes,
         seeders=_coerce_int(attr_map.get("seeders")),
     )
 
@@ -242,7 +263,6 @@ class TorznabClient:
                             indexer.name,
                         )
                     continue
-                resolved_client = resolve_preferred_client(download_clients)
                 searched_indexer_count += 1
                 try:
                     params = {"t": "search", "q": search_query, "cat": 6000}
@@ -272,7 +292,6 @@ class TorznabClient:
                             movie_number,
                             indexer,
                             item,
-                            resolved_client=resolved_client,
                             download_clients=download_clients,
                         )
                     )
