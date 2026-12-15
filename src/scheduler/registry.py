@@ -32,6 +32,7 @@ from src.service.catalog.plugin_sources import (
 )
 from src.service.catalog.subscribed_actor_movie_sync_service import (
     ActorSubscriptionSyncParams,
+    SingleActorSubscriptionSyncParams,
 )
 from src.service.discovery import (
     daily_recommendation_service,
@@ -269,6 +270,20 @@ QUEUE_TASK_REGISTRY: dict[str, JobDefinition] = {
             handler=_run_download_resource_batch_redownload,
             lane=LANE_REDOWNLOAD,
         ),
+        JobDefinition(
+            task_key=subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY,
+            log_name="actor-subscription-single-sync",
+            cli_name="sync-single-subscribed-actor-movies",
+            cli_help="同步单名订阅演员的影片列表",
+            manual_only=True,
+            params_schema=SingleActorSubscriptionSyncParams,
+            scope_key=subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY,
+            handler=lambda reporter, params: (
+                subscribed_actor_movie_sync_service.sync_single_subscribed_actor_movies(
+                    reporter=reporter, params=params
+                )
+            ),
+        ),
     )
 }
 
@@ -285,6 +300,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="执行一次订阅演员影片列表同步",
         cron_setting="actor_subscription_sync_cron",
         params_schema=ActorSubscriptionSyncParams,
+        scope_key=subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY,
         handler=lambda reporter, params: (
             subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(
                 reporter=reporter, params=params

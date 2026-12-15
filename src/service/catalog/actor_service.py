@@ -804,8 +804,8 @@ def clear_profile_image(actor_id: int) -> ActorDetailResource:
 
 def set_subscription(actor_id: int, subscribed: bool) -> None:
     actor = _require_actor(actor_id)
+    was_subscribed = bool(actor.is_subscribed)
 
-    # 演员订阅当前作为收藏标记；远端上新同步能力后续由独立来源提供。
     if subscribed:
         actor.is_subscribed = True
         if actor.subscribed_at is None:
@@ -814,6 +814,13 @@ def set_subscription(actor_id: int, subscribed: bool) -> None:
         actor.is_subscribed = False
         actor.subscribed_at = None
     actor.save(only=[Actor.is_subscribed, Actor.subscribed_at])
+
+    if subscribed and not was_subscribed:
+        from src.service.catalog.subscribed_actor_movie_sync_service import (
+            enqueue_actor_sync,
+        )
+
+        enqueue_actor_sync(actor)
 
 
 def get_actor_movie_ids(actor_id: int) -> list[int]:

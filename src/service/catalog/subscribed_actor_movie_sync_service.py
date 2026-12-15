@@ -6,11 +6,13 @@ from contextlib import nullcontext
 from typing import Any, Literal
 
 from loguru import logger
+from peewee import IntegrityError
 from pydantic import BaseModel, ConfigDict
 
 from src.common import normalize_movie_number
+from src.config.optional_services import job_disabled_reason
 from src.i18n import translate
-from src.model import Actor, MovieActor
+from src.model import Actor, BackgroundTaskRun, MovieActor
 from src.model.catalog.actors import split_actor_alias_name
 from src.model.catalog.movies import MOVIE_ACTOR_LIST_FIELD
 from src.plugins.extensions.metadata import (
@@ -18,18 +20,27 @@ from src.plugins.extensions.metadata import (
     PluginActorMovieQuery,
     PluginActorRef,
 )
+from src.schema.common.base import StrictPositiveInt
 from src.service.catalog.movie_metadata_service import CatalogImportService
-from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.helpers import find_movie_by_number
 
 ACTOR_SUBSCRIPTION_SYNC_TASK_KEY = "actor_subscription_sync"
+ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY = "actor_subscription_single_sync"
+ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY = ACTOR_SUBSCRIPTION_SYNC_TASK_KEY
 MAX_PAGES_PER_SOURCE = 500
 
 
 class ActorSubscriptionSyncParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["incremental", "full"] = "incremental"
+
+
+class SingleActorSubscriptionSyncParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor_id: StrictPositiveInt
     mode: Literal["incremental", "full"] = "incremental"
 
 
@@ -48,15 +59,55 @@ def _actor_ref(actor: Actor) -> PluginActorRef:
     )
 
 
-def _subscribed_actors() -> list[Actor]:
-    return list(
-        Actor.select(Actor.id, Actor.name, Actor.alias_name, Actor.gender)
-        .where(
-            Actor.is_subscribed == True,
-            Actor.merged_into.is_null(),
-        )
-        .order_by(Actor.id)
+def _subscribed_actors(*, actor_id: int | None = None) -> list[Actor]:
+    query = Actor.select(Actor.id, Actor.name, Actor.alias_name, Actor.gender).where(
+        Actor.is_subscribed == True,
+        Actor.merged_into.is_null(),
     )
+    if actor_id is not None:
+        query = query.where(Actor.id == actor_id)
+    return list(query.order_by(Actor.id))
+
+
+def enqueue_actor_sync(actor: Actor) -> BackgroundTaskRun | None:
+    """新订阅演员时异步入队单演员增量同步，避免新用户等到次日定时任务才有上新。"""
+    from src.service.system.activity import task_runs
+    from src.service.system.language_service import language_scope_if_needed
+
+    mutex_key = f"{ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY}:actor:{actor.id}"
+    try:
+        if job_disabled_reason(ACTOR_SUBSCRIPTION_SYNC_TASK_KEY):
+            return None
+        if not MetadataSourceService.enabled_actor_movie_sources():
+            return None
+        if task_runs.find_task_run_by_mutex_key(mutex_key) is not None:
+            return None
+        with language_scope_if_needed():
+            task_name = translate(
+                "tasks.actor_subscription_sync.single_name",
+                actor_name=actor.name,
+            )
+            return task_runs.create_task_run(
+                task_key=ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY,
+                task_name=task_name,
+                trigger_type="internal",
+                state="pending",
+                mutex_key=mutex_key,
+                scope_key=ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY,
+                params=SingleActorSubscriptionSyncParams(
+                    actor_id=actor.id,
+                    mode="incremental",
+                ).model_dump(),
+            )
+    except IntegrityError:
+        return None
+    except Exception:
+        logger.warning(
+            "Enqueue immediate actor subscription sync failed actor_id={}",
+            actor.id,
+            exc_info=True,
+        )
+        return None
 
 
 def _fetch_source_numbers(
@@ -111,23 +162,18 @@ def _emit(reporter, **payload) -> None:
         reporter.emit(**payload)
 
 
-def sync_subscribed_actor_movies(
-    reporter=None,
-    params=None,
+def _run_actor_movie_sync(
     *,
+    actors: list[Actor],
+    mode: Literal["incremental", "full"],
+    reporter=None,
     import_service: CatalogImportService | None = None,
 ) -> dict[str, Any]:
-    config = (
-        params
-        if isinstance(params, ActorSubscriptionSyncParams)
-        else ActorSubscriptionSyncParams.model_validate(params or {})
-    )
     sources = MetadataSourceService.enabled_actor_movie_sources()
-    actors = _subscribed_actors()
     stats: dict[str, Any] = {
         "status": "ok" if sources else "skipped",
         "reason": None if sources else "no_actor_movie_source",
-        "mode": config.mode,
+        "mode": mode,
         "sources": [entry[0] for entry in sources],
         "total_actors": len(actors),
         "processed_actors": 0,
@@ -145,7 +191,7 @@ def sync_subscribed_actor_movies(
         "Subscribed actor movie sync start actors={} sources={} mode={}",
         len(actors),
         stats["sources"],
-        config.mode,
+        mode,
     )
     if not sources:
         logger.info("Subscribed actor movie sync skipped: no capable source")
@@ -181,9 +227,7 @@ def sync_subscribed_actor_movies(
                 if fetch_page is None:
                     continue
                 stats["source_calls"] += 1
-                numbers, error = _fetch_source_numbers(
-                    fetch_page, actor_ref, config.mode
-                )
+                numbers, error = _fetch_source_numbers(fetch_page, actor_ref, mode)
                 if error is not None:
                     actor_source_failures += 1
                     stats["source_failures"] += 1
@@ -283,3 +327,41 @@ def sync_subscribed_actor_movies(
     )
     logger.info("Subscribed actor movie sync finished stats={}", stats)
     return stats
+
+
+def sync_subscribed_actor_movies(
+    reporter=None,
+    params=None,
+    *,
+    import_service: CatalogImportService | None = None,
+) -> dict[str, Any]:
+    config = (
+        params
+        if isinstance(params, ActorSubscriptionSyncParams)
+        else ActorSubscriptionSyncParams.model_validate(params or {})
+    )
+    return _run_actor_movie_sync(
+        actors=_subscribed_actors(),
+        mode=config.mode,
+        reporter=reporter,
+        import_service=import_service,
+    )
+
+
+def sync_single_subscribed_actor_movies(
+    reporter=None,
+    params=None,
+    *,
+    import_service: CatalogImportService | None = None,
+) -> dict[str, Any]:
+    config = (
+        params
+        if isinstance(params, SingleActorSubscriptionSyncParams)
+        else SingleActorSubscriptionSyncParams.model_validate(params or {})
+    )
+    return _run_actor_movie_sync(
+        actors=_subscribed_actors(actor_id=config.actor_id),
+        mode=config.mode,
+        reporter=reporter,
+        import_service=import_service,
+    )

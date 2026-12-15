@@ -233,6 +233,7 @@ def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
             task_key=job_def.task_key,
             task_name=resolve_job_task_name(job_def),
             trigger_type="scheduled",
+            scope_key=job_def.scope_key,
             conflict="skip",
         )
     if task_run is None:
@@ -273,6 +274,7 @@ def submit_manual_job(
                     task_key=job_def.task_key,
                     task_name=task_name,
                     trigger_type="manual",
+                    scope_key=job_def.scope_key,
                     params=params,
                     conflict="raise",
                 )

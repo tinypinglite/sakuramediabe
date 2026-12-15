@@ -123,6 +123,7 @@ def enqueue(
     task_key: str,
     trigger_type: str,
     task_name: str | None = None,
+    scope_key: str | None = None,
     params: dict[str, Any] | None = None,
     conflict: str = "skip",
 ) -> BackgroundTaskRun | None:
@@ -149,6 +150,7 @@ def enqueue(
             trigger_type=trigger_type,
             state="pending",
             mutex_key=mutex_key,
+            scope_key=scope_key,
             params=params,
         )
     except IntegrityError:

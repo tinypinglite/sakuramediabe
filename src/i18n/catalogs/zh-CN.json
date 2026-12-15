@@ -24,6 +24,8 @@
   "notifications.task_completed.title": "{task_name}已完成",
   "notifications.task_completed.content": "后台任务已完成",
   "tasks.actor_subscription_sync.name": "订阅演员影片同步",
+  "tasks.actor_subscription_single_sync.name": "订阅演员影片同步",
+  "tasks.actor_subscription_sync.single_name": "同步订阅演员影片 · {actor_name}",
   "tasks.actor_subscription_sync.progress.start": "开始同步订阅演员影片列表 · 共 {total} 位演员",
   "tasks.actor_subscription_sync.progress.actor": "已处理 {actor_name} · 发现 {discovered} 部 · 新导入 {imported} 部 · 失败 {failed} 部",
   "tasks.actor_subscription_sync.progress.finished": "订阅演员影片同步完成 · 演员 {actors} 位 · 新导入 {imported} 部 · 失败 {failed} 部",

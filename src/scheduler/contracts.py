@@ -34,8 +34,9 @@ class JobDefinition(BaseModel):
     params_schema: type[BaseModel] | None = None
     # 所有任务统一使用这个入口；参数为空时 worker 传入空对象。
     handler: Callable[[Any, dict[str, Any]], Any]
-    # 队列领取道和任务级通知策略也属于任务声明，避免再维护私有覆盖表。
+    # 队列领取道、共享串行作用域和任务级通知策略也属于任务声明，避免再维护私有覆盖表。
     lane: str = "default"
+    scope_key: str | None = None
     notify_result: bool = True
     # 定时触发前的轻量只读探针；返回 False 且最新终态健康时跳过本轮，手动触发不受限。
     should_enqueue: Callable[[], bool] | None = None

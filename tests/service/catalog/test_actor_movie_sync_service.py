@@ -1,11 +1,17 @@
+import pytest
+from pydantic import ValidationError
+
 from src.config.config import settings
-from src.model import Actor, Movie, MovieActor
+from src.model import Actor, BackgroundTaskRun, Movie, MovieActor
 from src.plugins import (
     PluginActorMoviePage,
     PluginMetadataSource,
 )
-from src.service.catalog import subscribed_actor_movie_sync_service
+from src.scheduler.registry import JOB_REGISTRY_BY_KEY, QUEUE_TASK_REGISTRY
+from src.service.catalog import actor_service, subscribed_actor_movie_sync_service
 from src.service.catalog.plugin_sources import MetadataSourceService
+from src.service.system import job_service, task_queue_service
+from src.service.system.activity import task_runs
 
 
 class _Reporter:
@@ -149,3 +155,134 @@ def test_sync_links_existing_movie_but_respects_manual_actor_owner(test_db, monk
     assert result["existing_movies"] == 2 and result["imported_movies"] == 0 and import_calls == []
     assert MovieActor.select().where(MovieActor.movie == existing, MovieActor.actor == actor).exists()
     assert not MovieActor.select().where(MovieActor.movie == manual, MovieActor.actor == actor).exists()
+
+
+def test_single_actor_sync_validates_params_and_skips_unsubscribed(test_db, monkeypatch):
+    first_actor = Actor.create(name="女优甲", is_subscribed=True, gender=1)
+    second_actor = Actor.create(name="女优乙", is_subscribed=True, gender=1)
+    unsubscribed = Actor.create(name="未订阅女优", is_subscribed=False, gender=1)
+    source, fake = _source(
+        {
+            (first_actor.id, None): PluginActorMoviePage(movie_numbers=["ABC-101"]),
+            (second_actor.id, None): PluginActorMoviePage(movie_numbers=["ABC-102"]),
+            (unsubscribed.id, None): PluginActorMoviePage(movie_numbers=["ABC-103"]),
+        }
+    )
+    _install_sources(monkeypatch, [("source", source)])
+    _install_import(monkeypatch)
+
+    result = subscribed_actor_movie_sync_service.sync_single_subscribed_actor_movies(
+        reporter=_Reporter(),
+        params={"mode": "incremental", "actor_id": first_actor.id},
+    )
+
+    assert result["total_actors"] == 1
+    assert result["imported_movies"] == 1
+    assert [q.actor.actor_id for q in fake.queries] == [first_actor.id]
+    assert Movie.get_or_none(Movie.movie_number == "ABC-101") is not None
+    assert Movie.get_or_none(Movie.movie_number == "ABC-102") is None
+
+    # 取消订阅后再执行对应 actor_id 时，应安全空跑、不再拉取外部源。
+    skipped = subscribed_actor_movie_sync_service.sync_single_subscribed_actor_movies(
+        reporter=_Reporter(),
+        params={"mode": "incremental", "actor_id": unsubscribed.id},
+    )
+    assert skipped["total_actors"] == 0
+    assert skipped["imported_movies"] == 0
+
+    # 全量参数拒绝未知 actor_id；单演员参数拒绝非正整数与布尔值。
+    with pytest.raises(ValidationError):
+        subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(
+            params={"mode": "incremental", "actor_id": first_actor.id}
+        )
+    for bad_actor_id in (0, -1, True):
+        with pytest.raises(ValidationError):
+            subscribed_actor_movie_sync_service.sync_single_subscribed_actor_movies(
+                params={"mode": "incremental", "actor_id": bad_actor_id}
+            )
+
+
+def test_subscribing_actor_enqueues_single_actor_sync_and_serializes_with_full_sync(
+    test_db, monkeypatch
+):
+    actor_a = Actor.create(name="三上悠亚", is_subscribed=False, gender=1)
+    actor_b = Actor.create(name="桥本有菜", is_subscribed=False, gender=1)
+    source, fake = _source(
+        {
+            (actor_a.id, None): PluginActorMoviePage(movie_numbers=["SSNI-001"]),
+            (actor_b.id, None): PluginActorMoviePage(movie_numbers=["SSNI-002"]),
+        }
+    )
+    # 未启用支持演员作品列表的元数据源时，不入队空跑任务。
+    _install_sources(monkeypatch, [("plain", _plain_source())])
+    actor_service.set_subscription(actor_a.id, True)
+    assert BackgroundTaskRun.select().count() == 0
+
+    # 恢复未订阅并启用支持源后，首次订阅立即入队独立 task_key 的单演员同步。
+    actor_service.set_subscription(actor_a.id, False)
+    _install_sources(monkeypatch, [("source", source)])
+    _install_import(monkeypatch)
+
+    actor_service.set_subscription(actor_a.id, True)
+    # 重复订阅同一演员或短时反复订阅应被幂等/互斥去重，不重复建任务。
+    actor_service.set_subscription(actor_a.id, True)
+    actor_service.set_subscription(actor_a.id, False)
+    actor_service.set_subscription(actor_a.id, True)
+    # 订阅另一位演员则单独入队，共用 scope_key 串行执行而不丢弃。
+    actor_service.set_subscription(actor_b.id, True)
+
+    runs = list(BackgroundTaskRun.select().order_by(BackgroundTaskRun.id.asc()))
+    assert len(runs) == 2
+    assert (
+        runs[0].task_key
+        == subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY
+    )
+    assert runs[0].trigger_type == "internal"
+    assert runs[0].state == "pending"
+    assert runs[0].params == {"mode": "incremental", "actor_id": actor_a.id}
+    assert (
+        runs[0].scope_key
+        == subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY
+    )
+    assert runs[1].params == {"mode": "incremental", "actor_id": actor_b.id}
+    assert (
+        runs[1].scope_key
+        == subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY
+    )
+
+    # 全量同步与单演员同步共用 scope_key，同一时间只能有一个 running。
+    full_job_def = JOB_REGISTRY_BY_KEY[
+        subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_TASK_KEY
+    ]
+    full_run = job_service.enqueue_scheduled_job(full_job_def)
+    assert full_run is not None
+    assert (
+        full_run.scope_key
+        == subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY
+    )
+    claimed_first = task_queue_service.claim_next()
+    assert claimed_first is not None
+    assert claimed_first.id == runs[0].id
+    assert task_queue_service.claim_next() is None
+
+    task_runs.complete_task_run(claimed_first.id, notify_result=False)
+    claimed_second = task_queue_service.claim_next()
+    assert claimed_second is not None
+    assert claimed_second.id == runs[1].id
+    assert task_queue_service.claim_next() is None
+
+    task_runs.complete_task_run(claimed_second.id, notify_result=False)
+    claimed_full = task_queue_service.claim_next()
+    assert claimed_full is not None
+    assert claimed_full.id == full_run.id
+
+    # 验证调度器队列注册表的单演员任务能直接执行入队 params。
+    single_job_def = QUEUE_TASK_REGISTRY[
+        subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SINGLE_SYNC_TASK_KEY
+    ]
+    result = single_job_def.build_executor(runs[0].params)(_Reporter())
+    assert result["total_actors"] == 1
+    assert result["imported_movies"] == 1
+    assert [q.actor.actor_id for q in fake.queries] == [actor_a.id]
+    assert Movie.get_or_none(Movie.movie_number == "SSNI-001") is not None
+    assert Movie.get_or_none(Movie.movie_number == "SSNI-002") is None
