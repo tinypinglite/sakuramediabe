@@ -47,7 +47,7 @@ from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.catalog.tag_service import resolve_tag_name
 from src.service.helpers import find_movie_by_number, validate_page
-from src.service.playback import media_tag_service
+from src.service.playback import media_tag_service, media_thumbnail_service
 from src.service.playback.operation_locks import MEDIA_LOCK, media_operation_lock
 from src.service.playback.provider_helpers import (
     external_scan_connection_scope_key,
@@ -188,20 +188,6 @@ def search_metadata(
     return metadata_search_service.search_by_number(movie_number)
 
 
-def _trigger_thumbnail_pipeline() -> None:
-    try:
-        from src.service.playback import media_thumbnail_service
-        from src.service.system import task_queue_service
-
-        task_queue_service.enqueue(
-            task_key=media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY,
-            trigger_type="scheduled",
-            conflict="skip",
-        )
-    except Exception as exc:
-        logger.warning("Trigger thumbnail pipeline after unmatched bind failed detail={}", exc)
-
-
 def _bind_media_to_movie(
     media: Media, movie: Movie, *, trigger_thumbnails: bool = True
 ) -> None:
@@ -220,7 +206,7 @@ def _bind_media_to_movie(
         media_tag_service.attach_matching_tags(media, tag_rules)
         media_thumbnail_storage.adopt_for_media(media)
     if trigger_thumbnails and media.thumbnail_generation_state == Media.THUMBNAIL_STATE_PENDING:
-        _trigger_thumbnail_pipeline()
+        media_thumbnail_service.trigger_thumbnail_generation()
 
 
 def match_media(
@@ -340,7 +326,7 @@ def create_movie_for_unmatched(
                 MovieTag.get_or_create(movie=movie, tag=tag)
             _bind_media_to_movie(media, movie, trigger_thumbnails=False)
         if media.thumbnail_generation_state == Media.THUMBNAIL_STATE_PENDING:
-            _trigger_thumbnail_pipeline()
+            media_thumbnail_service.trigger_thumbnail_generation()
 
     return UnmatchedMediaMatchResponse(
         media_id=media.id,
@@ -492,7 +478,7 @@ def execute_retry_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
                     summary_patch=stats,
                 )
     if stats["matched_media_added"] > 0:
-        _trigger_thumbnail_pipeline()
+        media_thumbnail_service.trigger_thumbnail_generation()
     return stats
 
 

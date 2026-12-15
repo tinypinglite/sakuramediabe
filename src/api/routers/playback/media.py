@@ -73,10 +73,8 @@ def reset_media_thumbnails(
     payload: MediaThumbnailResetRequest,
     current_user=Depends(get_current_user),
 ):
-    reset_count = (
-        media_thumbnail_service.force_reset_media_thumbnails(payload.media_ids)
-        if payload.force
-        else media_thumbnail_service.reset_terminal_media(payload.media_ids)
+    reset_count = media_thumbnail_service.reset_media_thumbnails(
+        payload.media_ids, force=payload.force
     )
     return MediaThumbnailResetResponse(reset_count=reset_count)
 

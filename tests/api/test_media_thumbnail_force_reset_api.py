@@ -2,7 +2,7 @@ import zipfile
 from types import SimpleNamespace
 
 from src.config.config import settings
-from src.model import Image, Media, MediaPoint, MediaThumbnail, Movie
+from src.model import BackgroundTaskRun, Image, Media, MediaPoint, MediaThumbnail, Movie
 from src.service.playback import media_thumbnail_service, media_thumbnail_storage
 
 
@@ -68,6 +68,13 @@ def test_reset_media_thumbnail_terminal_state(client, auth_headers, make_library
     assert reset_media.thumbnail_last_error_code is None
     assert reset_media.thumbnail_last_error is None
     assert reset_media.thumbnail_terminal_at is None
+    queued = list(
+        BackgroundTaskRun.select().where(
+            BackgroundTaskRun.task_key == media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY
+        )
+    )
+    assert len(queued) == 1
+    assert queued[0].state == "pending"
 
 
 def test_force_reset_deletes_existing_thumbnails(
@@ -142,3 +149,11 @@ def test_force_reset_skips_invalid_and_missing_media(
     assert MediaThumbnail.select().where(MediaThumbnail.media == media).count() == len(thumbnails)
     assert pack_path.exists()
     assert Media.get_by_id(media.id).thumbnail_generation_state == Media.THUMBNAIL_STATE_SUCCEEDED
+    assert (
+        BackgroundTaskRun.select()
+        .where(
+            BackgroundTaskRun.task_key == media_thumbnail_service.MEDIA_THUMBNAIL_GENERATION_TASK_KEY
+        )
+        .count()
+        == 0
+    )

@@ -147,6 +147,40 @@ def count_media_states() -> ThumbnailMediaStateCounts:
     )
 
 
+def trigger_thumbnail_generation() -> None:
+    """新媒体入库、匹配或重置缩略图后立即唤醒后台缩略图生成任务。"""
+    from src.service.system import task_queue_service
+    from src.service.system.language_service import task_language_scope
+
+    try:
+        if not has_pending_thumbnails():
+            return
+        with task_language_scope():
+            task_queue_service.enqueue(
+                task_key=MEDIA_THUMBNAIL_GENERATION_TASK_KEY,
+                trigger_type="scheduled",
+                conflict="skip",
+            )
+    except Exception:
+        logger.warning(
+            "Trigger thumbnail generation task failed task_key={}",
+            MEDIA_THUMBNAIL_GENERATION_TASK_KEY,
+            exc_info=True,
+        )
+
+
+def reset_media_thumbnails(media_ids: list[int], *, force: bool = False) -> int:
+    """重置缩略图状态并在有受影响媒体时立即唤醒后台缩略图生成任务。"""
+    reset_count = (
+        force_reset_media_thumbnails(media_ids)
+        if force
+        else reset_terminal_media(media_ids)
+    )
+    if reset_count > 0:
+        trigger_thumbnail_generation()
+    return reset_count
+
+
 def reset_terminal_media(media_ids: list[int]) -> int:
     return (
         Media.update(
@@ -166,7 +200,7 @@ def reset_terminal_media(media_ids: list[int]) -> int:
 
 
 def force_reset_media_thumbnails(media_ids: list[int]) -> int:
-    """删除已有缩略图产物并把生成状态重置为 pending，重生成交给定时任务。
+    """删除已有缩略图产物并把生成状态重置为 pending，待后台缩略图任务重建。
 
     时刻钉图与视频自选封面已拷贝为各自领域的用户资产，不在此处引用缩略图，
     删除后即可整体重建；媒体正在处理时抛 409（与删除媒体一致），重试幂等。
@@ -653,5 +687,7 @@ __all__ = [
     "generate_pending_thumbnails",
     "has_pending_thumbnails",
     "minimum_acceptable_count",
+    "reset_media_thumbnails",
     "reset_terminal_media",
+    "trigger_thumbnail_generation",
 ]
