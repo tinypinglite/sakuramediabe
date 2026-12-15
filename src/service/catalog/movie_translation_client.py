@@ -181,7 +181,6 @@ class OpenAITranslationClient:
             endpoint = "chat/completions"
             payload = {
                 "model": self._model,
-                "temperature": 0,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": source_text},

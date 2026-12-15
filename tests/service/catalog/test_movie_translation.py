@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from importlib import import_module
 
@@ -90,7 +91,10 @@ def test_normalize_translation_strips_think_and_empty_marker():
 
 
 def test_openai_translation_client_chat_and_responses_and_abort():
+    captured_payloads: list[dict] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content))
         if str(request.url).endswith("/v1/responses"):
             return httpx.Response(
                 200,
@@ -135,6 +139,22 @@ def test_openai_translation_client_chat_and_responses_and_abort():
     )
     with OpenAITranslationClient(resp_cfg, transport=transport) as client:
         assert client.translate(system_prompt="sys", source_text="src") == "中文响应"
+
+    assert captured_payloads == [
+        {
+            "model": "deepseek-flash",
+            "reasoning_effort": "none",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "src"},
+            ],
+        },
+        {
+            "model": "gpt-5-mini",
+            "instructions": "sys",
+            "input": "src",
+        },
+    ]
 
     # 连续 3 次 429 触发熔断 abort_batch。
     rate_limit_transport = httpx.MockTransport(lambda _req: httpx.Response(429))
