@@ -50,6 +50,21 @@ class MovieNumberSource(str, Enum):
     FC2 = "fc2"
 
 
+class MovieActorCountBucket(str, Enum):
+    # 出演人数档位（不区分性别，按关联演员总数统计）。
+    ONE = "1"
+    TWO = "2"
+    THREE = "3"
+    FOUR_PLUS = "4+"
+
+
+class MovieActorSubscriptionStatus(str, Enum):
+    # 按出演女优订阅状态过滤影片：SUBSCRIBED 至少 1 位已订阅，UNSUBSCRIBED 有演员且全员未订阅。
+    ALL = "all"
+    SUBSCRIBED = "subscribed"
+    UNSUBSCRIBED = "unsubscribed"
+
+
 class MovieReviewSort(str, Enum):
     RECENTLY = "recently"
     HOTLY = "hotly"
@@ -153,6 +168,17 @@ class TagResource(SchemaModel):
 
 class TagListItemResource(SchemaModel):
     tag_id: int = Field(validation_alias="id")
+    name: str
+    movie_count: int = 0
+
+
+class MovieMakerOptionResource(SchemaModel):
+    name: str
+    movie_count: int = 0
+
+
+class MovieSeriesOptionResource(SchemaModel):
+    series_id: int
     name: str
     movie_count: int = 0
 

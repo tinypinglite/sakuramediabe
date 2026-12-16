@@ -13,6 +13,8 @@ from src.model import (
     SYSTEM_PLAYLIST_KINDS,
 )
 from src.schema.catalog.movies import (
+    MovieActorCountBucket,
+    MovieActorSubscriptionStatus,
     MovieCollectionType,
     MovieListItemResource,
     MovieListStatus,
@@ -20,16 +22,21 @@ from src.schema.catalog.movies import (
     MovieWatchStatus,
     TagMatchMode,
 )
-from src.schema.common.base import NonBlankStr, SchemaModel, UniqueNonBlankStrList
+from src.schema.common.base import (
+    NonBlankStr,
+    SchemaModel,
+    UniqueNonBlankStrList,
+    UniquePositiveIntList,
+)
 from src.schema.common.batch import MAX_BATCH_ITEMS
 
 
 class SmartPlaylistFilterResource(SchemaModel):
     """智能列表保存的筛选条件；字段与影片列表接口的查询参数一一对应。
 
-    多选维度：状态、观看状态、年份、分辨率、标签、媒体标签、女优。
-    空列表表示「不限」；年份/分辨率只按「任一」匹配，其余多选维度可切换
-    「任一 / 全部」。
+    多选维度：状态、观看状态、年份、分辨率、标签、排除标签、媒体标签、女优、
+    出演人数、厂商、系列。空列表表示「不限」；年份/分辨率/出演人数/厂商/系列只按
+    「任一」匹配，其余多选维度可切换「任一 / 全部」。
     """
 
     statuses: list[MovieListStatus] = Field(default_factory=list)
@@ -40,9 +47,12 @@ class SmartPlaylistFilterResource(SchemaModel):
     number_source: MovieNumberSource = MovieNumberSource.ALL
     sort: str | None = None
     years: list[int] = Field(default_factory=list)
+    release_recent_days: int | None = Field(default=None, ge=1, le=3650)
+    added_recent_days: int | None = Field(default=None, ge=1, le=3650)
     resolutions: list[str] = Field(default_factory=list)
     tag_ids: list[int] = Field(default_factory=list)
     tag_match: TagMatchMode = TagMatchMode.OR
+    exclude_tag_ids: UniquePositiveIntList = Field(default_factory=list)
     media_tag_ids: list[int] = Field(default_factory=list)
     media_tag_match: TagMatchMode = TagMatchMode.OR
     actor_age_min: int | None = None
@@ -51,6 +61,10 @@ class SmartPlaylistFilterResource(SchemaModel):
     heat_max: int | None = None
     actor_ids: list[int] = Field(default_factory=list)
     actor_match: TagMatchMode = TagMatchMode.OR
+    actor_counts: list[MovieActorCountBucket] = Field(default_factory=list)
+    actor_subscription: MovieActorSubscriptionStatus = MovieActorSubscriptionStatus.ALL
+    maker_names: UniqueNonBlankStrList = Field(default_factory=list)
+    series_ids: UniquePositiveIntList = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -86,6 +100,13 @@ class SmartPlaylistFilterResource(SchemaModel):
             raise ValueError("year 超出可用范围")
         return value
 
+    @field_validator("actor_counts")
+    @classmethod
+    def deduplicate_actor_counts(
+        cls, value: list[MovieActorCountBucket]
+    ) -> list[MovieActorCountBucket]:
+        return list(dict.fromkeys(value))
+
     @model_validator(mode="after")
     def validate_ranges(self) -> "SmartPlaylistFilterResource":
         ages = [
@@ -107,6 +128,10 @@ class SmartPlaylistFilterResource(SchemaModel):
             and self.heat_min > self.heat_max
         ):
             raise ValueError("heat_min 不能大于 heat_max")
+        if self.release_recent_days is not None and self.years:
+            raise ValueError("release_recent_days 与 years 不能同时设置")
+        if set(self.tag_ids) & set(self.exclude_tag_ids):
+            raise ValueError("tag_ids 与 exclude_tag_ids 不能包含相同标签")
         return self
 
 

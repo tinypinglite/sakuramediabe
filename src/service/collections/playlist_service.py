@@ -185,9 +185,12 @@ def _smart_movie_filters(saved: SmartPlaylistFilterResource) -> dict:
         "collection_type": saved.collection_type,
         "number_source": saved.number_source,
         "years": saved.years,
+        "release_recent_days": saved.release_recent_days,
+        "added_recent_days": saved.added_recent_days,
         "resolutions": saved.resolutions or None,
         "tag_ids": saved.tag_ids or None,
         "tag_match": saved.tag_match,
+        "exclude_tag_ids": saved.exclude_tag_ids or None,
         "media_tag_ids": saved.media_tag_ids or None,
         "media_tag_match": saved.media_tag_match,
         "actor_age_min": saved.actor_age_min,
@@ -196,6 +199,10 @@ def _smart_movie_filters(saved: SmartPlaylistFilterResource) -> dict:
         "heat_max": saved.heat_max,
         "actor_ids": saved.actor_ids or None,
         "actor_match": saved.actor_match,
+        "actor_counts": saved.actor_counts or None,
+        "actor_subscription": saved.actor_subscription,
+        "maker_names": saved.maker_names or None,
+        "series_ids": saved.series_ids or None,
     }
 
 
@@ -393,6 +400,8 @@ def list_playlist_movies(
     if is_smart:
         saved = _smart_filter(playlist)
         filters = {**_smart_movie_filters(saved), **temporary_filters}
+        if temporary_filters.get("years"):
+            filters["release_recent_days"] = None
         base_query = movie_query_service.filtered_movies_query(**filters)
         total = base_query.count()
         effective_sort = sort

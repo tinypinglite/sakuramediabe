@@ -9,7 +9,7 @@ import operator
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import reduce
 
 from peewee import JOIN, SQL, Case, fn
@@ -17,6 +17,7 @@ from peewee import JOIN, SQL, Case, fn
 from src.common import parse_movie_number_from_text
 from src.common.errors import ApiError
 from src.common.han_variants import han_script_variants
+from src.common.runtime_time import runtime_now, utc_now_for_db
 from src.common.text_search import split_search_terms
 from src.model import (
     Actor,
@@ -33,14 +34,18 @@ from src.model import (
     get_database,
 )
 from src.schema.catalog.movies import (
+    MovieActorCountBucket,
+    MovieActorSubscriptionStatus,
     MovieCollectionType,
     MovieInteractionDistributionResource,
     MovieInteractionFilterOptionsResource,
     MovieListItemResource,
     MovieListItemWithRatingResource,
     MovieListStatus,
+    MovieMakerOptionResource,
     MovieNumberParseResponse,
     MovieNumberSource,
+    MovieSeriesOptionResource,
     MovieWatchProgressResource,
     MovieWatchStatus,
     TagMatchMode,
@@ -336,13 +341,20 @@ class MovieListFilter:
     actor_id: int | None = None
     actor_ids: list[int] | None = None
     actor_match: TagMatchMode = TagMatchMode.OR
+    actor_counts: list[MovieActorCountBucket] | None = None
+    actor_subscription: MovieActorSubscriptionStatus = (
+        MovieActorSubscriptionStatus.ALL
+    )
     actor_age_min: int | None = None
     actor_age_max: int | None = None
     tag_ids: list[int] | None = None
     tag_match: TagMatchMode = TagMatchMode.OR
+    exclude_tag_ids: list[int] | None = None
     media_tag_ids: list[int] | None = None
     media_tag_match: TagMatchMode = TagMatchMode.OR
     years: list[int] | None = None
+    release_recent_days: int | None = None
+    added_recent_days: int | None = None
     status: MovieListStatus = MovieListStatus.ALL
     statuses: list[MovieListStatus] | None = None
     status_match: TagMatchMode = TagMatchMode.OR
@@ -351,8 +363,10 @@ class MovieListFilter:
     watch_match: TagMatchMode = TagMatchMode.OR
     collection_type: MovieCollectionType = MovieCollectionType.ALL
     series_id: int | None = None
+    series_ids: list[int] | None = None
     director_name: str | None = None
     maker_name: str | None = None
+    maker_names: list[str] | None = None
     number_source: MovieNumberSource = MovieNumberSource.ALL
     heat_min: int | None = None
     heat_max: int | None = None
@@ -443,6 +457,19 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             "year 超出可用范围",
             {"year": f.years},
         )
+    if any(
+        days is not None and (days < 1 or days > 3650)
+        for days in (f.release_recent_days, f.added_recent_days)
+    ):
+        raise ApiError(
+            422,
+            "invalid_movie_filter",
+            "recent_days 超出可用范围",
+            {
+                "release_recent_days": f.release_recent_days,
+                "added_recent_days": f.added_recent_days,
+            },
+        )
 
     filtered_query = Movie.select()
     if f.blacklisted or not f.include_blacklisted:
@@ -518,6 +545,58 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             )
         filtered_query = filtered_query.where(Movie.id.in_(tagged_movie_ids))
 
+    if f.exclude_tag_ids:
+        filtered_query = filtered_query.where(
+            ~fn.EXISTS(
+                MovieTag.select(MovieTag.id).where(
+                    MovieTag.movie == Movie.id,
+                    MovieTag.tag.in_(f.exclude_tag_ids),
+                )
+            )
+        )
+
+    if f.actor_counts:
+        exact_counts = sorted(
+            {
+                int(bucket.value)
+                for bucket in f.actor_counts
+                if bucket != MovieActorCountBucket.FOUR_PLUS
+            }
+        )
+        having_parts = []
+        if exact_counts:
+            having_parts.append(fn.COUNT(MovieActor.id).in_(exact_counts))
+        if MovieActorCountBucket.FOUR_PLUS in f.actor_counts:
+            having_parts.append(fn.COUNT(MovieActor.id) >= 4)
+        if having_parts:
+            filtered_query = filtered_query.where(
+                Movie.id.in_(
+                    MovieActor.select(MovieActor.movie)
+                    .group_by(MovieActor.movie)
+                    .having(reduce(operator.or_, having_parts))
+                )
+            )
+
+    if f.actor_subscription == MovieActorSubscriptionStatus.SUBSCRIBED:
+        filtered_query = filtered_query.where(
+            fn.EXISTS(
+                MovieActor.select(MovieActor.id)
+                .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
+                .where(MovieActor.movie == Movie.id, Actor.is_subscribed == True)
+            )
+        )
+    elif f.actor_subscription == MovieActorSubscriptionStatus.UNSUBSCRIBED:
+        filtered_query = filtered_query.where(
+            fn.EXISTS(
+                MovieActor.select(MovieActor.id).where(MovieActor.movie == Movie.id)
+            )
+            & ~fn.EXISTS(
+                MovieActor.select(MovieActor.id)
+                .join(Actor, JOIN.INNER, on=(MovieActor.actor == Actor.id))
+                .where(MovieActor.movie == Movie.id, Actor.is_subscribed == True)
+            )
+        )
+
     if f.media_tag_ids is not None:
         matched_movie_ids = (
             MediaMediaTag.select(Media.movie)
@@ -549,6 +628,29 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             )
         )
 
+    if f.release_recent_days is not None:
+        release_start_date = runtime_now().date() - timedelta(
+            days=f.release_recent_days
+        )
+        release_cutoff = datetime(
+            release_start_date.year,
+            release_start_date.month,
+            release_start_date.day,
+        )
+        filtered_query = filtered_query.where(Movie.release_date >= release_cutoff)
+
+    if f.added_recent_days is not None:
+        added_cutoff = utc_now_for_db() - timedelta(days=f.added_recent_days)
+        filtered_query = filtered_query.where(
+            fn.EXISTS(
+                Media.select(Media.id).where(
+                    Media.movie == Movie.movie_number,
+                    Media.valid == True,
+                    Media.created_at >= added_cutoff,
+                )
+            )
+        )
+
     for values, to_condition, match_mode in (
         (
             _effective_list(f.statuses, f.status, ignore=MovieListStatus.ALL),
@@ -571,12 +673,14 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
 
     if f.collection_type == MovieCollectionType.SINGLE:
         filtered_query = filtered_query.where(Movie.is_collection == False)
-    if f.series_id is not None:
-        filtered_query = filtered_query.where(Movie.series == f.series_id)
+    series_ids = _effective_list(f.series_ids, f.series_id)
+    if series_ids:
+        filtered_query = filtered_query.where(Movie.series.in_(series_ids))
     if f.director_name is not None:
         filtered_query = filtered_query.where(Movie.director_name == f.director_name)
-    if f.maker_name is not None:
-        filtered_query = filtered_query.where(Movie.maker_name == f.maker_name)
+    maker_names = _effective_list(f.maker_names, f.maker_name)
+    if maker_names:
+        filtered_query = filtered_query.where(Movie.maker_name.in_(maker_names))
     if f.number_source == MovieNumberSource.FC2:
         filtered_query = filtered_query.where(Movie.movie_number.startswith("FC2"))
     elif f.number_source == MovieNumberSource.REGULAR:
@@ -979,3 +1083,63 @@ def parse_movie_number_query(query: str) -> MovieNumberParseResponse:
         movie_number=parsed or None,
         reason=None if parsed else "movie_number_not_found",
     )
+
+
+def list_movie_makers(
+    *, query: str | None = None, limit: int = 50
+) -> list[MovieMakerOptionResource]:
+    """按非黑名单影片数倒序检索厂商候选项。"""
+    movie_count = fn.COUNT(Movie.id).alias("movie_count")
+    maker_query = (
+        Movie.select(Movie.maker_name.alias("name"), movie_count)
+        .where(
+            Movie.is_blacklisted == False,
+            Movie.maker_name.is_null(False),
+            Movie.maker_name != "",
+        )
+        .group_by(Movie.maker_name)
+    )
+    if query is not None:
+        maker_query = maker_query.where(Movie.maker_name.contains(query))
+    rows = list(
+        maker_query.order_by(movie_count.desc(), Movie.maker_name.asc())
+        .limit(limit)
+        .dicts()
+    )
+    return [MovieMakerOptionResource.model_validate(row) for row in rows]
+
+
+def list_movie_series(
+    *,
+    query: str | None = None,
+    series_ids: Sequence[int] | None = None,
+    limit: int = 50,
+) -> list[MovieSeriesOptionResource]:
+    """按非黑名单影片数倒序检索系列候选项，或按指定 ID 批量回显。"""
+    movie_count = fn.COUNT(Movie.id).alias("movie_count")
+    join_type = JOIN.LEFT_OUTER if series_ids is not None else JOIN.INNER
+    series_query = (
+        MovieSeries.select(
+            MovieSeries.id.alias("series_id"),
+            MovieSeries.name,
+            movie_count,
+        )
+        .join(
+            Movie,
+            join_type,
+            on=((Movie.series == MovieSeries.id) & (Movie.is_blacklisted == False)),
+        )
+        .group_by(MovieSeries.id)
+    )
+    if series_ids is not None:
+        series_query = series_query.where(MovieSeries.id.in_(list(series_ids)))
+    if query is not None:
+        series_query = series_query.where(MovieSeries.name.contains(query))
+    if series_ids is not None:
+        series_query = series_query.order_by(MovieSeries.id.asc())
+    else:
+        series_query = series_query.order_by(
+            movie_count.desc(), MovieSeries.name.asc(), MovieSeries.id.asc()
+        ).limit(limit)
+    rows = list(series_query.dicts())
+    return [MovieSeriesOptionResource.model_validate(row) for row in rows]

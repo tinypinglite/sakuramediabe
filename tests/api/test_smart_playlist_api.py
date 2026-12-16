@@ -1,10 +1,11 @@
 """智能列表接口的回归测试：筛选快照、实时成员、临时筛选与统一排序。"""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from src.common.runtime_time import runtime_now, utc_now_for_db
 from src.model import (
     Actor,
     Media,
@@ -14,6 +15,7 @@ from src.model import (
     Movie,
     MovieActor,
     MovieRating,
+    MovieSeries,
     MovieTag,
     Playlist,
     PlaylistMovie,
@@ -334,3 +336,210 @@ def test_playlist_sort_resolutions_and_whitespace_sort(
         "SMART-002",
         "SMART-003",
     ]
+
+
+def test_smart_playlist_new_filter_dimensions(client, auth_headers, make_library):
+    library = make_library("smart-new-filters")
+    sub_actor = Actor.create(name="已订阅女优", gender=1, is_subscribed=True)
+    unsub_actor_1 = Actor.create(name="未订阅女优1", gender=1, is_subscribed=False)
+    unsub_actor_2 = Actor.create(name="未订阅女优2", gender=0, is_subscribed=False)
+    unsub_actor_3 = Actor.create(name="未订阅女优3", gender=2, is_subscribed=False)
+
+    tag_keep = Tag.create(name="纯爱")
+    tag_ntr = Tag.create(name="NTR")
+    tag_sm = Tag.create(name="SM")
+
+    series_a = MovieSeries.create(name="温泉旅行系列")
+    series_b = MovieSeries.create(name="深夜电车系列")
+
+    today = runtime_now().date()
+    now_utc = utc_now_for_db()
+    recent_release = datetime(today.year, today.month, today.day) - timedelta(days=5)
+    future_release = datetime(today.year, today.month, today.day) + timedelta(days=10)
+    old_release = datetime(2021, 3, 1)
+
+    # N1: 1 actor (subscribed), maker=S1, series_a, tag_keep, recent_release, added 3 days ago
+    n1 = Movie.create(
+        movie_number="NEW-001",
+        title="NEW-001",
+        maker_name="S1",
+        series=series_a,
+        release_date=recent_release,
+    )
+    # N2: 2 actors (sub + unsub -> subscribed), maker=MOODYZ, series_b, tag_keep + tag_ntr, future_release, added 20 days ago
+    n2 = Movie.create(
+        movie_number="NEW-002",
+        title="NEW-002",
+        maker_name="MOODYZ",
+        series=series_b,
+        release_date=future_release,
+    )
+    # N3: 3 actors (all unsubscribed), maker=S1, series_a, tag_sm, old_release, no valid media in window (invalid media only)
+    n3 = Movie.create(
+        movie_number="NEW-003",
+        title="NEW-003",
+        maker_name="S1",
+        series=series_a,
+        release_date=old_release,
+    )
+    # N4: 4 actors (all unsubscribed), maker=Prestige, no series, tag_keep, old_release, valid media added 40 days ago
+    n4 = Movie.create(
+        movie_number="NEW-004",
+        title="NEW-004",
+        maker_name="Prestige",
+        release_date=old_release,
+    )
+    # N5: 0 actors, no maker, no series, no tags, old_release
+    Movie.create(
+        movie_number="NEW-005",
+        title="NEW-005",
+        release_date=old_release,
+    )
+
+    MovieActor.create(movie=n1, actor=sub_actor)
+    MovieActor.create(movie=n2, actor=sub_actor)
+    MovieActor.create(movie=n2, actor=unsub_actor_1)
+    for actor in (unsub_actor_1, unsub_actor_2, unsub_actor_3):
+        MovieActor.create(movie=n3, actor=actor)
+    extra_actor = Actor.create(name="未订阅女优4", gender=1, is_subscribed=False)
+    for actor in (unsub_actor_1, unsub_actor_2, unsub_actor_3, extra_actor):
+        MovieActor.create(movie=n4, actor=actor)
+
+    MovieTag.create(movie=n1, tag=tag_keep)
+    MovieTag.create(movie=n2, tag=tag_keep)
+    MovieTag.create(movie=n2, tag=tag_ntr)
+    MovieTag.create(movie=n3, tag=tag_sm)
+    MovieTag.create(movie=n4, tag=tag_keep)
+
+    Media.create(
+        movie=n1,
+        library=library,
+        file_name="n1.mp4",
+        valid=True,
+        created_at=now_utc - timedelta(days=3),
+    )
+    Media.create(
+        movie=n2,
+        library=library,
+        file_name="n2.mp4",
+        valid=True,
+        created_at=now_utc - timedelta(days=20),
+    )
+    Media.create(
+        movie=n3,
+        library=library,
+        file_name="n3.mp4",
+        valid=False,
+        created_at=now_utc - timedelta(days=1),
+    )
+    Media.create(
+        movie=n4,
+        library=library,
+        file_name="n4.mp4",
+        valid=True,
+        created_at=now_utc - timedelta(days=40),
+    )
+
+    cases = [
+        ({"actor_counts": ["1"]}, {"NEW-001"}),
+        ({"actor_counts": ["2", "3"]}, {"NEW-002", "NEW-003"}),
+        ({"actor_counts": ["4+"]}, {"NEW-004"}),
+        ({"exclude_tag_ids": [tag_ntr.id, tag_sm.id]}, {"NEW-001", "NEW-004", "NEW-005"}),
+        ({"tag_ids": [tag_keep.id], "exclude_tag_ids": [tag_ntr.id]}, {"NEW-001", "NEW-004"}),
+        ({"actor_subscription": "subscribed"}, {"NEW-001", "NEW-002"}),
+        ({"actor_subscription": "unsubscribed"}, {"NEW-003", "NEW-004"}),
+        ({"maker_names": ["S1", "Prestige"]}, {"NEW-001", "NEW-003", "NEW-004"}),
+        ({"series_ids": [series_a.id, series_b.id]}, {"NEW-001", "NEW-002", "NEW-003"}),
+        ({"release_recent_days": 30}, {"NEW-001", "NEW-002"}),
+        ({"added_recent_days": 7}, {"NEW-001"}),
+        ({"added_recent_days": 30}, {"NEW-001", "NEW-002"}),
+    ]
+    for index, (filter_payload, expected_numbers) in enumerate(cases):
+        body = _create_smart_playlist(
+            client, auth_headers, filter_payload, name=f"新条件-{index}"
+        )
+        listing = client.get(f"/playlists/{body['id']}/movies", headers=auth_headers).json()
+        assert _numbers(listing) == expected_numbers, filter_payload
+
+    # 详情页临时年份覆盖保存的 release_recent_days，不会因互斥而报错或被截空。
+    rolling = _create_smart_playlist(
+        client, auth_headers, {"release_recent_days": 30}, name="滚动时间覆盖测试"
+    )
+    overridden = client.get(
+        f"/playlists/{rolling['id']}/movies",
+        headers=auth_headers,
+        params={"year": "2021"},
+    )
+    assert overridden.status_code == 200
+    assert _numbers(overridden.json()) == {"NEW-003", "NEW-004", "NEW-005"}
+
+
+def test_smart_playlist_new_filter_validation_and_maker_series_options(
+    client, auth_headers
+):
+    tag = Tag.create(name="校验标签")
+    for payload in (
+        {"years": [2024], "release_recent_days": 30},
+        {"tag_ids": [tag.id], "exclude_tag_ids": [tag.id]},
+        {"release_recent_days": 0},
+        {"added_recent_days": 4000},
+        {"actor_counts": ["5"]},
+        {"maker_names": ["  "]},
+    ):
+        resp = client.post(
+            "/playlists",
+            headers=auth_headers,
+            json={"name": "校验失败", "kind": "smart", "filter": payload},
+        )
+        assert resp.status_code == 422, (payload, resp.text)
+
+    series_a = MovieSeries.create(name="系列Alpha")
+    series_b = MovieSeries.create(name="系列Beta")
+    series_empty = MovieSeries.create(name="无有效片系列")
+    Movie.create(movie_number="OPT-1", title="OPT-1", maker_name="Studio One", series=series_a)
+    Movie.create(movie_number="OPT-2", title="OPT-2", maker_name="Studio One", series=series_a)
+    Movie.create(movie_number="OPT-3", title="OPT-3", maker_name="Studio Two", series=series_b)
+    Movie.create(
+        movie_number="OPT-4",
+        title="OPT-4",
+        maker_name="Hidden Studio",
+        series=series_empty,
+        is_blacklisted=True,
+    )
+
+    makers_resp = client.get("/movies/makers", headers=auth_headers)
+    assert makers_resp.status_code == 200
+    assert makers_resp.json() == [
+        {"name": "Studio One", "movie_count": 2},
+        {"name": "Studio Two", "movie_count": 1},
+    ]
+
+    makers_search = client.get(
+        "/movies/makers", headers=auth_headers, params={"query": "two"}
+    )
+    assert makers_search.status_code == 200
+    assert makers_search.json() == [{"name": "Studio Two", "movie_count": 1}]
+
+    series_resp = client.get("/movies/series", headers=auth_headers)
+    assert series_resp.status_code == 200
+    assert series_resp.json() == [
+        {"series_id": series_a.id, "name": "系列Alpha", "movie_count": 2},
+        {"series_id": series_b.id, "name": "系列Beta", "movie_count": 1},
+    ]
+
+    series_by_ids = client.get(
+        "/movies/series",
+        headers=auth_headers,
+        params={"ids": f"{series_b.id},{series_empty.id}"},
+    )
+    assert series_by_ids.status_code == 200
+    assert series_by_ids.json() == [
+        {"series_id": series_b.id, "name": "系列Beta", "movie_count": 1},
+        {"series_id": series_empty.id, "name": "无有效片系列", "movie_count": 0},
+    ]
+
+    blank_query = client.get(
+        "/movies/makers", headers=auth_headers, params={"query": "   "}
+    )
+    assert blank_query.status_code == 422
+    assert blank_query.json()["error"]["code"] == "invalid_movie_filter"

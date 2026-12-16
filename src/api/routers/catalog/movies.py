@@ -19,6 +19,7 @@ from src.schema.catalog.movies import (
     MovieListItemResource,
     MovieListItemWithRatingResource,
     MovieListStatus,
+    MovieMakerOptionResource,
     MovieManualScrapeApplyRequest,
     MovieManualScrapePreviewRequest,
     MovieManualScrapePreviewResource,
@@ -31,6 +32,7 @@ from src.schema.catalog.movies import (
     MovieReviewResource,
     MovieReviewSort,
     MovieSeriesListRequest,
+    MovieSeriesOptionResource,
     MovieSubscriptionBatchRequest,
     MovieSubscriptionBatchResponse,
     MovieWatchStateRequest,
@@ -135,6 +137,36 @@ def list_movies(
 )
 def get_movie_interaction_filter_options():
     return movie_query_service.get_interaction_filter_options()
+
+
+@router.get("/makers", response_model=list[MovieMakerOptionResource])
+def list_movie_makers(
+    query: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    return movie_query_service.list_movie_makers(
+        query=parse_optional_exact_text(
+            query, "query", error_code="invalid_movie_filter"
+        ),
+        limit=limit,
+    )
+
+
+@router.get("/series", response_model=list[MovieSeriesOptionResource])
+def list_movie_series(
+    query: str | None = Query(default=None),
+    ids: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    return movie_query_service.list_movie_series(
+        query=parse_optional_exact_text(
+            query, "query", error_code="invalid_movie_filter"
+        ),
+        series_ids=parse_csv_positive_ints(
+            ids, "ids", error_code="invalid_movie_filter"
+        ),
+        limit=limit,
+    )
 
 
 @router.get("/latest", response_model=PageResponse[MovieListItemResource])
