@@ -273,6 +273,30 @@ def test_not_hit_persists_hashes_before_stage_and_reuses_on_retry(move):
     assert received == [(TRANSFER_MD5, TRANSFER_SHA1, TRANSFER_GCID)]
 
 
+@pytest.mark.parametrize(
+    ("provider_reason", "expected_reason"),
+    [
+        ("source_missing_sha1", "source_missing_sha1"),
+        ("source_missing_md5", "source_missing_md5"),
+        ("unexpected_secret_detail", "target_not_available"),
+    ],
+)
+def test_not_available_preserves_allowed_skip_reason_or_falls_back(
+    move, provider_reason, expected_reason
+):
+    move.target.stage_transfer = lambda **_kwargs: StagedMediaTransfer(
+        status="not_available",
+        reason_code=provider_reason,
+    )
+
+    result = execute(enqueue(move))
+
+    assert result["skipped_count"] == 1
+    assert result["files"][0]["status"] == "skipped"
+    assert result["files"][0]["reason_code"] == expected_reason
+    assert result["files"][0]["target_committed"] is False
+
+
 def test_stage_transfer_retries_retryable_unavailable(move, monkeypatch):
     monkeypatch.setattr(Service, "STAGE_TRANSFER_RETRY_DELAYS", (0.0, 0.0))
     stage = move.target.stage_transfer

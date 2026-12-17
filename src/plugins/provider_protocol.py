@@ -27,6 +27,14 @@ DownloadSourceKind: TypeAlias = Literal["magnet", "torrent", "ed2k", "http"]
 DownloadQuotaPeriod: TypeAlias = Literal["day", "month", "unknown"]
 ContentHashKind: TypeAlias = Literal["md5", "sha1", "gcid"]
 CONTENT_HASH_KINDS: frozenset[ContentHashKind] = frozenset({"md5", "sha1", "gcid"})
+TransferSkipReason: TypeAlias = Literal[
+    "target_not_available",
+    "source_missing_sha1",
+    "source_missing_md5",
+]
+TRANSFER_SKIP_REASONS: frozenset[TransferSkipReason] = frozenset(
+    {"target_not_available", "source_missing_sha1", "source_missing_md5"}
+)
 DOWNLOAD_SOURCE_KINDS: frozenset[DownloadSourceKind] = frozenset(
     {"magnet", "torrent", "ed2k", "http"}
 )
@@ -323,6 +331,7 @@ class StagedMediaTransfer:
     receipt: JsonObject | None = None
     file_name: str | None = None
     size_bytes: int | None = None
+    reason_code: TransferSkipReason | None = None
 
 
 @dataclass(frozen=True)
@@ -1049,6 +1058,7 @@ __all__ = [
     "DOWNLOAD_SOURCE_KINDS",
     "MEDIA_PROVIDER_EXTENSION_KEY",
     "MEDIA_PROVIDER_REGISTRY",
+    "TRANSFER_SKIP_REASONS",
     "BrowseEntry",
     "BrowsePage",
     "ClipArtifact",
@@ -1112,6 +1122,7 @@ __all__ = [
     "StorageVideoInfoProbeProvider",
     "ThumbnailArtifact",
     "ThumbnailGeneration",
+    "TransferSkipReason",
     "WebLoginCookieCapture",
     "WebLoginLocalStorageCapture",
     "is_v21_connection_bundle",

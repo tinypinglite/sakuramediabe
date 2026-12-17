@@ -17,6 +17,7 @@ from src.config.config import settings
 from src.model import BackgroundTaskRun, Media, MediaLibrary, get_database
 from src.plugins.operation_lock import plugin_operation_lock
 from src.plugins.provider_protocol import (
+    TRANSFER_SKIP_REASONS,
     ImportPlacement,
     MediaTransferSourceInfo,
     ProviderOperationError,
@@ -376,7 +377,7 @@ def _transfer_single_media(
         staged: StagedMediaTransfer | None = None
         switch_attempted = False
         switched = False
-        skipped_not_available = False
+        skip_reason: str | None = None
         phase_reason = "media_unavailable"
         try:
             with source_storage.open_transfer_source(media=original) as source:
@@ -398,7 +399,13 @@ def _transfer_single_media(
                 if not isinstance(staged, StagedMediaTransfer):
                     raise TypeError("invalid transfer response")
                 if staged.status == "not_available":
-                    skipped_not_available = True
+                    raw_reason = getattr(staged, "reason_code", None)
+                    skip_reason = (
+                        raw_reason
+                        if isinstance(raw_reason, str)
+                        and raw_reason in TRANSFER_SKIP_REASONS
+                        else "target_not_available"
+                    )
                 else:
                     _validate_staged(
                         staged,
@@ -485,11 +492,11 @@ def _transfer_single_media(
             )
             return
 
-        if skipped_not_available:
+        if skip_reason is not None:
             summary["skipped_count"] += 1
             summary["files"][index].update(
                 status="skipped",
-                reason_code="target_not_available",
+                reason_code=skip_reason,
                 target_committed=False,
             )
             _persist_progress(
