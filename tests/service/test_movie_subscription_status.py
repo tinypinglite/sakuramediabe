@@ -170,3 +170,118 @@ def test_set_subscription_updates_movie_updated_at(test_db):
     refreshed = Movie.get_by_id(movie.id)
     assert refreshed.is_subscribed is True
     assert refreshed.updated_at > old_time
+
+
+def test_media_replacement_pending_exposes_search_status_over_old_completed_task(client):
+    now = utc_now_for_db()
+    cases = [
+        ("REP-PEND", {}, MovieSubscriptionStatus.PENDING.value),
+        (
+            "REP-MISS",
+            {
+                "subscription_search_state": STATE_FAILED_RETRYABLE,
+                "subscription_search_error_code": ERROR_CODE_NO_CANDIDATE,
+                "subscription_search_last_attempted_at": now,
+            },
+            MovieSubscriptionStatus.MISSING.value,
+        ),
+        (
+            "REP-FAIL",
+            {
+                "subscription_search_state": STATE_FAILED_RETRYABLE,
+                "subscription_search_error_code": "indexer_search_failed",
+                "subscription_search_last_error": "timeout",
+                "subscription_search_last_attempted_at": now,
+            },
+            MovieSubscriptionStatus.FAILED.value,
+        ),
+        (
+            "REP-EXH",
+            {
+                "subscription_search_state": STATE_EXHAUSTED,
+                "subscription_search_attempt_count": 3,
+                "subscription_search_last_attempted_at": now,
+            },
+            MovieSubscriptionStatus.EXHAUSTED.value,
+        ),
+    ]
+    for number, updates, _expected in cases:
+        movie = _subscribe(number)
+        _task(client, number, state="completed", import_status=IMPORT_STATUS_COMPLETED)
+        Movie.update(media_replacement_pending=True, **updates).where(
+            Movie.id == movie.id
+        ).execute()
+
+    # 新发起的在途下载任务仍优先于补库查询态 -> downloading。
+    downloading = _subscribe("REP-DL")
+    _task(client, "REP-DL", state="completed", import_status=IMPORT_STATUS_COMPLETED, seq=0)
+    _task(client, "REP-DL", state="downloading", import_status=IMPORT_STATUS_PENDING, seq=1)
+    Movie.update(media_replacement_pending=True).where(Movie.id == downloading.id).execute()
+
+    # 已有新媒体入库仍最高优 -> imported。
+    imported = _subscribe("REP-IMP")
+    _task(client, "REP-IMP", state="completed", import_status=IMPORT_STATUS_COMPLETED)
+    Media.create(movie="REP-IMP", library=client.library, file_name="REP-IMP.mkv")
+    Movie.update(media_replacement_pending=True).where(Movie.id == imported.id).execute()
+
+    statuses = _status_map()
+    for number, _updates, expected in cases:
+        assert statuses[number] == expected
+    assert statuses["REP-DL"] == MovieSubscriptionStatus.DOWNLOADING.value
+    assert statuses["REP-IMP"] == MovieSubscriptionStatus.IMPORTED.value
+
+
+def test_reset_search_state_filters_by_visible_status_and_handles_empty_ids(client):
+    now = utc_now_for_db()
+    failed = _subscribe("RST-FAIL")
+    Movie.update(
+        subscription_search_state=STATE_FAILED_RETRYABLE,
+        subscription_search_error_code="indexer_search_failed",
+        subscription_search_last_error="indexer timeout",
+        subscription_search_last_attempted_at=now,
+    ).where(Movie.id == failed.id).execute()
+
+    missing = _subscribe("RST-MISS")
+    Movie.update(
+        subscription_search_state=STATE_FAILED_RETRYABLE,
+        subscription_search_error_code=ERROR_CODE_NO_CANDIDATE,
+        subscription_search_attempt_count=2,
+        subscription_search_last_attempted_at=now,
+    ).where(Movie.id == missing.id).execute()
+
+    exhausted = _subscribe("RST-EXH")
+    _task(client, "RST-EXH", state="completed", import_status=IMPORT_STATUS_COMPLETED)
+    Movie.update(
+        media_replacement_pending=True,
+        subscription_search_state=STATE_EXHAUSTED,
+        subscription_search_attempt_count=3,
+        subscription_search_last_attempted_at=now,
+    ).where(Movie.id == exhausted.id).execute()
+
+    # 已入库但库列仍残留 failed/exhausted 历史值，按状态全量重置不应误计入。
+    imported_stale = _subscribe("RST-IMP")
+    Media.create(movie="RST-IMP", library=client.library, file_name="RST-IMP.mkv")
+    Movie.update(
+        subscription_search_state=STATE_FAILED_RETRYABLE,
+        subscription_search_error_code="indexer_search_failed",
+    ).where(Movie.id == imported_stale.id).execute()
+
+    assert movie_subscription_service.reset_search_state([]) == 0
+    assert _status_map()["RST-EXH"] == MovieSubscriptionStatus.EXHAUSTED.value
+
+    assert (
+        movie_subscription_service.reset_search_state(
+            status=MovieSubscriptionStatus.FAILED
+        )
+        == 1
+    )
+    assert _status_map()["RST-FAIL"] == MovieSubscriptionStatus.PENDING.value
+    assert _status_map()["RST-MISS"] == MovieSubscriptionStatus.MISSING.value
+    assert _status_map()["RST-EXH"] == MovieSubscriptionStatus.EXHAUSTED.value
+    assert Movie.get_by_id(imported_stale.id).subscription_search_state == STATE_FAILED_RETRYABLE
+
+    assert movie_subscription_service.reset_search_state() == 1
+    refreshed_exh = Movie.get_by_id(exhausted.id)
+    assert _status_map()["RST-EXH"] == MovieSubscriptionStatus.PENDING.value
+    # 重置补库影片不清除 media_replacement_pending。
+    assert refreshed_exh.media_replacement_pending is True

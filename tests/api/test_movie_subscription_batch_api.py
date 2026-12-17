@@ -68,3 +68,89 @@ def test_batch_subscribe_updates_normal_unblacklists_and_skips_missing(
     assert fresh_blacklisted.is_subscribed is True
     assert fresh_blacklisted.is_blacklisted is False
     assert fresh_blacklisted.field_owners == {"is_blacklisted": "host:manual"}
+
+
+def test_subscription_search_reset_api_supports_status_and_movie_ids(
+    client, auth_headers
+):
+    from src.common.runtime_time import utc_now_for_db
+    from src.service.catalog.movie_subscription_service import (
+        ERROR_CODE_NO_CANDIDATE,
+        STATE_EXHAUSTED,
+        STATE_FAILED_RETRYABLE,
+        STATE_PENDING,
+    )
+
+    now = utc_now_for_db()
+    exhausted = Movie.create(
+        movie_number="RST-API-001",
+        title="exhausted",
+        is_subscribed=True,
+        subscription_search_state=STATE_EXHAUSTED,
+        subscription_search_attempt_count=3,
+        subscription_search_last_attempted_at=now,
+    )
+    failed = Movie.create(
+        movie_number="RST-API-002",
+        title="failed",
+        is_subscribed=True,
+        subscription_search_state=STATE_FAILED_RETRYABLE,
+        subscription_search_error_code="indexer_search_failed",
+        subscription_search_last_error="timeout",
+        subscription_search_last_attempted_at=now,
+    )
+    missing = Movie.create(
+        movie_number="RST-API-003",
+        title="missing",
+        is_subscribed=True,
+        subscription_search_state=STATE_FAILED_RETRYABLE,
+        subscription_search_error_code=ERROR_CODE_NO_CANDIDATE,
+        subscription_search_attempt_count=1,
+        subscription_search_last_attempted_at=now,
+    )
+
+    invalid_resp = client.post(
+        "/movie-subscriptions/search/reset",
+        headers=auth_headers,
+        json={"status": "import_failed"},
+    )
+    assert invalid_resp.status_code == 422
+
+    empty_ids_resp = client.post(
+        "/movie-subscriptions/search/reset",
+        headers=auth_headers,
+        json={"movie_ids": []},
+    )
+    assert empty_ids_resp.status_code == 200
+    assert empty_ids_resp.json() == {"reset_count": 0}
+
+    failed_resp = client.post(
+        "/movie-subscriptions/search/reset",
+        headers=auth_headers,
+        json={"status": "failed"},
+    )
+    assert failed_resp.status_code == 200
+    assert failed_resp.json() == {"reset_count": 1}
+    assert Movie.get_by_id(failed.id).subscription_search_state == STATE_PENDING
+    assert Movie.get_by_id(failed.id).subscription_search_last_error is None
+    assert Movie.get_by_id(exhausted.id).subscription_search_state == STATE_EXHAUSTED
+    assert Movie.get_by_id(missing.id).subscription_search_attempt_count == 1
+
+    exhausted_resp = client.post(
+        "/movie-subscriptions/search/reset",
+        headers=auth_headers,
+    )
+    assert exhausted_resp.status_code == 200
+    assert exhausted_resp.json() == {"reset_count": 1}
+    assert Movie.get_by_id(exhausted.id).subscription_search_state == STATE_PENDING
+
+    by_id_resp = client.post(
+        "/movie-subscriptions/search/reset",
+        headers=auth_headers,
+        json={"movie_ids": [missing.id]},
+    )
+    assert by_id_resp.status_code == 200
+    assert by_id_resp.json() == {"reset_count": 1}
+    refreshed_missing = Movie.get_by_id(missing.id)
+    assert refreshed_missing.subscription_search_state == STATE_PENDING
+    assert refreshed_missing.subscription_search_attempt_count == 0

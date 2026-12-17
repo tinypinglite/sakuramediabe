@@ -105,10 +105,18 @@ class MovieSubscriptionStatusCountsResource(SchemaModel):
     failed: int = 0
 
 
+class MovieSubscriptionSearchResetStatus(str, Enum):
+    """按状态全量重置订阅查询时允许的目标状态。"""
+
+    EXHAUSTED = MovieSubscriptionStatus.EXHAUSTED.value
+    FAILED = MovieSubscriptionStatus.FAILED.value
+
+
 class MovieSubscriptionSearchResetRequest(SchemaModel):
-    """省略 movie_ids 时重开全部已放弃订阅；传入时只重开指定影片。"""
+    """传入 movie_ids 时重置指定订阅影片；省略 movie_ids 时按 status 重置全部匹配订阅（默认 exhausted）。"""
 
     movie_ids: list[int] | None = Field(default=None, max_length=MAX_BATCH_ITEMS)
+    status: MovieSubscriptionSearchResetStatus | None = None
 
 
 class MovieSubscriptionSearchResetResponse(SchemaModel):

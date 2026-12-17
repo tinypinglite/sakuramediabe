@@ -168,16 +168,25 @@ def mark_search_failed(movie: Movie, error: SubscriptionSearchError) -> str:
 
 
 def reset_search_state(
-    movie_ids: list[int] | None = None, *, media_replacement: bool = False
+    movie_ids: list[int] | None = None,
+    *,
+    status: MovieSubscriptionStatus | None = None,
+    media_replacement: bool = False,
 ) -> int:
     updates = reset_search_state_updates()
     if media_replacement:
         updates["media_replacement_pending"] = True
     query = Movie.update(**updates).where(Movie.is_subscribed == True)
-    if movie_ids:
-        query = query.where(Movie.id.in_(list(dict.fromkeys(movie_ids))))
+    if movie_ids is not None:
+        unique_ids = list(dict.fromkeys(movie_ids))
+        if not unique_ids:
+            return 0
+        query = query.where(Movie.id.in_(unique_ids))
+        if status is not None:
+            query = query.where(_status_expression() == status.value)
     else:
-        query = query.where(Movie.subscription_search_state == STATE_EXHAUSTED)
+        target_status = status or MovieSubscriptionStatus.EXHAUSTED
+        query = query.where(_status_expression() == target_status.value)
     return query.execute()
 
 
@@ -351,7 +360,9 @@ def _status_expression():
                 MovieSubscriptionStatus.DOWNLOADING.value,
             ),
             (
-                active_download_task_exists_expression(),
+                # 删除最后一份媒体进入自动补库后，旧的 completed 下载任务不再遮盖补库查询状态。
+                (Movie.media_replacement_pending == False)
+                & active_download_task_exists_expression(),
                 MovieSubscriptionStatus.IMPORT_FAILED.value,
             ),
             (
