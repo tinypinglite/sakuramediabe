@@ -16,6 +16,7 @@ from loguru import logger
 from src.common.constants import IndexerKind
 from src.common.errors import ApiError
 from src.common.movie_numbers import (
+    movie_number_search_queries,
     normalize_movie_number,
     parse_movie_number_from_text,
     text_matches_movie_number,
@@ -163,13 +164,22 @@ def _load_clients_by_indexer() -> dict[int, list[DownloadClient]]:
     return clients_by_indexer
 
 
-def _build_search_query(movie_number: str) -> str:
+def _build_search_queries(movie_number: str) -> tuple[str, ...]:
     normalized = normalize_movie_number(movie_number)
     if normalized.startswith("FC2"):
         matched = _FC2_QUERY_PATTERN.match(normalized)
         if matched:
-            return matched.group(1)
-    return movie_number
+            return (matched.group(1),)
+    return movie_number_search_queries(movie_number) or (movie_number,)
+
+
+def _candidate_dedup_key(
+    indexer_id: int, candidate: DownloadCandidateResource
+) -> tuple[int, str, str]:
+    uri = candidate.source_uri.strip().lower()
+    if uri:
+        return (indexer_id, "uri", uri)
+    return (indexer_id, "title", f"{candidate.release_title.strip().lower()}|{candidate.size_bytes}")
 
 
 def _build_candidate(
@@ -239,8 +249,9 @@ class TorznabClient:
         continue_on_error: bool = False,
     ) -> list[DownloadCandidateResource]:
         candidates: list[DownloadCandidateResource] = []
+        seen_candidate_keys: set[tuple[int, str, str]] = set()
         normalized_kind = (indexer_kind or "").strip().lower() or None
-        search_query = _build_search_query(movie_number)
+        search_queries = _build_search_queries(movie_number)
         clients_by_indexer = _load_clients_by_indexer()
         searched_indexer_count = 0
         successful_indexer_count = 0
@@ -265,37 +276,45 @@ class TorznabClient:
                         )
                     continue
                 searched_indexer_count += 1
-                try:
-                    params = {"t": "search", "q": search_query, "cat": 6000}
-                    if indexer.api_key:
-                        params["apikey"] = indexer.api_key
-                    response = http_client.get(indexer.url, params=params)
-                    response.raise_for_status()
-                    payload = xmltodict.parse(response.text)
-                except Exception as exc:
-                    detail = _describe_search_error(exc)
-                    logger.warning(
-                        "Torznab search failed movie_number={} indexer={} detail={}",
-                        movie_number,
-                        indexer.name,
-                        detail,
-                    )
-                    if continue_on_error:
-                        last_failure = (detail, exc)
-                        continue
-                    raise TorznabClientError(detail) from exc
+                indexer_succeeded = False
+                for search_query in search_queries:
+                    try:
+                        params = {"t": "search", "q": search_query, "cat": 6000}
+                        if indexer.api_key:
+                            params["apikey"] = indexer.api_key
+                        response = http_client.get(indexer.url, params=params)
+                        response.raise_for_status()
+                        payload = xmltodict.parse(response.text)
+                    except Exception as exc:
+                        detail = _describe_search_error(exc)
+                        logger.warning(
+                            "Torznab search failed movie_number={} query={} indexer={} detail={}",
+                            movie_number,
+                            search_query,
+                            indexer.name,
+                            detail,
+                        )
+                        if continue_on_error:
+                            last_failure = (detail, exc)
+                            continue
+                        raise TorznabClientError(detail) from exc
 
-                successful_indexer_count += 1
-                channel = _coerce_mapping((payload.get("rss") or {}).get("channel"))
-                for item in _coerce_items(channel.get("item")):
-                    candidates.append(
-                        _build_candidate(
+                    indexer_succeeded = True
+                    channel = _coerce_mapping((payload.get("rss") or {}).get("channel"))
+                    for item in _coerce_items(channel.get("item")):
+                        candidate = _build_candidate(
                             movie_number,
                             indexer,
                             item,
                             download_clients=download_clients,
                         )
-                    )
+                        dedup_key = _candidate_dedup_key(indexer.id, candidate)
+                        if dedup_key in seen_candidate_keys:
+                            continue
+                        seen_candidate_keys.add(dedup_key)
+                        candidates.append(candidate)
+                if indexer_succeeded:
+                    successful_indexer_count += 1
 
         if continue_on_error and searched_indexer_count and successful_indexer_count == 0:
             detail, cause = last_failure

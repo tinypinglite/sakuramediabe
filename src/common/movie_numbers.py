@@ -177,6 +177,31 @@ _FC2_LOOKUP_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# MGS 素人系列在元数据站常存无前缀形态（如 MIUM-691），而部分整词分词索引器（如 Nyaa）
+# 仅收录带固定 3 位厂牌数字前缀的种子标题（如 300MIUM-691）；仅维护一对一无歧义系列。
+_MGS_NUMERIC_PREFIX_BY_SERIES: dict[str, str] = {
+    "MIUM": "300",
+    "MAAN": "300",
+    "NTK": "300",
+    "LUXU": "259",
+    "GANA": "200",
+    "ARA": "261",
+    "SIMM": "345",
+    "SCUTE": "229",
+    "OREC": "230",
+    "ORECO": "230",
+    "JAC": "390",
+    "JNT": "390",
+    "HOI": "420",
+    "DCV": "277",
+    "MFC": "435",
+    "MY": "292",
+    "ENE": "550",
+    "TNB": "336",
+    "INSTV": "413",
+}
+_PLAIN_SERIES_NUMBER_PATTERN = re.compile(r"^([A-Z]{2,10})-(\d{2,5}[Z]?)$")
+
 
 def remove_disturb(value: str) -> str:
     return _SOURCE_TAG_PATTERN.sub("", _DOMAIN_PATTERN.sub("", value))
@@ -289,6 +314,29 @@ def _canonical_text_match_key(value: str) -> str:
             return normalize_movie_number(formatter(match))
         break
     return normalize_movie_number(stripped)
+
+
+def movie_number_search_queries(value: str) -> tuple[str, ...]:
+    """生成下载索引器检索词（保序去重），兼容 MGS 等带/不带数字前缀的双形态。"""
+    stripped = (value or "").strip().upper()
+    if not stripped:
+        return ()
+    queries = [stripped]
+    normalized = normalize_movie_number(stripped)
+    canonical = _canonical_text_match_key(stripped)
+    if stripped[0].isdigit() and canonical and canonical != normalized:
+        if canonical not in queries:
+            queries.append(canonical)
+        return tuple(queries)
+    plain_match = _PLAIN_SERIES_NUMBER_PATTERN.fullmatch(normalized)
+    if plain_match:
+        series, digits = plain_match.group(1), plain_match.group(2)
+        numeric_prefix = _MGS_NUMERIC_PREFIX_BY_SERIES.get(series)
+        if numeric_prefix:
+            prefixed = f"{numeric_prefix}{series}-{digits}"
+            if prefixed not in queries:
+                queries.append(prefixed)
+    return tuple(queries)
 
 
 def text_matches_movie_number(

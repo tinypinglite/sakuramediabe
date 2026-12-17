@@ -3,6 +3,7 @@
 from src.common.movie_numbers import (
     expand_movie_number_lookup_values,
     movie_number_lookup_values,
+    movie_number_search_queries,
     normalize_movie_number,
     number_contains_keyword,
     parse_movie_number_from_text,
@@ -306,3 +307,26 @@ class TestExpandAndKeywordMatch:
         assert not number_contains_keyword("072625_001", "072625-001")
         assert not number_contains_keyword("072625_001", "072625 - 001")
         assert not number_contains_keyword("SSNI-001", "中文")
+
+
+class TestMovieNumberSearchQueries:
+    def test_mgs_series_expands_both_prefixed_and_unprefixed_queries(self):
+        assert movie_number_search_queries("MIUM-691") == ("MIUM-691", "300MIUM-691")
+        assert movie_number_search_queries("300MIUM-1482") == (
+            "300MIUM-1482",
+            "MIUM-1482",
+        )
+        assert movie_number_search_queries("luxu-077") == ("LUXU-077", "259LUXU-077")
+        assert movie_number_search_queries("259LUXU-077") == (
+            "259LUXU-077",
+            "LUXU-077",
+        )
+        assert movie_number_search_queries("459TEN-001") == ("459TEN-001", "TEN-001")
+
+    def test_non_mgs_and_intrinsic_numeric_series_keep_single_query(self):
+        assert movie_number_search_queries("SSNI-001") == ("SSNI-001",)
+        assert movie_number_search_queries("3DSVR-0123") == ("3DSVR-0123",)
+        assert movie_number_search_queries("24ID-062") == ("24ID-062",)
+        assert movie_number_search_queries("91CM-245") == ("91CM-245",)
+        assert movie_number_search_queries("091026-001") == ("091026-001",)
+        assert movie_number_search_queries("") == ()

@@ -234,6 +234,30 @@ def test_jav_target_movie_number_filters_mismatch_and_falls_back(
         assert scan_event["summary_patch"]["skipped_count"] == len(expected_mismatched)
 
 
+def test_jav_target_movie_number_preserves_numeric_prefix_on_import(
+    test_db, monkeypatch
+):
+    monkeypatch.setattr(settings.media, "allowed_min_video_file_size", 0)
+    library = _library("target-prefixed")
+    movie = Movie.create(movie_number="300MIUM-1482", title="prefixed target")
+    requested: list[str] = []
+    _stub_metadata_batch(monkeypatch, {"300MIUM-1482": movie}, requested=requested)
+
+    result = MediaImportService(
+        provider=_FakeStorage((_source("300MIUM-1482.mp4"),)),
+        catalog_import_service=object(),
+    ).import_from_source(
+        {"source": "dir"},
+        library.id,
+        media_kind="jav",
+        target_movie_number="300MIUM-1482",
+    )
+
+    assert requested == ["300MIUM-1482"]
+    assert (result.imported_count, result.failed_count) == (1, 0)
+    assert Media.select().get().movie.movie_number == "300MIUM-1482"
+
+
 def test_import_source_identity_dedupe_persistence_and_fallback(test_db):
     library = _library("identity")
     observed_during_finalize: list[str | None] = []

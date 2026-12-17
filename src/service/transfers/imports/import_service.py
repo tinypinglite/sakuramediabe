@@ -1003,10 +1003,10 @@ class MediaImportService:
                 and is_supported_video_file_name(item.name)
                 and item.size_bytes >= minimum_video_file_size
                 and (
-                    number := parse_movie_number_from_text(
+                    number := target_movie_number
+                    or parse_movie_number_from_text(
                         f"{item.name} {item.relative_path}"
                     )
-                    or target_movie_number
                 )
             }
             try:
@@ -1060,11 +1060,12 @@ class MediaImportService:
                         movie_number: str | None = None
                         if media_kind == "jav":
                             movie_number = (
-                                parse_movie_number_from_text(
+                                # 经 _filter_target_movie_sources 校验后，目标番号即权威身份，
+                                # 直接沿用避免 300MIUM 等数字前缀被启发式解析剥离。
+                                target_movie_number
+                                or parse_movie_number_from_text(
                                     f"{source.name} {source.relative_path}"
                                 )
-                                # 目标番号是权威身份：启发式解析失败时直接采用，避免解析问题导致丢片。
-                                or target_movie_number
                             )
                         if media_kind == "jav" and not movie_number:
                             failed_count += 1

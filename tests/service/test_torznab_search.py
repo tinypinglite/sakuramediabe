@@ -370,3 +370,91 @@ def test_torznab_search_preserves_prefixed_numbers_and_prefers_release_title(tes
         torznab_client=TorznabClient(client=_FakeHttpClient(body=hd_tag_body)),
     )
     assert [c.release_title for c in hd_candidates] == ["高清无码 [HD1080] 中文字幕"]
+
+
+def test_torznab_search_queries_mgs_prefixed_and_unprefixed_variants_and_dedups(
+    test_db,
+):
+    _seed_indexers()
+    empty_xml = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel><title>empty</title></channel>
+    </rss>
+    """
+    nyaa_prefixed_xml = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>300MIUM-691 1080p</title>
+          <link>magnet:?xt=urn:btih:mium-nyaa-1</link>
+          <torznab:attr name="seeders" value="12" />
+        </item>
+        <item>
+          <title>300MIUM-691 720p</title>
+          <link>magnet:?xt=urn:btih:mium-shared</link>
+          <torznab:attr name="seeders" value="8" />
+        </item>
+      </channel>
+    </rss>
+    """
+    unprefixed_xml = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <item>
+          <title>MIUM-691 720p</title>
+          <link>magnet:?xt=urn:btih:mium-shared</link>
+          <torznab:attr name="seeders" value="8" />
+        </item>
+        <item>
+          <title>MIUM-691 unprefixed only</title>
+          <link>magnet:?xt=urn:btih:mium-plain-1</link>
+          <torznab:attr name="seeders" value="5" />
+        </item>
+      </channel>
+    </rss>
+    """
+
+    class _QueryAwareHttpClient:
+        def __init__(self, responses_by_query: dict[str, str]):
+            self.queries: list[str] = []
+            self.responses_by_query = responses_by_query
+
+        def get(self, url, *, params):
+            if "bad-indexer" in url:
+                raise httpx.ConnectError("down", request=httpx.Request("GET", url))
+            query = str(params["q"])
+            self.queries.append(query)
+            return httpx.Response(
+                200,
+                text=self.responses_by_query.get(query, empty_xml),
+                request=httpx.Request("GET", url, params=params),
+            )
+
+    # 1. 不带前缀 MIUM-691 搜索时，自动补查 300MIUM-691，命中 Nyaa 风格结果且去重。
+    unprefixed_client = _QueryAwareHttpClient(
+        {"MIUM-691": empty_xml, "300MIUM-691": nyaa_prefixed_xml}
+    )
+    candidates = search_service.search_candidates(
+        movie_number="MIUM-691",
+        torznab_client=TorznabClient(client=unprefixed_client),
+    )
+    assert unprefixed_client.queries == ["MIUM-691", "300MIUM-691"]
+    assert [c.source_uri for c in candidates] == [
+        "magnet:?xt=urn:btih:mium-nyaa-1",
+        "magnet:?xt=urn:btih:mium-shared",
+    ]
+
+    # 2. 带前缀 300MIUM-691 搜索时，自动回退查 MIUM-691，两端结果合并并按 source_uri 去重。
+    prefixed_client = _QueryAwareHttpClient(
+        {"300MIUM-691": nyaa_prefixed_xml, "MIUM-691": unprefixed_xml}
+    )
+    prefixed_candidates = search_service.search_candidates(
+        movie_number="300MIUM-691",
+        torznab_client=TorznabClient(client=prefixed_client),
+    )
+    assert prefixed_client.queries == ["300MIUM-691", "MIUM-691"]
+    assert [c.source_uri for c in prefixed_candidates] == [
+        "magnet:?xt=urn:btih:mium-nyaa-1",
+        "magnet:?xt=urn:btih:mium-shared",
+        "magnet:?xt=urn:btih:mium-plain-1",
+    ]
