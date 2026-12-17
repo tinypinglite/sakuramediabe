@@ -19,7 +19,7 @@ Emby.Plugins.JavScraper / MDC）的通用做法：
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from re import Match, Pattern
 from typing import Literal
 
@@ -237,7 +237,7 @@ def movie_number_lookup_values(value: str) -> list[str]:
     for swapped in (stripped.replace("_", "-"), stripped.replace("-", "_")):
         if swapped not in candidates:
             candidates.append(swapped)
-    fc2_match = _FC2_LOOKUP_PATTERN.fullmatch(stripped)
+    fc2_match = _FC2_LOOKUP_PATTERN.fullmatch(stripped.replace(" ", ""))
     if fc2_match:
         video_id = fc2_match.group(1)
         for variant in (
@@ -251,6 +251,84 @@ def movie_number_lookup_values(value: str) -> list[str]:
             if variant not in candidates:
                 candidates.append(variant)
     return candidates
+
+
+def expand_movie_number_lookup_values(values: Iterable[str | None]) -> list[str]:
+    """批量展开番号的等值查询候选集（保序去重），供 UPPER(col).in_(...) 使用。"""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not value:
+            continue
+        for candidate in (
+            *movie_number_lookup_values(value),
+            normalize_movie_number(value),
+        ):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                expanded.append(candidate)
+    return expanded
+
+
+def _canonical_text_match_key(value: str) -> str:
+    """将目标番号归一为与 parse_movie_number_from_text 对齐的比对键。
+
+    仅当识别规则完整消费到串尾且（如有）仅跳过纯数字平台前缀（如 259LUXU-077）时才采纳
+    解析结果，避免截断带后缀或扩展段的番号（如 ABP-123B、ABC-123-1、studio24.05.12）。
+    """
+    stripped = (value or "").strip()
+    if not stripped:
+        return ""
+    for pattern, formatter in MOVIE_NUMBER_PATTERNS:
+        match = pattern.search(stripped)
+        if match is None:
+            continue
+        if match.end() == len(stripped) and (
+            match.start() == 0 or stripped[: match.start()].isdigit()
+        ):
+            return normalize_movie_number(formatter(match))
+        break
+    return normalize_movie_number(stripped)
+
+
+def text_matches_movie_number(
+    text: str,
+    movie_number: str,
+    *,
+    allow_unparsed: bool,
+) -> bool:
+    """判断自由文本（种子标题、文件名、字幕名）是否匹配目标番号。
+
+    两侧对称经规则归一化，避免平台数字前缀（如 259LUXU-077）、补零或无连字符形态
+    只在文本侧折叠导致误杀；解析不出番号时由 allow_unparsed 决定结果。
+    """
+    parsed = parse_movie_number_from_text(text)
+    if not parsed:
+        return allow_unparsed
+    return normalize_movie_number(parsed) == _canonical_text_match_key(movie_number)
+
+
+def number_contains_keyword(movie_number: str | None, term: str) -> bool:
+    """与 SQL 番号搜索同口径的内存子串匹配（大小写、去 -_ 空格、FC2PPV 折叠；纯数字保留分隔符）。"""
+    number = (movie_number or "").strip().upper()
+    normalized_term = (term or "").strip().upper()
+    if not number or not normalized_term:
+        return False
+    if not any(char.isascii() and char.isalnum() for char in normalized_term):
+        return False
+    if re.fullmatch(r"\d+\s*[-_]\s*\d+", normalized_term):
+        compact_numeric = re.sub(r"\s+", "", normalized_term)
+        return compact_numeric in number
+    if normalized_term in number:
+        return True
+    term_key = (
+        normalized_term.replace("-", "").replace("_", "").replace(" ", "")
+    )
+    if term_key.startswith("FC2PPV"):
+        term_key = "FC2" + term_key[len("FC2PPV") :]
+    number_key = number.replace("-", "").replace("_", "").replace(" ", "")
+    number_key = number_key.replace("FC2PPV", "FC2")
+    return term_key in number_key
 
 
 _OTHER_NUMBER_PREFIXES: tuple[str, ...] = (
@@ -312,12 +390,7 @@ def classify_movie_number(value: str) -> MovieNumberKind:
 
 
 def subtitle_matches_movie_number(subtitle_name: str, movie_number: str) -> bool:
-    """字幕文件名解析出的番号与影片番号一致才算配对（纯番号匹配，无同名兜底）。
-
-    不同来源导入共用同一判定：从字幕文件名解析番号，解析不出直接判否；
-    解析出的番号与影片番号经 normalize_movie_number 归一后相等才视为同一部影片的字幕。
-    """
-    parsed = parse_movie_number_from_text(subtitle_name)
-    if not parsed:
-        return False
-    return normalize_movie_number(parsed) == normalize_movie_number(movie_number)
+    """字幕文件名解析出的番号与影片番号一致才算配对（纯番号匹配，无同名兜底）。"""
+    return text_matches_movie_number(
+        subtitle_name, movie_number, allow_unparsed=False
+    )

@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
-from peewee import JOIN, fn
+from peewee import JOIN
 
 from src.common.errors import ApiError
+from src.common.movie_numbers import normalize_movie_number
 from src.common.runtime_time import utc_now_for_db
 from src.model import (
     PLAYLIST_KIND_FAVORITES,
@@ -53,7 +54,8 @@ from src.service.catalog.plugin_sources import (
 )
 from src.service.helpers import (
     find_movie_by_number,
-    require_record,
+    movie_number_in_expression,
+    require_movie_by_number,
     with_movie_card_relations,
 )
 from src.service.playback import media_playback_service
@@ -64,13 +66,7 @@ from src.service.playback.media_read_service import (
 
 
 def _require_movie(movie_number: str) -> Movie:
-    return require_record(
-        Movie,
-        Movie.movie_number == movie_number,
-        error_code="movie_not_found",
-        error_message="影片不存在",
-        error_details={"movie_number": movie_number},
-    )
+    return require_movie_by_number(movie_number)
 
 
 def require_movie_by_normalized_number(movie_number: str) -> tuple[Movie, str]:
@@ -140,11 +136,7 @@ def get_merged_playback(
 
 def get_movie_detail(movie_number: str) -> MovieDetailResource:
     query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-    movie = query.where(Movie.movie_number == movie_number).get_or_none()
-    if movie is None:
-        raise ApiError(
-            404, "movie_not_found", "影片不存在", {"movie_number": movie_number}
-        )
+    movie = require_movie_by_number(movie_number, query=query)
 
     tags = [
         TagResource(tag_id=tag.id, name=tag.name)
@@ -201,7 +193,7 @@ def mark_movie_collection_type(
     matched_movie_ids = [
         movie.id
         for movie in Movie.select(Movie.id).where(
-            fn.UPPER(Movie.movie_number).in_(movie_number_keys)
+            movie_number_in_expression(Movie.movie_number, movie_number_keys)
         )
     ]
     if not matched_movie_ids:
@@ -223,10 +215,10 @@ def get_movie_reviews(
     page_size: int = 20,
     sort: MovieReviewSort = MovieReviewSort.RECENTLY,
 ) -> list[PluginMovieReview]:
-    _require_movie(movie_number)
+    movie = _require_movie(movie_number)
     try:
         return MovieReviewSourceService.fetch(
-            movie_number, page=page, page_size=page_size, sort=sort.value
+            movie.movie_number, page=page, page_size=page_size, sort=sort.value
         )
     except MovieReviewsUnavailable as exc:
         raise ApiError(
@@ -242,11 +234,15 @@ def set_blacklisted(payload: MovieBlacklistBatchRequest, *, blacklisted: bool) -
     with get_database().atomic():
         movies = list(
             Movie.select()
-            .where(fn.UPPER(Movie.movie_number).in_(ordered_keys))
+            .where(movie_number_in_expression(Movie.movie_number, ordered_keys))
             .order_by(Movie.id)
             .for_update()
         )
-        matched_keys = {movie.movie_number.strip().upper() for movie in movies}
+        matched_keys = {
+            normalize_movie_number(movie.movie_number)
+            or movie.movie_number.strip().upper()
+            for movie in movies
+        }
         missing = [
             display_by_key[key] for key in ordered_keys if key not in matched_keys
         ]
@@ -373,4 +369,4 @@ def set_watch_state(movie_number: str, state: str) -> MovieWatchStateResource:
                 MediaProgress.media.in_([media.id for media in media_items])
             ).execute()
 
-    return MovieWatchStateResource(movie_number=movie_number, state=state)
+    return MovieWatchStateResource(movie_number=movie.movie_number, state=state)

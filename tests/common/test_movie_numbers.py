@@ -1,10 +1,13 @@
 """番号匹配保留纯数字分隔符，其他番号保持已有宽松规则。"""
 
 from src.common.movie_numbers import (
+    expand_movie_number_lookup_values,
     movie_number_lookup_values,
     normalize_movie_number,
+    number_contains_keyword,
     parse_movie_number_from_text,
     subtitle_matches_movie_number,
+    text_matches_movie_number,
 )
 
 
@@ -226,3 +229,80 @@ def test_subtitle_pairing_preserves_numeric_separator():
         assert subtitle_matches_movie_number(number + ".srt", number)
         assert not subtitle_matches_movie_number(other + ".srt", number)
     assert subtitle_matches_movie_number("ABC-123.srt", "ABC_123")
+    assert subtitle_matches_movie_number("259LUXU-077.srt", "259LUXU-077")
+
+
+class TestTextMatchesMovieNumber:
+    def test_symmetric_parsing_handles_fc2_prefix_padding_and_missing_dash(self):
+        assert text_matches_movie_number(
+            "FC2-PPV-5006412 1080p", "FC2-5006412", allow_unparsed=True
+        )
+        assert text_matches_movie_number(
+            "FC2 5006412 720p", "FC2-PPV-5006412", allow_unparsed=True
+        )
+        assert text_matches_movie_number(
+            "259LUXU-077 1080p", "259LUXU-077", allow_unparsed=True
+        )
+        assert text_matches_movie_number(
+            "LUXU-077 1080p", "259LUXU-077", allow_unparsed=True
+        )
+        assert text_matches_movie_number(
+            "SSNI-001 1080p", "SSNI001", allow_unparsed=True
+        )
+        assert text_matches_movie_number(
+            "HEYZO-0024 1080p", "HEYZO-24", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "072625-001 1080p", "072625_001", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "FC2-PPV-5006413 1080p", "FC2-PPV-5006412", allow_unparsed=True
+        )
+
+    def test_does_not_truncate_suffixed_or_non_standard_target_numbers(self):
+        assert not text_matches_movie_number(
+            "ABP-123 1080p", "ABP-123B", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "ABC-123-2 1080p", "ABC-123-1", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "HEYDOUGA-4030-PPV9999 1080p",
+            "HEYDOUGA-4030-PPV2113",
+            allow_unparsed=True,
+        )
+        assert not text_matches_movie_number(
+            "studio24.09.30.mp4", "studio24.05.12", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "MBD-0001 1080p", "S2MBD-0001", allow_unparsed=True
+        )
+
+    def test_unparseable_text_respects_allow_unparsed_flag(self):
+        assert text_matches_movie_number(
+            "untitled release", "SSNI-001", allow_unparsed=True
+        )
+        assert not text_matches_movie_number(
+            "untitled release", "SSNI-001", allow_unparsed=False
+        )
+
+
+class TestExpandAndKeywordMatch:
+    def test_expand_movie_number_lookup_values_dedups_and_includes_fc2_aliases(self):
+        expanded = expand_movie_number_lookup_values(
+            ["FC2-5006412", "fc2-ppv-5006412", "FC2 - PPV - 5006412", "", None]
+        )
+        assert "FC2-5006412" in expanded
+        assert "FC2-PPV-5006412" in expanded
+        assert len(expanded) == len(set(expanded))
+        assert "FC2-PPV-5006412" in movie_number_lookup_values("FC2 - PPV - 5006412")
+
+    def test_number_contains_keyword_folds_fc2_and_separators_but_keeps_numeric_sep(self):
+        assert number_contains_keyword("FC2-PPV-5006412", "fc2-5006412")
+        assert number_contains_keyword("FC2-PPV-5006412", "PPV-5006412")
+        assert number_contains_keyword("FC2-5006412", "FC2 PPV 5006412")
+        assert number_contains_keyword("SSNI-001", "ssni001")
+        assert number_contains_keyword("072625_001", "072625_001")
+        assert not number_contains_keyword("072625_001", "072625-001")
+        assert not number_contains_keyword("072625_001", "072625 - 001")
+        assert not number_contains_keyword("SSNI-001", "中文")

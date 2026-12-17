@@ -30,6 +30,7 @@ from src.common.media_paths import (
     movie_asset_relative_dir,
     normalize_asset_dir_name,
 )
+from src.common.movie_numbers import classify_movie_number
 from src.common.runtime_time import utc_now_for_db
 from src.model import Image, Movie, MoviePlotImage, get_database
 from src.plugins.image_delivery import resolve_plugin_image_path
@@ -47,7 +48,6 @@ GFRIENDS_RAW_HOST = "raw.githubusercontent.com"
 # 这些番号的封面都是单张横图（FC2 / HEYZO / 欧美流媒体日期命名 / 素人纯数字编号），
 # 不存在实体盘双页合订结构；按"合订封面书脊"裁出的右半只是普通切片，禁止生成薄封面。
 THIN_COVER_SKIP_NUMBER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^FC2-", re.IGNORECASE),
     re.compile(r"^HEYZO-", re.IGNORECASE),
     re.compile(r"^[a-z][a-z0-9]*\.\d{2,4}\.\d{2}\.\d{2}", re.IGNORECASE),
     re.compile(r"^\d+[-_]\d+"),
@@ -70,6 +70,8 @@ class _ImageWriteConflict(Exception):
 
 def should_skip_thin_cover_crop(movie_number: str) -> bool:
     number = (movie_number or "").strip()
+    if classify_movie_number(number) == "fc2":
+        return True
     return any(pattern.match(number) for pattern in THIN_COVER_SKIP_NUMBER_PATTERNS)
 
 

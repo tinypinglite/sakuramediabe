@@ -42,6 +42,7 @@ from src.schema.playback.clips import (
     MediaClipUpdateRequest,
 )
 from src.service.helpers import (
+    movie_number_in_expression,
     require_by_id,
     require_record,
     resolve_sort,
@@ -342,7 +343,11 @@ def list_media_clips(
     # 按番号过滤片段：MediaClip.movie_number 为来源快照列，来源删除后仍可命中。
     normalized_movie_number = (movie_number or "").strip()
     if normalized_movie_number:
-        query = query.where(MediaClip.movie_number == normalized_movie_number)
+        query = query.where(
+            movie_number_in_expression(
+                MediaClip.movie_number, [normalized_movie_number]
+            )
+        )
     for condition in keyword_conditions(
         split_search_terms(keyword, error_code="invalid_media_clip_filter"),
         number_column=MediaClip.movie_number,

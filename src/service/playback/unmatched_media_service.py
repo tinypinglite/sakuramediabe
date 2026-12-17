@@ -46,7 +46,11 @@ from src.service.catalog.movie_metadata_service import CatalogImportService
 from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.catalog.tag_service import resolve_tag_name
-from src.service.helpers import find_movie_by_number, validate_page
+from src.service.helpers import (
+    find_movie_by_number,
+    normalized_number_contains,
+    validate_page,
+)
 from src.service.playback import media_tag_service, media_thumbnail_service
 from src.service.playback.operation_locks import MEDIA_LOCK, media_operation_lock
 from src.service.playback.provider_helpers import (
@@ -150,11 +154,15 @@ def list_unmatched(
         query = query.where(Media.match_error_reason == reason.strip())
     if search and search.strip():
         kw = search.strip()
-        query = query.where(
+        search_condition = (
             Media.file_name.contains(kw)
             | Media.relative_path.contains(kw)
             | Media.parsed_movie_number.contains(kw)
         )
+        number_condition = normalized_number_contains(Media.parsed_movie_number, kw)
+        if number_condition is not None:
+            search_condition = search_condition | number_condition
+        query = query.where(search_condition)
 
     total = query.count()
     rows = list(

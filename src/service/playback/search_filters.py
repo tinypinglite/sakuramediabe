@@ -7,28 +7,14 @@
 """
 
 import operator
-import re
 from collections.abc import Sequence
 from functools import reduce
 
 import peewee
-from peewee import fn
 
+from src.service.helpers import normalized_number_contains
 
-def normalized_number_contains(column, term: str):
-    """番号列的子串匹配表达式；词里没有任何 ASCII 字母数字时返回 None。"""
-    normalized = term.strip().upper()
-    if not any(char.isascii() and char.isalnum() for char in normalized):
-        return None
-    if re.fullmatch(r"\d+[-_]\d+", normalized):
-        return column.contains(normalized)
-    key = normalized.replace("-", "").replace("_", "")
-    if key.startswith("FC2PPV"):
-        key = "FC2" + key[len("FC2PPV") :]
-    expression = fn.REPLACE(
-        fn.UPPER(fn.TRANSLATE(column, "-_", "")), "FC2PPV", "FC2"
-    )
-    return expression.contains(key)
+__all__ = ["keyword_conditions", "normalized_number_contains"]
 
 
 def keyword_conditions(

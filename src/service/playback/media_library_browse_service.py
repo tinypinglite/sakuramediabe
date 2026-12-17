@@ -10,6 +10,7 @@ from peewee import JOIN
 
 from src.common import build_signed_media_url
 from src.common.errors import ApiError
+from src.common.movie_numbers import number_contains_keyword
 from src.model import (
     LIBRARY_CONTENT_KIND_JAV,
     LIBRARY_MODE_EXTERNAL_SCAN,
@@ -371,7 +372,13 @@ def browse_folders(
             if keyword in _media_display_title(item[0]).casefold()
             or keyword in item[0].file_name.casefold()
             or keyword in item[2].casefold()
-            or (item[0].movie_number and keyword in item[0].movie_number.casefold())
+            or (
+                item[0].movie_number
+                and (
+                    keyword in item[0].movie_number.casefold()
+                    or number_contains_keyword(item[0].movie_number, keyword)
+                )
+            )
         ]
 
     selected.sort(

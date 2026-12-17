@@ -7,6 +7,7 @@
 from peewee import EXCLUDED, JOIN, Case, fn
 
 from src.common.errors import ApiError
+from src.common.movie_numbers import normalize_movie_number
 from src.common.runtime_time import utc_now_for_db
 from src.i18n.playlist_names import system_playlist_reserved_names
 from src.model import (
@@ -48,9 +49,11 @@ from src.service.helpers import (
     build_ordered_expressions,
     count_by_owner,
     ensure_unique_name,
+    find_movie_by_number,
+    load_movies_by_numbers,
     playable_exists_expression,
     require_by_id,
-    require_record,
+    require_movie_by_number,
     with_movie_card_relations,
 )
 
@@ -539,13 +542,7 @@ def _upsert_playlist_movies(playlist: Playlist, movie_ids: list[int]) -> None:
 
 def add_movie_to_playlist(playlist_id: int, movie_number: str) -> None:
     playlist = _require_member_mutable_playlist(playlist_id)
-    movie = require_record(
-        Movie,
-        Movie.movie_number == movie_number,
-        error_code="movie_not_found",
-        error_message="Movie not found",
-        error_details={"movie_number": movie_number},
-    )
+    movie = require_movie_by_number(movie_number, error_message="Movie not found")
     _upsert_playlist_movies(playlist, [movie.id])
 
 
@@ -555,22 +552,23 @@ def add_movies_to_playlist(
 ) -> PlaylistMovieBatchAddResponse:
     """批量加入影片；不存在的番号跳过，其余成员幂等写入。"""
     playlist = _require_member_mutable_playlist(playlist_id)
-    movies_by_number = {
-        movie.movie_number: movie
-        for movie in Movie.select().where(Movie.movie_number.in_(movie_numbers))
-    }
-    found_numbers = [n for n in movie_numbers if n in movies_by_number]
-    skipped = [
-        PlaylistMovieBatchAddSkippedItem(movie_number=n, reason="movie_not_found")
-        for n in movie_numbers
-        if n not in movies_by_number
-    ]
-    _upsert_playlist_movies(
-        playlist, [movies_by_number[number].id for number in found_numbers]
-    )
+    movies_by_key = load_movies_by_numbers(movie_numbers)
+    found_movies: list[Movie] = []
+    skipped: list[PlaylistMovieBatchAddSkippedItem] = []
+    for n in movie_numbers:
+        movie = movies_by_key.get(normalize_movie_number(n) or n)
+        if movie is None:
+            skipped.append(
+                PlaylistMovieBatchAddSkippedItem(
+                    movie_number=n, reason="movie_not_found"
+                )
+            )
+        else:
+            found_movies.append(movie)
+    _upsert_playlist_movies(playlist, [movie.id for movie in found_movies])
     return PlaylistMovieBatchAddResponse(
         requested_count=len(movie_numbers),
-        updated_count=len(found_numbers),
+        updated_count=len(found_movies),
         skipped_count=len(skipped),
         skipped=skipped,
     )
@@ -578,7 +576,7 @@ def add_movies_to_playlist(
 
 def remove_movie_from_playlist(playlist_id: int, movie_number: str) -> None:
     playlist = _require_member_mutable_playlist(playlist_id)
-    movie = Movie.get_or_none(Movie.movie_number == movie_number)
+    movie = find_movie_by_number(movie_number)
     if movie is None:
         return
     deleted_count = (

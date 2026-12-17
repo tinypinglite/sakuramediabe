@@ -27,7 +27,7 @@ from src.schema.catalog.subtitles import (
     SubtitleImportStatus,
     SubtitleReadError,
 )
-from src.service.helpers import find_movie_by_number, require_record
+from src.service.helpers import find_movie_by_number, require_movie_by_number
 
 MAX_SUBTITLE_CONTENT_BYTES = 10 * 1024 * 1024
 
@@ -132,13 +132,7 @@ def read_subtitle_content(movie_id: int, subtitle_id: int) -> SubtitleContent:
 
 
 def get_movie_subtitles(movie_number: str) -> MovieSubtitleListResource:
-    movie = require_record(
-        Movie,
-        Movie.movie_number == movie_number,
-        error_code="movie_not_found",
-        error_message="影片不存在",
-        error_details={"movie_number": movie_number},
-    )
+    movie = require_movie_by_number(movie_number)
     items: list[MovieSubtitleItemResource] = []
     for subtitle in _subtitle_query(movie):
         try:

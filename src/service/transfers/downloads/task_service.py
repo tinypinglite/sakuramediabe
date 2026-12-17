@@ -11,6 +11,7 @@ from src.common.media_import_status import (
     IMPORT_STATUS_RUNNING,
     IMPORT_STATUS_SKIPPED,
 )
+from src.common.movie_numbers import normalize_movie_number
 from src.i18n import translate
 from src.model import (
     DownloadResourceBlacklist,
@@ -30,7 +31,11 @@ from src.schema.transfers.downloads import (
     DownloadTaskImportResponse,
     DownloadTaskResource,
 )
-from src.service.helpers import validate_page, with_movie_card_relations
+from src.service.helpers import (
+    load_movies_by_numbers,
+    movie_number_in_expression,
+    validate_page,
+)
 from src.service.playback.provider_helpers import provider_error, storage_provider
 from src.service.transfers.downloads.common import (
     download_provider,
@@ -127,11 +132,14 @@ def _load_movies_for_tasks(tasks) -> dict[str, Movie]:
     numbers = list({task.movie for task in tasks if task.movie})
     if not numbers:
         return {}
-    movies, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-    return {
-        movie.movie_number: movie
-        for movie in movies.where(Movie.movie_number.in_(numbers))
-    }
+    movies_by_key = load_movies_by_numbers(numbers, with_card_relations=True)
+    resolved: dict[str, Movie] = {}
+    for number in numbers:
+        key = normalize_movie_number(number) or number
+        movie = movies_by_key.get(key)
+        if movie is not None:
+            resolved[number] = movie
+    return resolved
 
 
 def _load_blacklistable_task_ids(tasks) -> set[int]:
@@ -179,7 +187,9 @@ def list_tasks(
     if client_id is not None:
         query = query.where(DownloadTask.client == client_id)
     if movie_number and movie_number.strip():
-        query = query.where(DownloadTask.movie == movie_number.strip())
+        query = query.where(
+            movie_number_in_expression(DownloadTask.movie, [movie_number])
+        )
     normalized_states = normalize_state_filters(state, field_name="state")
     if normalized_states is not None:
         query = query.where(DownloadTask.state.in_(tuple(sorted(normalized_states))))

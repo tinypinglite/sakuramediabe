@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from peewee import Case, fn
 
 from src.common.errors import ApiError
+from src.common.movie_numbers import normalize_movie_number
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.model import DownloadTask, Image, Media, Movie, get_database
@@ -28,7 +29,9 @@ from src.service.helpers import (
     build_ordered_expressions,
     count_by_owner,
     media_exists_expression,
-    require_record,
+    movie_number_in_expression,
+    normalized_number_contains,
+    require_movie_by_number,
     unfinished_import_download_task_exists_expression,
     validate_page,
 )
@@ -193,13 +196,7 @@ def recover_interrupted_running_movies() -> int:
 
 
 def _require_movie(movie_number: str) -> Movie:
-    return require_record(
-        Movie,
-        Movie.movie_number == movie_number,
-        error_code="movie_not_found",
-        error_message="影片不存在",
-        error_details={"movie_number": movie_number},
-    )
+    return require_movie_by_number(movie_number)
 
 
 def set_subscription(movie_number: str, subscribed: bool) -> None:
@@ -240,9 +237,15 @@ def _resolve_batch_movies(
     if not ordered_keys:
         return [], []
     matched_movies = list(
-        Movie.select().where(fn.UPPER(Movie.movie_number).in_(ordered_keys))
+        Movie.select().where(
+            movie_number_in_expression(Movie.movie_number, ordered_keys)
+        )
     )
-    matched_keys = {movie.movie_number.strip().upper() for movie in matched_movies}
+    matched_keys = {
+        normalize_movie_number(movie.movie_number)
+        or movie.movie_number.strip().upper()
+        for movie in matched_movies
+    }
     skipped = [
         MovieSubscriptionSkippedItem(
             movie_number=display_by_key[key],
@@ -396,7 +399,13 @@ def list_subscriptions(
     normalized_search = (search or "").strip()
     if normalized_search:
         keyword = f"%{normalized_search}%"
-        query = query.where((Movie.movie_number**keyword) | (Movie.title**keyword))
+        search_condition = Movie.title**keyword
+        number_condition = normalized_number_contains(
+            Movie.movie_number, normalized_search
+        )
+        if number_condition is not None:
+            search_condition = number_condition | search_condition
+        query = query.where(search_condition)
 
     total = query.count()
     sort_field, direction = SUBSCRIPTION_SORT_EXPRESSIONS[sort]
@@ -470,12 +479,7 @@ def _build_items(
     )
     movie_numbers = [movie.movie_number for movie in ordered_movies]
     media_counts = count_by_owner(Media, Media.movie, movie_numbers)
-    failed_task_counts = count_by_owner(
-        DownloadTask,
-        DownloadTask.movie,
-        movie_numbers,
-        DownloadTask.state == "failed",
-    )
+    failed_task_counts = _failed_task_counts(movie_numbers)
     import_status_by_movie = _latest_import_status(movie_numbers)
     attempt_limit = settings.downloads.subscription_search_stale_attempt_limit
     return [
@@ -494,12 +498,36 @@ def _build_items(
             last_searched_at=movie.subscription_search_last_attempted_at,
             last_error_code=movie.subscription_search_error_code,
             last_error=movie.subscription_search_last_error,
-            import_status=import_status_by_movie.get(movie.movie_number),
-            dead_download_task_count=failed_task_counts.get(movie.movie_number, 0),
+            import_status=import_status_by_movie.get(
+                normalize_movie_number(movie.movie_number) or movie.movie_number
+            ),
+            dead_download_task_count=failed_task_counts.get(
+                normalize_movie_number(movie.movie_number) or movie.movie_number, 0
+            ),
             media_count=media_counts.get(movie.movie_number, 0),
         )
         for movie in ordered_movies
     ]
+
+
+def _failed_task_counts(movie_numbers: list[str]) -> dict[str, int]:
+    if not movie_numbers:
+        return {}
+    counts: dict[str, int] = {}
+    rows = (
+        DownloadTask.select(DownloadTask.movie, fn.COUNT(DownloadTask.id))
+        .where(
+            movie_number_in_expression(DownloadTask.movie, movie_numbers),
+            DownloadTask.state == "failed",
+        )
+        .group_by(DownloadTask.movie)
+        .tuples()
+    )
+    for movie_number, count in rows:
+        key = normalize_movie_number(movie_number or "") or (movie_number or "")
+        if key:
+            counts[key] = counts.get(key, 0) + int(count)
+    return counts
 
 
 def _latest_import_status(movie_numbers: list[str]) -> dict[str, str]:
@@ -509,16 +537,17 @@ def _latest_import_status(movie_numbers: list[str]) -> dict[str, str]:
     tasks = (
         DownloadTask.select(DownloadTask.movie, DownloadTask.import_status)
         .where(
-            DownloadTask.movie.in_(movie_numbers),
+            movie_number_in_expression(DownloadTask.movie, movie_numbers),
             DownloadTask.state.in_(("queued", "downloading", "completed")),
         )
         .order_by(
-            DownloadTask.movie,
             DownloadTask.created_at.desc(),
             DownloadTask.id.desc(),
         )
         .tuples()
     )
     for movie_number, import_status in tasks:
-        statuses.setdefault(movie_number, import_status)
+        key = normalize_movie_number(movie_number or "") or (movie_number or "")
+        if key:
+            statuses.setdefault(key, import_status)
     return statuses

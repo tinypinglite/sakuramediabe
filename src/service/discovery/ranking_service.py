@@ -8,10 +8,7 @@ import peewee
 from loguru import logger
 
 from src.common.errors import ApiError
-from src.common.movie_numbers import (
-    movie_number_lookup_values,
-    normalize_movie_number,
-)
+from src.common.movie_numbers import normalize_movie_number
 from src.common.runtime_time import utc_now_for_db
 from src.i18n.text import resolve_text
 from src.model import Movie, RankingItem, get_database
@@ -28,6 +25,7 @@ from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.helpers import (
     apply_numeric_range_filters,
     emit_progress,
+    load_movies_by_numbers,
     resolve_sort_expression,
 )
 
@@ -377,24 +375,10 @@ def _sync_board_period(
     # 批量查本地已有影片：榜单上大多数番号都已入库，命中后直接复用 Movie.id 写榜单条目，
     # 避免逐部走元数据插件。watched/want/comment/score 等会变化的互动字段由
     # 对应的来源插件任务负责刷新，排行榜任务不再重复拉详情。
-    existing_movies: dict[str, Movie] = {}
-    if movie_numbers:
-        # 榜单源与元数据插件可能使用不同番号形态（如 FC2-* / FC2-PPV-*），
-        # 用归一化 key 命中本地影片，避免同一部影片反复走元数据导入链。
-        lookup_values = sorted(
-            {
-                candidate.upper()
-                for movie_number in movie_numbers
-                for candidate in movie_number_lookup_values(movie_number)
-            }
-        )
-        if lookup_values:
-            existing_movies = {
-                normalize_movie_number(movie.movie_number) or movie.movie_number: movie
-                for movie in Movie.select(
-                    Movie.id, Movie.movie_number, Movie.metadata_source
-                ).where(peewee.fn.UPPER(Movie.movie_number).in_(lookup_values))
-            }
+    existing_movies = load_movies_by_numbers(
+        movie_numbers,
+        fields=(Movie.id, Movie.movie_number, Movie.metadata_source),
+    )
 
     if on_progress is not None and total_movies > 0:
         on_progress(

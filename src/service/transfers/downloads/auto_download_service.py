@@ -27,6 +27,7 @@ from src.service.catalog.movie_subscription_service import (
     SubscriptionSearchError,
 )
 from src.service.helpers import (
+    download_task_matches_movie_expression,
     media_exists_expression,
     unfinished_import_download_task_exists_expression,
 )
@@ -137,7 +138,7 @@ def _candidate_client_ids(candidate) -> list[int]:
 
 
 def _select_candidate_ids() -> list[int]:
-    movie_match = DownloadTask.movie == Movie.movie_number
+    movie_match = download_task_matches_movie_expression()
     ongoing_tasks = DownloadTask.select(DownloadTask.id).where(
         movie_match & DownloadTask.state.in_(("queued", "downloading"))
     )

@@ -26,7 +26,7 @@ from src.schema.transfers.downloads import (
     DownloadRequestCreateResponse,
     DownloadTaskResource,
 )
-from src.service.helpers import find_movie_by_number
+from src.service.helpers import find_movie_by_number, movie_number_in_expression
 from src.service.playback.provider_helpers import provider_error
 from src.service.transfers.downloads.common import (
     clear_client_quota_exhausted,
@@ -71,7 +71,7 @@ def _clear_media_replacement_pending(movie_number: str | None) -> None:
     if not movie_number:
         return
     Movie.update(media_replacement_pending=False).where(
-        Movie.movie_number == movie_number,
+        movie_number_in_expression(Movie.movie_number, [movie_number]),
         Movie.media_replacement_pending == True,
     ).execute()
 
@@ -282,6 +282,9 @@ def create_request(
         "invalid_download_request_movie_number",
         "movie_number cannot be empty",
     )
+    existing_movie = find_movie_by_number(movie_number)
+    if existing_movie is not None:
+        movie_number = existing_movie.movie_number
     source_uri = validate_non_empty(
         payload.candidate.source_uri,
         "invalid_download_request_candidate",

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import operator
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -14,7 +13,7 @@ from functools import reduce
 
 from peewee import JOIN, SQL, Case, fn
 
-from src.common import parse_movie_number_from_text
+from src.common import normalize_movie_number, parse_movie_number_from_text
 from src.common.errors import ApiError
 from src.common.han_variants import han_script_variants
 from src.common.runtime_time import runtime_now, utc_now_for_db
@@ -56,6 +55,8 @@ from src.service.catalog.plugin_sources import MovieStatsSourceService
 from src.service.helpers import (
     apply_numeric_range_filters,
     build_ordered_expressions,
+    movie_number_search_target,
+    normalized_number_contains,
     playable_exists_expression,
     resolve_sort_expression,
     with_movie_card_relations,
@@ -322,11 +323,12 @@ def resolution_exists_expression(
 def dedup_movie_number_keys(
     movie_numbers: list[str],
 ) -> tuple[list[str], dict[str, str]]:
-    """批量入参按大小写不敏感精确 key（strip+upper）去重，不做 '_'/'-' 互换。"""
+    """批量入参按归一化匹配键去重（兼容 FC2-PPV 别名与大小写，纯数字保留分隔符）。"""
     ordered_keys: list[str] = []
     display_by_key: dict[str, str] = {}
     for movie_number in movie_numbers:
-        key = (movie_number or "").strip().upper()
+        raw = (movie_number or "").strip()
+        key = normalize_movie_number(raw) or raw.upper()
         if not key or key in display_by_key:
             continue
         display_by_key[key] = movie_number
@@ -710,18 +712,7 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
 
 
 def _number_search_target(term: str):
-    normalized = term.strip().upper()
-    if not any(char.isascii() and char.isalnum() for char in normalized):
-        return None, ""
-    if re.fullmatch(r"\d+[-_]\d+", normalized):
-        return Movie.movie_number, normalized
-    key = normalized.replace("-", "").replace("_", "")
-    if key.startswith("FC2PPV"):
-        key = "FC2" + key[len("FC2PPV") :]
-    expression = fn.REPLACE(
-        fn.UPPER(fn.TRANSLATE(Movie.movie_number, "-_", "")), "FC2PPV", "FC2"
-    )
-    return expression, key
+    return movie_number_search_target(Movie.movie_number, term)
 
 
 def _search_term_conditions(term: str) -> list:
@@ -730,9 +721,9 @@ def _search_term_conditions(term: str) -> list:
         Movie.maker_name.contains(term),
         Movie.director_name.contains(term),
     ]
-    number_expression, number_key = _number_search_target(term)
-    if number_expression is not None:
-        conditions.append(number_expression.contains(number_key))
+    number_condition = normalized_number_contains(Movie.movie_number, term)
+    if number_condition is not None:
+        conditions.append(number_condition)
     series_ids = [
         series.id
         for series in MovieSeries.select(MovieSeries.id).where(

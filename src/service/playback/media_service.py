@@ -55,8 +55,10 @@ from src.service.catalog import image_cleanup_service
 from src.service.collections import playlist_service
 from src.service.discovery import get_qdrant_thumbnail_store
 from src.service.helpers import (
+    normalized_number_contains,
     paginate,
     require_by_id,
+    require_movie_by_number,
     resolve_sort_expression,
     validate_page,
     with_movie_card_relations,
@@ -358,13 +360,11 @@ def list_multi_version_movies(
 
 
 def mark_multi_version_processed(movie_number: str, media_ids: Sequence[int]) -> None:
-    movie = Movie.get_or_none(Movie.movie_number == movie_number)
-    if movie is None:
-        raise ApiError(404, "movie_not_found", "影片不存在")
+    movie = require_movie_by_number(movie_number)
     current_ids = [
         media_id
         for (media_id,) in Media.select(Media.id)
-        .where(Media.movie == movie_number)
+        .where(Media.movie == movie.movie_number)
         .order_by(Media.id.asc())
         .tuples()
     ]
@@ -375,9 +375,7 @@ def mark_multi_version_processed(movie_number: str, media_ids: Sequence[int]) ->
 
 
 def clear_multi_version_processed(movie_number: str) -> None:
-    movie = Movie.get_or_none(Movie.movie_number == movie_number)
-    if movie is None:
-        raise ApiError(404, "movie_not_found", "影片不存在")
+    movie = require_movie_by_number(movie_number)
     Movie.update(multi_version_processed_snapshot=None).where(Movie.id == movie.id).execute()
 
 
@@ -619,12 +617,17 @@ def list_invalid_media(
     base_query = _media_list_query().where(Media.valid == False)
     normalized = (search or "").strip()
     if normalized:
-        base_query = base_query.where(
-            (Movie.movie_number.contains(normalized))
-            | (Movie.title.contains(normalized))
+        search_condition = (
+            (Movie.title.contains(normalized))
             | (VideoItem.title.contains(normalized))
             | (Media.file_name.contains(normalized))
         )
+        number_condition = normalized_number_contains(
+            Movie.movie_number, normalized
+        )
+        if number_condition is not None:
+            search_condition = number_condition | search_condition
+        base_query = base_query.where(search_condition)
     return paginate(
         base_query.order_by(Media.updated_at.desc(), Media.id.desc()),
         page,

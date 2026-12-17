@@ -17,6 +17,10 @@ from src.common.media_import_status import (
     IMPORT_STATUS_RUNNING,
     UNFINISHED_IMPORT_STATUSES,
 )
+from src.common.movie_numbers import (
+    normalize_movie_number,
+    number_contains_keyword,
+)
 from src.i18n import translate
 from src.model import (
     DownloadClient,
@@ -45,7 +49,11 @@ from src.schema.transfers.downloads import (
     DownloadResourceProtocol,
     DownloadResourceProtocolCounts,
 )
-from src.service.helpers import validate_page, with_movie_card_relations
+from src.service.helpers import (
+    load_movies_by_numbers,
+    movie_number_in_expression,
+    validate_page,
+)
 from src.service.playback.provider_helpers import provider_error
 from src.service.system.activity import task_runs
 from src.service.transfers.downloads import request_service
@@ -343,7 +351,7 @@ def _load_availability_maps(
     set[int],
 ]:
     jav_numbers = {
-        (group.representative.movie_number or "").strip().upper()
+        (group.representative.movie_number or "").strip()
         for group in groups
         if (group.representative.movie_number or "").strip()
     }
@@ -366,29 +374,32 @@ def _load_availability_maps(
             .where(
                 Media.valid == True,
                 Media.movie.is_null(False),
-                fn.UPPER(Media.movie).in_(tuple(jav_numbers)),
+                movie_number_in_expression(Media.movie, jav_numbers),
             )
             .dicts()
         ):
-            number = str(row["movie_number"]).strip().upper()
+            number_key = normalize_movie_number(str(row["movie_number"]))
+            if not number_key:
+                continue
             lib_name = str(row.get("library_name") or "").strip()
             if lib_name:
-                _append_unique(valid_libs_by_movie.setdefault(number, []), lib_name)
+                _append_unique(valid_libs_by_movie.setdefault(number_key, []), lib_name)
             else:
-                valid_libs_by_movie.setdefault(number, [])
+                valid_libs_by_movie.setdefault(number_key, [])
 
         for (movie_number,) in (
             DownloadTask.select(DownloadTask.movie)
             .where(
                 DownloadTask.movie.is_null(False),
-                fn.UPPER(DownloadTask.movie).in_(tuple(jav_numbers)),
+                movie_number_in_expression(DownloadTask.movie, jav_numbers),
                 _active_download_task_condition(),
             )
             .distinct()
             .tuples()
         ):
-            if movie_number:
-                active_movies.add(str(movie_number).strip().upper())
+            number_key = normalize_movie_number(str(movie_number or ""))
+            if number_key:
+                active_movies.add(number_key)
 
     valid_libs_by_task: dict[int, list[str]] = {}
     active_video_tasks: set[int] = set()
@@ -433,11 +444,12 @@ def _resolve_availability(
     valid_libs_by_task: dict[int, list[str]],
     active_video_tasks: set[int],
 ) -> tuple[DownloadResourceAvailability, list[str]]:
-    movie_number = (group.representative.movie_number or "").strip().upper()
-    if movie_number:
-        if movie_number in valid_libs_by_movie:
-            return "available", sorted(valid_libs_by_movie[movie_number])
-        if movie_number in active_movies:
+    raw_number = (group.representative.movie_number or "").strip()
+    movie_key = normalize_movie_number(raw_number) or raw_number
+    if movie_key:
+        if movie_key in valid_libs_by_movie:
+            return "available", sorted(valid_libs_by_movie[movie_key])
+        if movie_key in active_movies:
             return "downloading", []
         return "missing", []
 
@@ -456,26 +468,14 @@ def _resolve_availability(
 
 
 def _load_movie_titles(movie_numbers: set[str]) -> dict[str, str]:
-    if not movie_numbers:
-        return {}
-    return {
-        str(number).strip().upper(): (title or "").strip()
-        for number, title in Movie.select(Movie.movie_number, Movie.title)
-        .where(fn.UPPER(Movie.movie_number).in_(tuple(movie_numbers)))
-        .tuples()
-    }
+    movies = load_movies_by_numbers(
+        movie_numbers, fields=(Movie.id, Movie.movie_number, Movie.title)
+    )
+    return {key: (movie.title or "").strip() for key, movie in movies.items()}
 
 
 def _load_page_movies(movie_numbers: set[str]) -> dict[str, Movie]:
-    if not movie_numbers:
-        return {}
-    movies_query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
-    return {
-        movie.movie_number.strip().upper(): movie
-        for movie in movies_query.where(
-            fn.UPPER(Movie.movie_number).in_(tuple(movie_numbers))
-        )
-    }
+    return load_movies_by_numbers(movie_numbers, with_card_relations=True)
 
 
 def _load_page_video_covers(task_ids: set[int]) -> dict[int, tuple[str | None, ImageResource | None]]:
@@ -608,7 +608,9 @@ def list_resources(
         if normalized_search:
             rep = group.representative
             movie_number = (rep.movie_number or "").strip()
-            movie_title = movie_titles_for_search.get(movie_number.upper(), "")
+            movie_title = movie_titles_for_search.get(
+                normalize_movie_number(movie_number) or movie_number, ""
+            )
             haystacks = (
                 movie_number.lower(),
                 movie_title.lower(),
@@ -616,7 +618,9 @@ def list_resources(
                 (rep.release_title or "").lower(),
                 (group.classified.info_hash or "").lower(),
             )
-            if not any(normalized_search in text for text in haystacks if text):
+            if not number_contains_keyword(movie_number, normalized_search) and not any(
+                normalized_search in text for text in haystacks if text
+            ):
                 continue
 
         counts[group.classified.protocol] += 1
@@ -659,7 +663,9 @@ def list_resources(
         movie_thin_cover: ImageResource | None = None
 
         if movie_number is not None:
-            movie = movies_by_number.get(movie_number.upper())
+            movie = movies_by_number.get(
+                normalize_movie_number(movie_number) or movie_number
+            )
             if movie is not None:
                 movie_title = (movie.title or "").strip() or None
                 if movie.cover_image is not None:
@@ -832,11 +838,14 @@ def _cleanup_terminal_tasks_before_redownload(
 
 def _has_valid_media_for_record(record: DownloadSubmissionRecord) -> bool:
     """口径 B：JAV 按番号检查系统内有效媒体；普通视频按同资源关联任务检查有效媒体。"""
-    movie_number = (record.movie_number or "").strip().upper()
+    movie_number = (record.movie_number or "").strip()
     if movie_number:
         return (
             Media.select(Media.id)
-            .where(Media.valid == True, fn.UPPER(Media.movie) == movie_number)
+            .where(
+                Media.valid == True,
+                movie_number_in_expression(Media.movie, [movie_number]),
+            )
             .exists()
         )
     task_ids = _related_submission_task_ids(

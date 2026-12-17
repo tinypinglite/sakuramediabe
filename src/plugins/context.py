@@ -339,8 +339,16 @@ class MovieApi:
         )
         search = (query_filters.search or "").strip()
         if search:
+            from src.service.helpers import normalized_number_contains
+
             keyword = f"%{search}%"
-            query = query.where((Movie.movie_number ** keyword) | (Movie.title ** keyword))
+            search_condition = Movie.title ** keyword
+            number_condition = normalized_number_contains(
+                Movie.movie_number, search
+            )
+            if number_condition is not None:
+                search_condition = number_condition | search_condition
+            query = query.where(search_condition)
         if query_filters.playable is not None and (
             query_filters.subscribed is not None or query_filters.playable is False
         ):
@@ -954,25 +962,12 @@ class PluginDownloadService:
         from peewee import fn
 
         from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
-        from src.common.movie_numbers import (
-            movie_number_lookup_values,
-            normalize_movie_number,
-        )
+        from src.common.movie_numbers import expand_movie_number_lookup_values
         from src.model import DownloadTask
 
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for value in movie_numbers:
-            text = str(value).strip()
-            if not text:
-                continue
-            for item in (
-                *movie_number_lookup_values(text),
-                normalize_movie_number(text),
-            ):
-                if item and item not in seen:
-                    seen.add(item)
-                    candidates.append(item)
+        candidates = expand_movie_number_lookup_values(
+            [str(value) for value in movie_numbers]
+        )
         if not candidates:
             return ()
 

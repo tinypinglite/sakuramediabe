@@ -266,3 +266,107 @@ def test_torznab_search_routes_by_capability_falls_back_ed2k_size_and_ignores_no
     assert ed2k_bt_only.has_compatible_client is False
     assert ed2k_bt_only.resolved_client_id == qb_client.id
     assert [c.id for c in ed2k_bt_only.download_clients] == [qb_client.id]
+
+
+@pytest.mark.parametrize("requested", ["FC2-5006412", "FC2-PPV-5006412"])
+def test_torznab_search_treats_fc2_ppv_and_compact_numbers_as_same_movie(
+    test_db, requested
+):
+    _seed_indexers()
+    body = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <title>good-indexer</title>
+        <item>
+          <title>FC2-PPV-5006412 1080p</title>
+          <link>magnet:?xt=urn:btih:fc2-1</link>
+        </item>
+        <item>
+          <title>FC2 5006412 720p</title>
+          <link>magnet:?xt=urn:btih:fc2-2</link>
+        </item>
+        <item>
+          <title>FC2-PPV-5006413 1080p</title>
+          <link>magnet:?xt=urn:btih:fc2-3</link>
+        </item>
+      </channel>
+    </rss>
+    """
+
+    candidates = search_service.search_candidates(
+        movie_number=requested,
+        torznab_client=TorznabClient(client=_FakeHttpClient(body=body)),
+    )
+
+    assert [candidate.title for candidate in candidates] == [
+        "FC2-PPV-5006412 1080p",
+        "FC2 5006412 720p",
+    ]
+
+
+def test_torznab_search_preserves_prefixed_numbers_and_prefers_release_title(test_db):
+    _seed_indexers()
+    prefixed_body = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <title>good-indexer</title>
+        <item>
+          <title>259LUXU-077 1080p</title>
+          <link>magnet:?xt=urn:btih:luxu-1</link>
+        </item>
+        <item>
+          <title>LUXU-077 720p</title>
+          <link>magnet:?xt=urn:btih:luxu-2</link>
+        </item>
+        <item>
+          <title>259LUXU-078 1080p</title>
+          <link>magnet:?xt=urn:btih:luxu-3</link>
+        </item>
+      </channel>
+    </rss>
+    """
+    prefixed_candidates = search_service.search_candidates(
+        movie_number="259LUXU-077",
+        torznab_client=TorznabClient(client=_FakeHttpClient(body=prefixed_body)),
+    )
+    assert [c.title for c in prefixed_candidates] == [
+        "259LUXU-077 1080p",
+        "LUXU-077 720p",
+    ]
+
+    desc_noise_body = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <title>good-indexer</title>
+        <item>
+          <title>SSNI-001 1080p</title>
+          <description>same uploader as FC2-123456</description>
+          <link>magnet:?xt=urn:btih:ssni-1</link>
+        </item>
+      </channel>
+    </rss>
+    """
+    desc_candidates = search_service.search_candidates(
+        movie_number="SSNI-001",
+        torznab_client=TorznabClient(client=_FakeHttpClient(body=desc_noise_body)),
+    )
+    assert [c.release_title for c in desc_candidates] == ["SSNI-001 1080p"]
+
+    # 主标题无番号且含 [HD1080] 编码标签、真实番号在 description 时不能误杀。
+    hd_tag_body = """
+    <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel>
+        <title>good-indexer</title>
+        <item>
+          <title>高清无码 [HD1080] 中文字幕</title>
+          <description>SSNI-001 完整版</description>
+          <link>magnet:?xt=urn:btih:ssni-2</link>
+        </item>
+      </channel>
+    </rss>
+    """
+    hd_candidates = search_service.search_candidates(
+        movie_number="SSNI-001",
+        torznab_client=TorznabClient(client=_FakeHttpClient(body=hd_tag_body)),
+    )
+    assert [c.release_title for c in hd_candidates] == ["高清无码 [HD1080] 中文字幕"]

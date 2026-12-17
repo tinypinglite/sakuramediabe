@@ -18,6 +18,7 @@ from src.common.errors import ApiError
 from src.common.movie_numbers import (
     normalize_movie_number,
     parse_movie_number_from_text,
+    text_matches_movie_number,
 )
 from src.common.runtime_time import to_db_utc_naive
 from src.config.config import settings
@@ -332,21 +333,38 @@ def _filter_title_mismatched_candidates(
     candidates: list[DownloadCandidateResource],
     movie_number: str,
 ) -> list[DownloadCandidateResource]:
-    requested = movie_number.strip().upper()
     filtered: list[DownloadCandidateResource] = []
     dropped_count = 0
     for candidate in candidates:
-        parsed = parse_movie_number_from_text(candidate.title)
-        if parsed and parsed.upper() != requested:
-            dropped_count += 1
-            logger.info(
-                "Torznab candidate filtered by title mismatch movie_number={} title={} parsed={}",
-                movie_number,
-                candidate.title,
-                parsed,
-            )
+        parsed_release = (
+            parse_movie_number_from_text(candidate.release_title)
+            if candidate.release_title
+            else ""
+        )
+        # 主标题已命中目标番号时直接放行，避免 description 中的噪声番号覆盖主标题；
+        # 否则再检查完整 title（含 description），避免主标题里的 [HD1080]/HEVC10 误杀描述中带真番号的候选。
+        if parsed_release and text_matches_movie_number(
+            parsed_release, movie_number, allow_unparsed=False
+        ):
+            filtered.append(candidate)
             continue
-        filtered.append(candidate)
+        parsed_full = (
+            parsed_release
+            if candidate.title == candidate.release_title
+            else parse_movie_number_from_text(candidate.title)
+        )
+        if not parsed_full or text_matches_movie_number(
+            parsed_full, movie_number, allow_unparsed=False
+        ):
+            filtered.append(candidate)
+            continue
+        dropped_count += 1
+        logger.info(
+            "Torznab candidate filtered by title mismatch movie_number={} title={} parsed={}",
+            movie_number,
+            candidate.title,
+            parsed_full,
+        )
     if dropped_count:
         logger.info(
             "Torznab title filter finished movie_number={} total={} dropped={}",

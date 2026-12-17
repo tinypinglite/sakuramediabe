@@ -1,13 +1,18 @@
 """跨服务共享的 ORM 查询、分页、排序与通用校验辅助函数。"""
 
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
-from peewee import JOIN, Model, ModelSelect, Ordering, fn
+from peewee import JOIN, SQL, Case, Model, ModelSelect, Ordering, fn
 
 from src.common.errors import ApiError
 from src.common.media_import_status import UNFINISHED_IMPORT_STATUSES
-from src.common.movie_numbers import movie_number_lookup_values
+from src.common.movie_numbers import (
+    expand_movie_number_lookup_values,
+    movie_number_lookup_values,
+    normalize_movie_number,
+)
 from src.common.utils import backoff_delay, safe_int
 from src.i18n import translate
 from src.model import DownloadTask, Image, Media, MediaThumbnail, Movie, MovieSeries
@@ -18,23 +23,35 @@ __all__ = [
     "backoff_delay",
     "build_ordered_expressions",
     "count_by_owner",
+    "download_task_matches_movie_expression",
     "emit_progress",
     "ensure_unique_name",
     "find_movie_by_number",
+    "load_movies_by_numbers",
     "load_valid_thumbnails_by_ids",
     "media_exists_expression",
+    "movie_number_in_expression",
+    "movie_number_search_target",
+    "normalized_number_contains",
     "paginate",
     "playable_exists_expression",
     "require_by_id",
+    "require_movie_by_number",
     "require_record",
     "resolve_sort",
     "resolve_sort_expression",
     "safe_int",
+    "sql_movie_number_matches_expression",
+    "sql_normalized_movie_number",
     "unfinished_import_download_task_exists_expression",
     "valid_thumbnail_query",
     "validate_page",
     "with_movie_card_relations",
 ]
+
+_SQL_PURE_NUMERIC_REGEX = r"^[0-9]+[-_][0-9]+$"
+_SQL_FC2_LOOKUP_REGEX = r"^FC2(?:[-_.]?PPV)?[-_.]?([0-9]{1,9})$"
+_SQL_TRIM_WHITESPACE = " \t\n\r\f\v\u3000"
 
 
 def count_by_owner(
@@ -245,10 +262,101 @@ def media_exists_expression():
     return fn.EXISTS(media_query)
 
 
+def sql_normalized_movie_number(column):
+    """与 Python ``normalize_movie_number`` 等价的 PostgreSQL 表达式（零改表跨表匹配）。"""
+    compact = fn.REPLACE(
+        fn.UPPER(fn.BTRIM(fn.COALESCE(column, ""), _SQL_TRIM_WHITESPACE)), " ", ""
+    )
+    return Case(
+        None,
+        (
+            (compact.regexp(_SQL_PURE_NUMERIC_REGEX), compact),
+            (
+                compact.regexp(_SQL_FC2_LOOKUP_REGEX),
+                fn.REGEXP_REPLACE(compact, _SQL_FC2_LOOKUP_REGEX, r"FC2-\1"),
+            ),
+        ),
+        fn.REPLACE(fn.REPLACE(compact, "_", "-"), "PPV-", ""),
+    )
+
+
+def sql_movie_number_matches_expression(column_a, column_b):
+    """跨表番号等值匹配表达式（兼容 FC2-PPV / 大小写 / -_，排除 NULL 与空串）。"""
+    norm_a = sql_normalized_movie_number(column_a)
+    norm_b = sql_normalized_movie_number(column_b)
+    return (
+        column_a.is_null(False)
+        & column_b.is_null(False)
+        & (norm_a != "")
+        & (norm_a == norm_b)
+    )
+
+
+def download_task_matches_movie_expression():
+    """索引友好的 DownloadTask.movie <-> Movie.movie_number 匹配条件。
+
+    仅对外层 Movie.movie_number 计算等值候选，内层 DownloadTask.movie 保持裸列 IN 比较，
+    使 PostgreSQL 在相关 EXISTS 子查询中直接走 download_task_movie_number 索引，同时天然排除 NULL。
+    """
+    normalized_movie = sql_normalized_movie_number(Movie.movie_number)
+    fc2_ppv_alias = Case(
+        None,
+        (
+            (
+                normalized_movie.regexp(r"^FC2-[0-9]{1,9}$"),
+                fn.CONCAT("FC2-PPV-", fn.SUBSTRING(normalized_movie, 5)),
+            ),
+        ),
+        normalized_movie,
+    )
+    return (
+        DownloadTask.movie.is_null(False)
+        & (normalized_movie != "")
+        & DownloadTask.movie.in_(
+            [Movie.movie_number, normalized_movie, fc2_ppv_alias]
+        )
+    )
+
+
+def movie_number_in_expression(column, values: Iterable[str | None]):
+    """按番号等值候选集构造 UPPER(column) IN (...) 条件，空输入返回恒假条件。"""
+    candidates = expand_movie_number_lookup_values(values)
+    if not candidates:
+        return SQL("FALSE")
+    return fn.UPPER(column).in_(tuple(candidates))
+
+
+def movie_number_search_target(column, term: str):
+    """返回番号子串匹配用的 (SQL 表达式, 归一化词)；词不含 ASCII 字母数字时返回 (None, '')。"""
+    normalized = (term or "").strip().upper()
+    if not any(char.isascii() and char.isalnum() for char in normalized):
+        return None, ""
+    if re.fullmatch(r"\d+\s*[-_]\s*\d+", normalized):
+        return column, re.sub(r"\s+", "", normalized)
+    key = normalized.replace("-", "").replace("_", "").replace(" ", "")
+    if key.startswith("FC2PPV"):
+        key = "FC2" + key[len("FC2PPV") :]
+    expression = fn.REPLACE(
+        fn.UPPER(fn.TRANSLATE(column, "-_ ", "")), "FC2PPV", "FC2"
+    )
+    return expression, key
+
+
+def normalized_number_contains(column, term: str):
+    """番号列的子串匹配表达式；词里没有任何 ASCII 字母数字时返回 None。"""
+    expression, key = movie_number_search_target(column, term)
+    if expression is None:
+        return None
+    normalized = (term or "").strip().upper()
+    if expression is column:
+        return column.contains(key)
+    return expression.contains(key) | column.contains(normalized)
+
+
 def active_download_task_exists_expression():
     """返回"影片是否存在活跃下载任务"的子查询表达式。"""
     active_tasks = DownloadTask.select(DownloadTask.id).where(
-        (DownloadTask.movie == Movie.movie_number)
+        download_task_matches_movie_expression()
         & DownloadTask.state.in_(("queued", "downloading", "completed"))
     )
     return fn.EXISTS(active_tasks)
@@ -257,20 +365,80 @@ def active_download_task_exists_expression():
 def unfinished_import_download_task_exists_expression():
     """返回"影片是否存在导入仍在途的活跃下载任务"的子查询表达式。"""
     tasks = DownloadTask.select(DownloadTask.id).where(
-        (DownloadTask.movie == Movie.movie_number)
+        download_task_matches_movie_expression()
         & DownloadTask.state.in_(("queued", "downloading", "completed"))
         & DownloadTask.import_status.in_(UNFINISHED_IMPORT_STATUSES)
     )
     return fn.EXISTS(tasks)
 
 
-def find_movie_by_number(value: str):
-    """人工输入定位影片：逐个候选做大小写不敏感的等值点查，命中即返回。"""
-    for candidate in movie_number_lookup_values(value):
-        movie = Movie.get_or_none(fn.UPPER(Movie.movie_number) == candidate)
-        if movie is not None:
-            return movie
-    return None
+def find_movie_by_number(value: str, *, query: ModelSelect | None = None):
+    """人工输入定位影片：单次 UPPER IN 索引查询，并按候选优先序返回首条命中。"""
+    candidates = movie_number_lookup_values(value)
+    if not candidates:
+        return None
+    base_query = query if query is not None else Movie.select()
+    rows = list(
+        base_query.where(fn.UPPER(Movie.movie_number).in_(tuple(candidates))).order_by(
+            Movie.id.asc()
+        )
+    )
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    rank = {candidate: idx for idx, candidate in enumerate(candidates)}
+    rows.sort(
+        key=lambda movie: (
+            rank.get((movie.movie_number or "").strip().upper(), len(candidates)),
+            movie.id,
+        )
+    )
+    return rows[0]
+
+
+def require_movie_by_number(
+    value: str,
+    *,
+    query: ModelSelect | None = None,
+    error_message: str = "影片不存在",
+) -> Movie:
+    """按等值番号候选定位影片，不存在则抛出 ApiError(404)。"""
+    movie = find_movie_by_number(value, query=query)
+    if movie is None:
+        raise ApiError(
+            404,
+            "movie_not_found",
+            error_message,
+            {"movie_number": value},
+        )
+    return movie
+
+
+def load_movies_by_numbers(
+    values: Iterable[str | None],
+    *,
+    with_card_relations: bool = False,
+    fields: Sequence | None = None,
+) -> dict[str, Movie]:
+    """按番号批量加载影片，返回以 normalize_movie_number 为键的映射。"""
+    candidates = expand_movie_number_lookup_values(values)
+    if not candidates:
+        return {}
+    if with_card_relations:
+        query, _thin_cover_alias = with_movie_card_relations(Movie.select(Movie))
+    elif fields is not None:
+        query = Movie.select(*fields)
+    else:
+        query = Movie.select()
+    movies: dict[str, Movie] = {}
+    for movie in (
+        query.where(fn.UPPER(Movie.movie_number).in_(tuple(candidates)))
+        .order_by(Movie.id.asc())
+    ):
+        key = normalize_movie_number(movie.movie_number) or movie.movie_number
+        movies.setdefault(key, movie)
+    return movies
 
 
 def with_movie_card_relations(query):

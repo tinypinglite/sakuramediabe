@@ -33,14 +33,15 @@ from src.common.media_import_status import (
     make_failure_item,
 )
 from src.common.movie_numbers import (
-    normalize_movie_number,
     parse_movie_number_from_text,
     subtitle_matches_movie_number,
+    text_matches_movie_number,
 )
 from src.common.utils import is_safe_file_name
 from src.metadata.errors import MetadataProviderError
 from src.model import (
     DownloadSubmissionRecord,
+    DownloadTask,
     Media,
     MediaLibrary,
     Movie,
@@ -323,19 +324,20 @@ def _filter_target_movie_sources(
 ) -> tuple[tuple[ImportFile, ...], int]:
     # 下载任务导入只认准目标番号：资源包里解析出的其它番号（合集/捆绑）一律忽略，
     # 避免把用户没有订阅的影片建库并强制订阅；解析不出番号的文件按目标番号导入。
-    target_key = normalize_movie_number(target_movie_number)
     kept_sources: list[ImportFile] = []
     skipped_count = 0
     for source in scanned_files:
         parsed = parse_movie_number_from_text(f"{source.name} {source.relative_path}")
-        if parsed and normalize_movie_number(parsed) != target_key:
+        if parsed and not text_matches_movie_number(
+            parsed, target_movie_number, allow_unparsed=False
+        ):
             logger.info(
                 "Import source ignored; movie number differs from target "
                 "library_id={} source={} parsed={} target={}",
                 failure_ctx.library_id,
                 source.name,
                 parsed,
-                target_key,
+                target_movie_number,
             )
             if (
                 is_supported_video_file_name(source.name)
@@ -493,6 +495,32 @@ def _generate_video_cover(*, storage: Any, video: VideoItem, media: Media) -> No
             video_item_service.generate_cover(video, source)
     except Exception as exc:
         logger.warning("Video cover skipped video_id={} detail={}", video.id, exc)
+
+
+def _sync_download_task_movie_number(
+    download_task_id: int | None,
+    movie_number: str,
+) -> None:
+    """下载任务导入拿到规范番号后回写任务及提交历史，避免 FC2-* / FC2-PPV-* 长期漂移。"""
+    if download_task_id is None or not movie_number:
+        return
+    try:
+        with get_database().atomic():
+            DownloadTask.update(movie=movie_number).where(
+                DownloadTask.id == download_task_id,
+                (DownloadTask.movie.is_null(True)) | (DownloadTask.movie != movie_number),
+            ).execute()
+            DownloadSubmissionRecord.update(movie_number=movie_number).where(
+                DownloadSubmissionRecord.task_id == download_task_id,
+                DownloadSubmissionRecord.movie_number != movie_number,
+            ).execute()
+    except Exception as exc:
+        logger.warning(
+            "Download task movie_number back-sync failed task_id={} movie_number={} detail={}",
+            download_task_id,
+            movie_number,
+            exc,
+        )
 
 
 def _import_sidecar_subtitles(
@@ -860,11 +888,14 @@ class MediaImportService:
 
         failed_delta = 0
         if movie is not None:
+            _sync_download_task_movie_number(
+                ctx.failure_ctx.download_task_id, movie.movie_number
+            )
             _subscribe_imported_movie(movie)
             failed_delta = _import_sidecar_subtitles(
                 ctx,
                 video_source=source,
-                movie_number=movie_number,
+                movie_number=movie.movie_number,
             )
         if video is not None:
             _generate_video_cover(storage=ctx.storage, video=video, media=media)
@@ -1171,6 +1202,7 @@ class MediaImportService:
                 except ProviderOperationError as exc:
                     raise provider_error(exc) from exc
 
+                _sync_download_task_movie_number(download_task_id, movie.movie_number)
                 _subscribe_imported_movie(movie)
                 if source_disposition in {"keep", "in_place"}:
                     identity = _read_source_identity(
