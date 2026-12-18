@@ -38,6 +38,7 @@ from src.service.system.job_service import (
     enqueue_scheduled_job,
     get_job_cron_setting,
     is_job_schedule_disabled,
+    register_job_scheduler_hooks,
     resolve_job_cron_expr,
 )
 from src.service.system.language_service import task_language_scope
@@ -324,3 +325,9 @@ def get_job_next_run_at(task_key: str) -> datetime | None:
             return None
         job = scheduler.get_job(task_key)
         return job.next_run_time if job is not None else None
+
+
+register_job_scheduler_hooks(
+    sync_schedule=sync_job_schedule,
+    get_next_run_at=get_job_next_run_at,
+)

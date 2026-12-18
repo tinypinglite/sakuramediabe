@@ -213,6 +213,8 @@ def test_build_scheduler_registers_scheduled_jobs_timezone_and_overrides(monkeyp
     monkeypatch.setattr("src.scheduler.runtime.get_runtime_timezone_name", lambda: "Asia/Shanghai")
     monkeypatch.setattr("src.scheduler.runtime.settings.scheduler.movie_stats_sync_cron", "15 5 * * *")
     monkeypatch.setattr("src.scheduler.runtime.settings.scheduler.download_task_sync_cron", "*/15 * * * *")
+    # 隔离开发者本地 config.toml 中可能持久化的 disabled_jobs。
+    monkeypatch.setattr("src.scheduler.runtime.settings.scheduler.disabled_jobs", [])
 
     scheduler = build_scheduler()
     jobs = scheduler.get_jobs()

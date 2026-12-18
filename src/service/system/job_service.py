@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from threading import Lock
 from typing import Any
 
@@ -12,7 +13,8 @@ from loguru import logger
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.config.config import settings, update_job_schedule as persist_job_schedule_update
+from src.config.config import settings
+from src.config.config import update_job_schedule as persist_job_schedule_update
 from src.config.optional_services import job_disabled_reason, require_job_enabled
 from src.i18n import translate
 from src.model import BackgroundTaskRun
@@ -38,6 +40,19 @@ from src.service.system.task_queue_service import TaskQueueConflictError
 
 _LIGHTWEIGHT_POLL_LOCKS_GUARD = Lock()
 _LIGHTWEIGHT_POLL_LOCKS: dict[str, Lock] = {}
+_JOB_SCHEDULE_SYNC_HOOK: Callable[[str], None] | None = None
+_JOB_NEXT_RUN_RESOLVER: Callable[[str], datetime | None] | None = None
+
+
+def register_job_scheduler_hooks(
+    *,
+    sync_schedule: Callable[[str], None],
+    get_next_run_at: Callable[[str], datetime | None],
+) -> None:
+    """由调度运行时注入热重调度与下次触发时间查询，避免 service 反向依赖 scheduler.runtime。"""
+    global _JOB_SCHEDULE_SYNC_HOOK, _JOB_NEXT_RUN_RESOLVER
+    _JOB_SCHEDULE_SYNC_HOOK = sync_schedule
+    _JOB_NEXT_RUN_RESOLVER = get_next_run_at
 
 
 def get_lightweight_poll_lock(task_key: str) -> Lock:
@@ -321,8 +336,6 @@ def run_job(
 
 
 def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
-    from src.scheduler.runtime import get_job_next_run_at
-
     latest = task_runs.latest_task_runs_by_keys([job.task_key for job in jobs])
     resources: list[JobMetadataResource] = []
     for job_def in jobs:
@@ -343,8 +356,13 @@ def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
                 is_schedulable=is_schedulable,
                 schedule_enabled=schedule_enabled,
                 next_run_at=(
-                    get_job_next_run_at(job_def.task_key)
-                    if is_schedulable and schedule_enabled and not disabled_reason
+                    _JOB_NEXT_RUN_RESOLVER(job_def.task_key)
+                    if (
+                        _JOB_NEXT_RUN_RESOLVER is not None
+                        and is_schedulable
+                        and schedule_enabled
+                        and not disabled_reason
+                    )
                     else None
                 ),
                 manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
@@ -404,9 +422,8 @@ def update_job_schedule(
         cron_expr=normalized_cron,
         schedule_enabled=payload.schedule_enabled,
     )
-    from src.scheduler.runtime import sync_job_schedule
-
-    sync_job_schedule(job_def.task_key)
+    if _JOB_SCHEDULE_SYNC_HOOK is not None:
+        _JOB_SCHEDULE_SYNC_HOOK(job_def.task_key)
     return list_jobs([job_def])[0]
 
 
