@@ -69,6 +69,31 @@ RUN set -eu; \
 # 运行时不内置 ffmpeg 可执行文件：宿主探测/封面与各 media provider 的 create_clip
 # 都走 PyAV（插件运行时从宿主 site-packages import av），不再需要 ffmpeg CLI。
 
+# ── Stage 4.5: 内置 Flutter Web 静态包（仅 CI 发布构建启用）──
+# SAKURAMEDIA_BUNDLED_WEB 默认 0：本地手动 docker build 不联网，/app/web 为空目录，
+# 后端自动回退到轻量着陆页；运行时若挂载 /data/web 则优先使用 /data/web。
+FROM python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee2590ab702b82250ab2385735a AS bundled-web
+ARG SAKURAMEDIA_BUNDLED_WEB=0
+ARG SAKURAMEDIA_BUNDLED_WEB_PIN=""
+ARG SAKURAMEDIA_BUNDLED_WEB_REFRESH=""
+ARG SAKURAMEDIA_BUNDLED_WEB_INCLUDE_PRERELEASE=0
+COPY docker/backend/fetch_bundled_web.py /opt/bundled/fetch_bundled_web.py
+RUN --mount=type=secret,id=github_token,required=false \
+    set -eu; \
+    echo "bundled web refresh=${SAKURAMEDIA_BUNDLED_WEB_REFRESH} pin=${SAKURAMEDIA_BUNDLED_WEB_PIN} include_prerelease=${SAKURAMEDIA_BUNDLED_WEB_INCLUDE_PRERELEASE}"; \
+    if [ "${SAKURAMEDIA_BUNDLED_WEB}" = "1" ]; then \
+        token=""; \
+        if [ -f /run/secrets/github_token ]; then token="$(cat /run/secrets/github_token)"; fi; \
+        pin_flag=""; \
+        if [ -n "${SAKURAMEDIA_BUNDLED_WEB_PIN:-}" ]; then pin_flag="--pin ${SAKURAMEDIA_BUNDLED_WEB_PIN}"; fi; \
+        prerelease_flag=""; \
+        if [ "${SAKURAMEDIA_BUNDLED_WEB_INCLUDE_PRERELEASE}" = "1" ]; then prerelease_flag="--include-prerelease"; fi; \
+        python /opt/bundled/fetch_bundled_web.py --mode fetch --output /web --token "${token}" ${pin_flag} ${prerelease_flag}; \
+    else \
+        echo "bundled web disabled (SAKURAMEDIA_BUNDLED_WEB=0)"; \
+        mkdir -p /web; \
+    fi
+
 # ── Stage 5: 运行时镜像 ──
 FROM python:3.10-slim-bookworm@sha256:68d914ec641a0b69267ce65184d000a2bc3a9ee2590ab702b82250ab2385735a AS runtime
 WORKDIR /app
@@ -111,9 +136,11 @@ RUN chmod +x /docker-entrypoint.sh /usr/local/bin/log-rotator \
 COPY --from=gfriends /out /app/metadata-data
 # 内置插件包：本地构建为空目录（安装步骤跳过），CI 发布构建为已校验的 ZIP + 索引。
 COPY --from=bundled /bundled /app/bundled-plugins
+# 内置 Flutter Web 静态包：本地构建为空目录（回退着陆页），CI 发布构建从前端 Release 拉取。
+COPY --from=bundled-web /web /app/web
 # 直接打包宿主源码与运行时数据文件。
 COPY src /app/src
-RUN chmod -R a+rX /app/src /app/bundled-plugins
+RUN chmod -R a+rX /app/src /app/bundled-plugins /app/web
 
 ARG SAKURAMEDIA_BACKEND_VERSION=v0.0.1
 ENV SAKURAMEDIA_BACKEND_VERSION=${SAKURAMEDIA_BACKEND_VERSION}

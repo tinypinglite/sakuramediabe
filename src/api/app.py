@@ -1,7 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
@@ -15,6 +15,7 @@ from src.api.exception.exception import (
     validation_exception_handler,
 )
 from src.api.landing import LANDING_HEADERS, render_landing_html
+from src.api.web_static import register_web_static_routes, serve_web_index
 from src.api.middleware.language import LanguageContextMiddleware
 from src.api.middleware.slow_requests import SlowRequestLoggingMiddleware
 from src.api.routers.catalog.actors import router as actors_router
@@ -136,9 +137,12 @@ def create_app() -> FastAPI:
     def healthz():
         return {"status": "ok", "boot_id": BOOT_ID}
 
-    # 根路径着陆页：免鉴权、不查库，避免浏览器直接打开后端端口时看到 404 JSON。
-    @app.get("/", include_in_schema=False, response_class=HTMLResponse)
-    def landing_page():
+    # 根路径：静态 Web 包存在时直接托管 Flutter Web；否则回退轻量着陆页。
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+    def landing_page(request: Request):
+        web_response = serve_web_index(request)
+        if web_response is not None:
+            return web_response
         return HTMLResponse(content=render_landing_html(), headers=LANDING_HEADERS)
 
     app.include_router(actors_router)
@@ -189,6 +193,9 @@ def create_app() -> FastAPI:
 
     app.include_router(videos_router)
     app.include_router(video_collections_router)
+
+    # 必须位于所有 API 路由之后，确保 API 路径优先匹配。
+    register_web_static_routes(app)
 
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
