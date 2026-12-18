@@ -101,3 +101,11 @@ def list_attention_task_runs(limit: int = Query(default=50, ge=1, le=100)):
 @router.get("/system/task-runs/{task_run_id}", response_model=TaskRunResource)
 def get_task_run(task_run_id: int):
     return task_runs.get_task_run(task_run_id)
+
+
+@router.post(
+    "/system/task-runs/{task_run_id}/cancel",
+    response_model=TaskRunResource,
+)
+def cancel_task_run(task_run_id: int):
+    return task_runs.cancel_task_run(task_run_id)

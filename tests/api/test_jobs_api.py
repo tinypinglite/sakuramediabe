@@ -1,11 +1,16 @@
 from datetime import timedelta
 
+import toml
+from apscheduler.schedulers.background import BackgroundScheduler
 from pydantic import BaseModel, ConfigDict
 
 from src.common.runtime_time import utc_now_for_db
+from src.config.config import Settings, settings
 from src.model import BackgroundTaskRun
+from src.scheduler import runtime as scheduler_runtime
 from src.scheduler.contracts import JobDefinition
 from src.scheduler.registry import JOB_REGISTRY_BY_KEY
+from src.service.system import job_service
 from src.service.system.activity import task_runs
 
 
@@ -178,3 +183,154 @@ def test_job_metadata_uses_latest_run_warning_and_request_language(client, auth_
     assert chinese_jobs[job_key]["last_task_run"]["has_warning"] is True
     assert chinese_jobs[job_key]["cli_help"] == "影片互动数与热度同步"
     assert english_jobs[job_key]["cli_help"] == "Movie stats and heat sync"
+
+
+def test_update_job_schedule_hot_reloads_and_preserves_unrestarted_config(
+    client, auth_headers, tmp_path, monkeypatch
+):
+    config_path = tmp_path / "config.toml"
+    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
+    monkeypatch.setattr(settings, "scheduler", settings.scheduler.model_copy(deep=True))
+    monkeypatch.setattr(settings, "plugins", settings.plugins.model_copy(deep=True))
+
+    # 先通过 /config 写一个未重启字段，确保单任务调度修改不会提前激活它或把它覆盖掉。
+    old_concurrency = settings.scheduler.worker_default_concurrency
+    patch_cfg = client.patch(
+        "/config",
+        headers=auth_headers,
+        json={"scheduler": {"worker_default_concurrency": old_concurrency + 2}},
+    )
+    assert patch_cfg.status_code == 200
+
+    scheduler = BackgroundScheduler()
+    scheduler.start(paused=True)
+    monkeypatch.setattr(scheduler_runtime, "_ACTIVE_SCHEDULER", scheduler)
+    try:
+        updated = client.patch(
+            "/system/jobs/movie_stats_sync/schedule",
+            headers=auth_headers,
+            json={"cron_expr": "15 6 * * *", "schedule_enabled": True},
+        )
+        assert updated.status_code == 200, updated.text
+        body = updated.json()
+        assert body["cron_expr"] == "15 6 * * *"
+        assert body["is_schedulable"] is True
+        assert body["schedule_enabled"] is True
+        assert body["next_run_at"] is not None
+        assert scheduler.get_job("movie_stats_sync") is not None
+        assert settings.scheduler.worker_default_concurrency == old_concurrency
+
+        disabled = client.patch(
+            "/system/jobs/movie_stats_sync/schedule",
+            headers=auth_headers,
+            json={"schedule_enabled": False},
+        )
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["schedule_enabled"] is False
+        assert disabled.json()["next_run_at"] is None
+        assert scheduler.get_job("movie_stats_sync") is None
+
+        # 关闭自动调度后，定时与流水线触发应跳过，但手动触发仍可用。
+        job_def = JOB_REGISTRY_BY_KEY["movie_stats_sync"]
+        assert job_service.enqueue_scheduled_job(job_def) is None
+        assert job_service.trigger_pipeline_job(job_def) is None
+        manual = client.post("/system/jobs/movie_stats_sync/runs", headers=auth_headers)
+        assert manual.status_code == 202
+        _release_task_run(BackgroundTaskRun.get_by_id(manual.json()["task_run_id"]))
+
+        # 插件任务也支持更新 cron，写入 plugins.job_crons。
+        plugin_job = JobDefinition(
+            task_key="demo_plugin_scheduled",
+            log_name="demo-plugin-scheduled",
+            cli_name="demo-plugin-scheduled",
+            cli_help="Demo plugin job",
+            default_cron="0 4 * * *",
+            handler=lambda reporter, params: {},
+        ).model_copy(update={"plugin_id": "demo_plugin"})
+        monkeypatch.setitem(JOB_REGISTRY_BY_KEY, plugin_job.task_key, plugin_job)
+        plugin_updated = client.patch(
+            f"/system/jobs/{plugin_job.task_key}/schedule",
+            headers=auth_headers,
+            json={"cron_expr": "30 7 * * *"},
+        )
+        assert plugin_updated.status_code == 200, plugin_updated.text
+        assert plugin_updated.json()["cron_expr"] == "30 7 * * *"
+
+        persisted = toml.load(config_path)
+        assert persisted["scheduler"]["worker_default_concurrency"] == old_concurrency + 2
+        assert persisted["scheduler"]["movie_stats_sync_cron"] == "15 6 * * *"
+        assert "movie_stats_sync" in persisted["scheduler"]["disabled_jobs"]
+        assert (
+            persisted["plugins"]["job_crons"]["demo_plugin"]["demo_plugin_scheduled"]
+            == "30 7 * * *"
+        )
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+def test_update_job_schedule_validation(client, auth_headers, tmp_path, monkeypatch):
+    from src.config import config as config_module
+
+    config_path = tmp_path / "config.toml"
+    monkeypatch.setitem(Settings.model_config, "toml_file", config_path)
+    monkeypatch.setattr(settings, "scheduler", settings.scheduler.model_copy(deep=True))
+    monkeypatch.setattr(settings.image_search, "enabled", False)
+
+    assert (
+        client.patch(
+            "/system/jobs/nonexistent_job/schedule",
+            headers=auth_headers,
+            json={"schedule_enabled": False},
+        ).status_code
+        == 404
+    )
+    manual_only = client.patch(
+        "/system/jobs/media_tag_retag/schedule",
+        headers=auth_headers,
+        json={"schedule_enabled": False},
+    )
+    assert manual_only.status_code == 422
+    assert manual_only.json()["error"]["code"] == "job_not_schedulable"
+
+    invalid_cron = client.patch(
+        "/system/jobs/movie_stats_sync/schedule",
+        headers=auth_headers,
+        json={"cron_expr": "not a cron"},
+    )
+    assert invalid_cron.status_code == 422
+    assert invalid_cron.json()["error"]["code"] == "invalid_cron_expr"
+
+    empty = client.patch(
+        "/system/jobs/movie_stats_sync/schedule",
+        headers=auth_headers,
+        json={},
+    )
+    assert empty.status_code == 422
+
+    # 被前置服务禁用的任务应拒绝修改调度。
+    feature_disabled = client.patch(
+        "/system/jobs/image_search_index/schedule",
+        headers=auth_headers,
+        json={"schedule_enabled": False},
+    )
+    assert feature_disabled.status_code == 409
+    assert feature_disabled.json()["error"]["code"] == "feature_disabled"
+
+    # 落盘失败时不应提前修改内存中的 settings。
+    original_cron = settings.scheduler.movie_stats_sync_cron
+
+    def _boom(_new_settings):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config_module, "persist_settings", _boom)
+    try:
+        config_module.update_job_schedule(
+            task_key="movie_stats_sync",
+            cron_setting="movie_stats_sync_cron",
+            cron_expr="0 9 * * *",
+            schedule_enabled=False,
+        )
+    except OSError:
+        pass
+    assert settings.scheduler.movie_stats_sync_cron == original_cron
+    assert "movie_stats_sync" not in settings.scheduler.disabled_jobs

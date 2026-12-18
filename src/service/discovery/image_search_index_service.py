@@ -533,6 +533,7 @@ def _reset_for_rebuild(*, store, plot_store, cover_store, embedder) -> dict[str,
 def index_pending_images(
     progress_callback=None,
     *,
+    cancel_check=None,
     reset: bool = False,
     store=None,
     plot_store=None,
@@ -933,6 +934,10 @@ def index_pending_images(
     upsert_executor = ThreadPoolExecutor(max_workers=1)
     try:
         while True:
+            drain_completed_upserts(block_if_full=False)
+            # 在途 HTTP 推理受 inference_timeout_seconds 限制，仅在批边界协作检查取消。
+            if callable(cancel_check):
+                cancel_check()
             drain_completed_upserts(block_if_full=True)
             fill_prefetch(read_executor)
             submit_inference_chunks(read_executor, infer_executor)

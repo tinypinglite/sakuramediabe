@@ -189,10 +189,25 @@ class Scheduler(BaseModel):
     activity_cleanup_cron: str = "30 5 * * *"
     # GFriends Filetree 缓存刷新：默认每周一 04:00，对齐 disk cache 默认 7 天 TTL。
     gfriends_filetree_refresh_cron: str = "0 4 * * 1"
+    # 用户在任务中心手动关闭自动调度的 task_key 列表（覆盖内建与插件任务）。
+    disabled_jobs: list[str] = Field(default_factory=list)
     # 活动中心保留期：每个 task_key 只保留最近 N 条运行记录，已读通知保留最近 N 天。
     # 具体语义见 ActivityCleanupService。
     activity_task_run_retention_per_key: int = 200
     activity_notification_read_retention_days: int = 3
+
+    @field_validator("disabled_jobs")
+    @classmethod
+    def _normalize_disabled_jobs(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            key = item.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            normalized.append(key)
+        return normalized
 
     @model_validator(mode="before")
     @classmethod
@@ -396,6 +411,59 @@ def update_settings(new_settings: Settings) -> bool:
         for hook in tuple(_SETTINGS_RELOAD_HOOKS):
             hook()
     return True
+
+
+def update_job_schedule(
+    *,
+    task_key: str,
+    cron_setting: str | None = None,
+    plugin_id: str | None = None,
+    cron_expr: str | None = None,
+    schedule_enabled: bool | None = None,
+) -> None:
+    """只更新单个任务的 cron 与自动调度开关；落盘成功后再更新内存，避免提前激活未重启的 config 改动。"""
+    with settings_write_lock():
+        persisted = load_persisted_settings()
+        if cron_expr is not None:
+            if plugin_id is not None:
+                persisted.plugins.job_crons = {
+                    **persisted.plugins.job_crons,
+                    plugin_id: {
+                        **persisted.plugins.job_crons.get(plugin_id, {}),
+                        task_key: cron_expr,
+                    },
+                }
+            elif cron_setting is not None:
+                setattr(persisted.scheduler, cron_setting, cron_expr)
+            else:
+                raise ValueError(f"任务缺少 cron 配置目标 task_key={task_key}")
+
+        if schedule_enabled is not None:
+            if schedule_enabled:
+                persisted.scheduler.disabled_jobs = [
+                    item for item in persisted.scheduler.disabled_jobs if item != task_key
+                ]
+            elif task_key not in persisted.scheduler.disabled_jobs:
+                persisted.scheduler.disabled_jobs = [
+                    *persisted.scheduler.disabled_jobs,
+                    task_key,
+                ]
+
+        persist_settings(persisted)
+
+        if cron_expr is not None:
+            if plugin_id is not None:
+                settings.plugins.job_crons = {
+                    **settings.plugins.job_crons,
+                    plugin_id: {
+                        **settings.plugins.job_crons.get(plugin_id, {}),
+                        task_key: cron_expr,
+                    },
+                }
+            elif cron_setting is not None:
+                setattr(settings.scheduler, cron_setting, cron_expr)
+        if schedule_enabled is not None:
+            settings.scheduler.disabled_jobs = list(persisted.scheduler.disabled_jobs)
 
 
 # 视为“未初始化/不安全”的 secret_key 值：空、示例占位、历史硬编码默认值，命中即重新生成。

@@ -7,17 +7,23 @@ from collections.abc import Sequence
 from threading import Lock
 from typing import Any
 
+from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
-from src.config.config import settings
+from src.config.config import settings, update_job_schedule as persist_job_schedule_update
 from src.config.optional_services import job_disabled_reason, require_job_enabled
+from src.i18n import translate
 from src.model import BackgroundTaskRun
 from src.model.base import ensure_database_ready
 from src.plugins.i18n import localize_json_schema
 from src.scheduler.contracts import JobDefinition
-from src.schema.system.jobs import JobMetadataResource, ManualJobTriggerResponse
+from src.schema.system.jobs import (
+    JobMetadataResource,
+    JobScheduleUpdateRequest,
+    ManualJobTriggerResponse,
+)
 from src.service.system import task_queue_service
 from src.service.system.activity import TaskRunConflictError, task_runs
 from src.service.system.activity.task_text import (
@@ -148,6 +154,11 @@ def _run_lightweight_poll_job(
         poll_lock.release()
 
 
+def is_job_schedule_disabled(task_key: str) -> bool:
+    """用户是否关闭了该任务的自动调度（定时与流水线触发；不影响手动触发）。"""
+    return task_key in settings.scheduler.disabled_jobs
+
+
 def get_job_cron_setting(job_def: JobDefinition) -> str | None:
     """返回对外展示的 cron 配置路径。"""
     if job_def.manual_only:
@@ -210,7 +221,13 @@ def validate_job_params(
 
 
 def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
-    """APS cron 触发入口：先过只读门控，再按执行模式入队或轻量直跑。"""
+    """APS cron 触发入口：先过调度开关与只读门控，再按执行模式入队或轻量直跑。"""
+    if is_job_schedule_disabled(job_def.task_key):
+        logger.debug(
+            "定时任务已被用户关闭自动调度，跳过本轮 task_key={}",
+            job_def.task_key,
+        )
+        return None
     ensure_database_ready()
     clearing_unhealthy = False
     if not _check_should_enqueue(job_def):
@@ -246,7 +263,11 @@ def enqueue_scheduled_job(job_def: JobDefinition) -> BackgroundTaskRun | None:
 
 def trigger_pipeline_job(job_def: JobDefinition | None) -> BackgroundTaskRun | None:
     """上游业务产出新待办后顺手触发下游任务；复用去重互斥，异常仅告警不拖垮上游。"""
-    if job_def is None or job_disabled_reason(job_def.task_key):
+    if (
+        job_def is None
+        or job_disabled_reason(job_def.task_key)
+        or is_job_schedule_disabled(job_def.task_key)
+    ):
         return None
     try:
         return enqueue_scheduled_job(job_def)
@@ -300,10 +321,14 @@ def run_job(
 
 
 def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
+    from src.scheduler.runtime import get_job_next_run_at
+
     latest = task_runs.latest_task_runs_by_keys([job.task_key for job in jobs])
     resources: list[JobMetadataResource] = []
     for job_def in jobs:
         disabled_reason = job_disabled_reason(job_def.task_key)
+        is_schedulable = not job_def.manual_only
+        schedule_enabled = is_schedulable and not is_job_schedule_disabled(job_def.task_key)
         last_run = latest.get(job_def.task_key)
         resources.append(
             JobMetadataResource(
@@ -315,6 +340,13 @@ def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
                 cron_setting=get_job_cron_setting(job_def),
                 cron_expr=resolve_job_cron_expr(job_def),
                 disabled_reason=disabled_reason,
+                is_schedulable=is_schedulable,
+                schedule_enabled=schedule_enabled,
+                next_run_at=(
+                    get_job_next_run_at(job_def.task_key)
+                    if is_schedulable and schedule_enabled and not disabled_reason
+                    else None
+                ),
                 manual_trigger_allowed=job_def.manual_trigger_allowed and not disabled_reason,
                 params_schema=(
                     localize_json_schema(job_def.params_schema.model_json_schema())
@@ -327,6 +359,55 @@ def list_jobs(jobs: Sequence[JobDefinition]) -> list[JobMetadataResource]:
             )
         )
     return resources
+
+
+def update_job_schedule(
+    job_def: JobDefinition | None,
+    *,
+    task_key: str,
+    payload: JobScheduleUpdateRequest,
+) -> JobMetadataResource:
+    """更新单个任务的执行周期或自动调度开关，并同步内嵌调度器立即生效。"""
+    if job_def is None:
+        raise ApiError(
+            404,
+            "job_not_found",
+            translate("system.jobs.not_found", task_key=task_key, default=f"未知任务 task_key={task_key}"),
+        )
+    if job_def.manual_only:
+        raise ApiError(
+            422,
+            "job_not_schedulable",
+            translate("system.jobs.not_schedulable", default="该任务仅支持手动执行，无法配置调度周期"),
+        )
+    require_job_enabled(job_def.task_key)
+    normalized_cron: str | None = None
+    if payload.cron_expr is not None:
+        normalized_cron = payload.cron_expr.strip()
+        try:
+            CronTrigger.from_crontab(normalized_cron)
+        except (TypeError, ValueError) as exc:
+            raise ApiError(
+                422,
+                "invalid_cron_expr",
+                translate(
+                    "system.jobs.invalid_cron",
+                    cron_expr=normalized_cron,
+                    default=f"Cron 表达式无效：{normalized_cron}",
+                ),
+            ) from exc
+
+    persist_job_schedule_update(
+        task_key=job_def.task_key,
+        cron_setting=job_def.cron_setting,
+        plugin_id=job_def.plugin_id,
+        cron_expr=normalized_cron,
+        schedule_enabled=payload.schedule_enabled,
+    )
+    from src.scheduler.runtime import sync_job_schedule
+
+    sync_job_schedule(job_def.task_key)
+    return list_jobs([job_def])[0]
 
 
 def trigger_job(

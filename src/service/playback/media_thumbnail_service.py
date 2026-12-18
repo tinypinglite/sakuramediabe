@@ -18,6 +18,7 @@ from src.common.runtime_time import utc_now_for_db
 from src.config.optional_services import image_search_enabled
 from src.i18n import translate
 from src.model import Image, Media, MediaLibrary, MediaThumbnail, get_database
+from src.service.system.activity.task_execution import raise_if_task_cancelled
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ProviderOperationError,
@@ -586,6 +587,7 @@ def generate_pending_thumbnails(*, reporter) -> dict[str, Any]:
         ),
     )
     for completed, (media_id, lane) in enumerate(entries, start=1):
+        raise_if_task_cancelled(reporter)
         if completed == 1 or completed % step == 0:
             logger.info(
                 "Media thumbnail generation progress completed={}/{} successful={} deferred={} failed={}",

@@ -50,6 +50,7 @@ from src.service.playback import (
     unmatched_media_service,
 )
 from src.service.system import activity_cleanup_service
+from src.service.system.activity.task_runs import register_cancellable_resolver
 from src.service.system.plugin_test_service import PluginTestService
 from src.service.system.task_queue_service import register_lane_resolver
 from src.service.transfers.downloads import auto_download_service, sync_service
@@ -301,6 +302,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cron_setting="actor_subscription_sync_cron",
         params_schema=ActorSubscriptionSyncParams,
         scope_key=subscribed_actor_movie_sync_service.ACTOR_SUBSCRIPTION_SYNC_SCOPE_KEY,
+        cancellable=True,
         handler=lambda reporter, params: (
             subscribed_actor_movie_sync_service.sync_subscribed_actor_movies(
                 reporter=reporter, params=params
@@ -358,6 +360,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="backfill-media-file-hashes",
         cli_help="执行一次空媒体文件哈希补算",
         cron_setting="media_file_hash_backfill_cron",
+        cancellable=True,
         handler=lambda reporter, _params: media_maintenance_service.backfill_missing_file_hashes(
             reporter=reporter,
         ),
@@ -368,6 +371,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="backfill-media-content-hashes",
         cli_help="执行一次媒体原生内容哈希补齐",
         cron_setting="media_content_hash_backfill_cron",
+        cancellable=True,
         handler=lambda reporter, _params: media_maintenance_service.backfill_missing_content_hashes(
             reporter=reporter,
         ),
@@ -399,6 +403,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="scan-media-files",
         cli_help="执行一次媒体文件巡检",
         cron_setting="media_file_scan_cron",
+        cancellable=True,
         handler=lambda reporter, _params: media_maintenance_service.scan_media_validity(
             reporter=reporter,
         ),
@@ -430,6 +435,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="generate-media-thumbnails",
         cli_help="执行一次媒体缩略图生成",
         cron_setting="media_thumbnail_cron",
+        cancellable=True,
         handler=_run_media_thumbnail_generation,
         should_enqueue=media_thumbnail_service.has_pending_thumbnails,
     ),
@@ -460,6 +466,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="按元数据源简介能力为存量缺失简介影片补齐原文简介",
         cron_setting="movie_summary_backfill_cron",
         params_schema=movie_translation_service.MovieNumberOptionalParams,
+        cancellable=True,
         handler=lambda reporter, params: movie_translation_service.run_summary_backfill(
             reporter=reporter,
             params=params,
@@ -472,6 +479,7 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_help="每日按优先级翻译影片标题与简介",
         cron_setting="movie_translation_cron",
         params_schema=movie_translation_service.MovieNumberOptionalParams,
+        cancellable=True,
         handler=lambda reporter, params: movie_translation_service.run_translation_sync(
             reporter=reporter,
             params=params,
@@ -493,8 +501,10 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         cli_name="index-image-search",
         cli_help="持续构建缩略图、剧情图和封面图的搜索向量索引，直到待处理队列为空",
         cron_setting="image_search_index_cron",
+        cancellable=True,
         handler=lambda reporter, params: image_search_index_service.index_pending_images(
             progress_callback=reporter.progress_callback,
+            cancel_check=reporter.raise_if_cancelled,
             reset=params.get("reset") is True,
         ),
         should_enqueue=image_search_index_service.has_pending_images,
@@ -688,7 +698,13 @@ def _resolve_task_lane(task_key: str) -> str:
     return definition.lane if definition is not None else LANE_DEFAULT
 
 
+def _resolve_task_cancellable(task_key: str) -> bool:
+    definition = get_task_definition(task_key)
+    return bool(definition.cancellable) if definition is not None else False
+
+
 register_lane_resolver(_resolve_task_lane)
+register_cancellable_resolver(_resolve_task_cancellable)
 
 
 def lane_task_keys(lane: str) -> set[str]:

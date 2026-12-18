@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
+from src.service.system.activity.task_execution import raise_if_task_cancelled
 from src.model import (
     BACKFILL_STATUS_EXHAUSTED,
     BACKFILL_STATUS_FAILED,
@@ -410,6 +411,7 @@ def run_summary_backfill(
     consecutive_rate_limits = 0
 
     for index, (movie, existing_row) in enumerate(candidates, start=1):
+        raise_if_task_cancelled(reporter)
         stats["checked"] += 1
         row = existing_row or _ensure_translation_row(movie)
         summary_text, _plugin_id, failures = MetadataSourceService.fetch_summary_only(
@@ -716,8 +718,10 @@ def run_translation_sync(
     try:
         with factory(validated) as client:
             for index, (movie, row, fields) in enumerate(work_items, start=1):
+                raise_if_task_cancelled(reporter)
                 stats["checked"] += 1
                 for field_name, source_text in fields:
+                    raise_if_task_cancelled(reporter)
                     applied, err = _translate_single_field(
                         movie=movie,
                         row=row,

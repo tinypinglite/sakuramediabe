@@ -31,6 +31,8 @@ class JobDefinition(BaseModel):
     manual_trigger_allowed: bool = True
     # 手动带参任务：manual_only=True 时无 cron，只能通过 HTTP/CLI 带 params 触发。
     manual_only: bool = False
+    # 是否支持运行中协作式取消；pending 排队行始终允许取消。
+    cancellable: bool = False
     params_schema: type[BaseModel] | None = None
     # 所有任务统一使用这个入口；参数为空时 worker 传入空对象。
     handler: Callable[[Any, dict[str, Any]], Any]

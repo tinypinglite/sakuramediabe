@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -36,9 +37,13 @@ from src.service.system.activity.task_text import resolve_job_task_name
 from src.service.system.job_service import (
     enqueue_scheduled_job,
     get_job_cron_setting,
+    is_job_schedule_disabled,
     resolve_job_cron_expr,
 )
 from src.service.system.language_service import task_language_scope
+
+_ACTIVE_SCHEDULER_LOCK = RLock()
+_ACTIVE_SCHEDULER: BaseScheduler | None = None
 
 BOOTSTRAP_ERROR_RETRY_SECONDS = 5
 BOOTSTRAP_ERROR_MAX_RETRIES = 3
@@ -181,6 +186,14 @@ def _bootstrap_r18dev_dataset_sync(scheduler: BaseScheduler) -> None:
         logger.exception("Skip bootstrap r18dev dataset sync due to unexpected error")
 
 
+def _is_auto_schedule_active(job_def) -> bool:
+    return (
+        not job_def.manual_only
+        and not job_disabled_reason(job_def.task_key)
+        and not is_job_schedule_disabled(job_def.task_key)
+    )
+
+
 def _build_scheduler_with_crons(
     scheduler_cls: type[BaseScheduler] = BlockingScheduler,
 ) -> tuple[BaseScheduler, list[str]]:
@@ -192,7 +205,7 @@ def _build_scheduler_with_crons(
     )
     cron_parts: list[str] = []
     for job_def in JOB_REGISTRY:
-        if job_def.manual_only or job_disabled_reason(job_def.task_key):
+        if not _is_auto_schedule_active(job_def):
             continue
         try:
             cron_expr = resolve_job_cron_expr(job_def)
@@ -260,16 +273,54 @@ def prepare_scheduler_runtime(
 
 
 def start_embedded_scheduler() -> tuple[BaseScheduler, TaskWorker] | None:
+    global _ACTIVE_SCHEDULER
     if not settings.scheduler.enabled:
         return None
     scheduler, worker = prepare_scheduler_runtime(BackgroundScheduler)
     scheduler.start()
+    with _ACTIVE_SCHEDULER_LOCK:
+        _ACTIVE_SCHEDULER = scheduler
     return scheduler, worker
 
 
 def stop_embedded_scheduler(runtime: tuple[BaseScheduler, TaskWorker] | None) -> None:
+    global _ACTIVE_SCHEDULER
     if runtime is None:
         return
     scheduler, worker = runtime
+    with _ACTIVE_SCHEDULER_LOCK:
+        if _ACTIVE_SCHEDULER is scheduler:
+            _ACTIVE_SCHEDULER = None
     worker.stop()
     scheduler.shutdown(wait=False)
+
+
+def sync_job_schedule(task_key: str) -> None:
+    """在单进程内嵌调度器上按最新配置热增删/重调度单个任务；独立 aps 进程需重启生效。"""
+    with _ACTIVE_SCHEDULER_LOCK:
+        scheduler = _ACTIVE_SCHEDULER
+        if scheduler is None:
+            return
+        job_def = JOB_REGISTRY_BY_KEY.get(task_key)
+        if job_def is None or not _is_auto_schedule_active(job_def):
+            if scheduler.get_job(task_key) is not None:
+                scheduler.remove_job(task_key)
+            return
+        cron_expr = resolve_job_cron_expr(job_def)
+        trigger = CronTrigger.from_crontab(cron_expr, timezone=get_runtime_timezone())
+        scheduler.add_job(
+            enqueue_scheduled_job,
+            args=[job_def],
+            trigger=trigger,
+            id=job_def.task_key,
+            replace_existing=True,
+        )
+
+
+def get_job_next_run_at(task_key: str) -> datetime | None:
+    with _ACTIVE_SCHEDULER_LOCK:
+        scheduler = _ACTIVE_SCHEDULER
+        if scheduler is None:
+            return None
+        job = scheduler.get_job(task_key)
+        return job.next_run_time if job is not None else None

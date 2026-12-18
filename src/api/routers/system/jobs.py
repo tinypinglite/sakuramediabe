@@ -2,7 +2,11 @@ from fastapi import APIRouter, Depends, status
 
 from src.api.routers.deps import db_deps, get_current_user
 from src.scheduler.registry import JOB_REGISTRY, JOB_REGISTRY_BY_KEY
-from src.schema.system.jobs import JobMetadataResource, ManualJobTriggerResponse
+from src.schema.system.jobs import (
+    JobMetadataResource,
+    JobScheduleUpdateRequest,
+    ManualJobTriggerResponse,
+)
 from src.service.system import job_service
 
 router = APIRouter(
@@ -14,6 +18,15 @@ router = APIRouter(
 @router.get("/system/jobs", response_model=list[JobMetadataResource])
 def list_jobs():
     return job_service.list_jobs(JOB_REGISTRY)
+
+
+@router.patch("/system/jobs/{task_key}/schedule", response_model=JobMetadataResource)
+def update_job_schedule(task_key: str, payload: JobScheduleUpdateRequest):
+    return job_service.update_job_schedule(
+        JOB_REGISTRY_BY_KEY.get(task_key),
+        task_key=task_key,
+        payload=payload,
+    )
 
 
 @router.post(

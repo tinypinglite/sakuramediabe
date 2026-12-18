@@ -21,6 +21,9 @@ class TaskRunResource(SchemaModel):
     result_summary: dict[str, Any] | None = None
     # 由 result_summary 的 failed 计数推导，不落库。
     has_warning: bool = False
+    # 运行中是否支持取消（pending 始终可取消）及是否已发起取消请求。
+    cancellable: bool = False
+    cancel_requested: bool = False
     error_message: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None

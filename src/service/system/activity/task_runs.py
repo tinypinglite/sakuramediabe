@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import timedelta
+from threading import Event, Lock
 from typing import Any
 
 import peewee
 
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
+from src.i18n import translate
 from src.model import BackgroundTaskRun, SystemNotification
 from src.model.base import get_database
 from src.schema.common.pagination import PageResponse
@@ -26,11 +28,51 @@ from src.service.system.activity.task_text import (
 )
 
 ALLOWED_TASK_TRIGGER_TYPES = {"scheduled", "manual", "startup", "internal", "plugin"}
-ALLOWED_TASK_STATES = {"pending", "running", "completed", "failed"}
+ALLOWED_TASK_STATES = {"pending", "running", "completed", "failed", "cancelled"}
 ALLOWED_TASK_RUN_SCOPES = {"all", "operations"}
 ACTIVE_TASK_RUN_STATES = {"pending", "running"}
-TERMINAL_TASK_RUN_STATES = ("completed", "failed")
+TERMINAL_TASK_RUN_STATES = ("completed", "failed", "cancelled")
+# 取消重试不应覆盖前一次真实失败/告警的健康状态判定。
+HEALTHY_CHECK_TERMINAL_STATES = ("completed", "failed")
 ATTENTION_FAILURE_WINDOW_DAYS = 7
+
+_CANCEL_EVENTS_LOCK = Lock()
+_CANCEL_EVENTS: dict[int, Event] = {}
+_CANCELLABLE_RESOLVER: Callable[[str], bool] | None = None
+
+
+def register_cancellable_resolver(resolver: Callable[[str], bool]) -> None:
+    """由任务注册表注入 task_key -> cancellable 解析器，避免反向依赖 scheduler。"""
+    global _CANCELLABLE_RESOLVER
+    _CANCELLABLE_RESOLVER = resolver
+
+
+def _is_task_cancellable(task_key: str) -> bool:
+    return bool(_CANCELLABLE_RESOLVER(task_key)) if _CANCELLABLE_RESOLVER is not None else False
+
+
+def register_task_cancel_event(task_run_id: int) -> Event:
+    """获取或创建任务取消信号；复用 setdefault 以接住 claim 到启动之间的并发取消。"""
+    with _CANCEL_EVENTS_LOCK:
+        return _CANCEL_EVENTS.setdefault(task_run_id, Event())
+
+
+def unregister_task_cancel_event(task_run_id: int) -> None:
+    with _CANCEL_EVENTS_LOCK:
+        _CANCEL_EVENTS.pop(task_run_id, None)
+
+
+def request_cancel_event(task_run_id: int) -> None:
+    with _CANCEL_EVENTS_LOCK:
+        _CANCEL_EVENTS.setdefault(task_run_id, Event()).set()
+
+
+def is_cancel_requested(task_run_id: int) -> bool:
+    with _CANCEL_EVENTS_LOCK:
+        event = _CANCEL_EVENTS.get(task_run_id)
+        return event.is_set() if event is not None else False
+
+
 ACTIVITY_BOOTSTRAP_PAGE_SIZE = 20
 LATEST_SUCCESS_ONLY_TASK_KEYS = frozenset(
     {
@@ -86,6 +128,12 @@ def _lock_task_run(task_run_id: int) -> BackgroundTaskRun:
 def to_task_run_resource(task_run: BackgroundTaskRun) -> TaskRunResource:
     resource = TaskRunResource.model_validate(task_run)
     resource.has_warning = has_failed_summary(task_run.result_summary)
+    resource.cancellable = task_run.state == "pending" or (
+        task_run.state == "running" and _is_task_cancellable(task_run.task_key)
+    )
+    resource.cancel_requested = (
+        task_run.state == "running" and is_cancel_requested(task_run.id)
+    )
     if (
         task_run.task_key == "media_storage_transfer"
         and isinstance(resource.result_summary, dict)
@@ -198,7 +246,7 @@ def is_latest_terminal_run_unhealthy(task_key: str) -> bool:
         )
         .where(
             BackgroundTaskRun.task_key == task_key,
-            BackgroundTaskRun.state.in_(TERMINAL_TASK_RUN_STATES),
+            BackgroundTaskRun.state.in_(HEALTHY_CHECK_TERMINAL_STATES),
         )
         .order_by(BackgroundTaskRun.id.desc())
         .first()
@@ -365,9 +413,11 @@ def complete_task_run_transition(
             notifications.notify_task_result(task_run, failed=False)
         _compact_success_history(task_run)
         transitioned = True
-    if transitioned and task_run.scope_key:
-        # 释放 scope 互斥锁后立刻唤醒同道 worker 领取排队的下一条同 scope 任务。
-        _notify_worker_lane_if_committed(task_run.task_key)
+    if transitioned:
+        unregister_task_cancel_event(task_run_id)
+        if task_run.scope_key:
+            # 释放 scope 互斥锁后立刻唤醒同道 worker 领取排队的下一条同 scope 任务。
+            _notify_worker_lane_if_committed(task_run.task_key)
     return task_run, transitioned
 
 
@@ -409,6 +459,7 @@ def fail_locked_task_run(
     )
     task_run.updated_at = current
     task_run.save()
+    unregister_task_cancel_event(task_run.id)
     if notify_result:
         notifications.notify_task_result(task_run, failed=True)
     return True
@@ -432,6 +483,81 @@ def fail_task_run_transition(
     if transitioned and task_run.scope_key:
         _notify_worker_lane_if_committed(task_run.task_key)
     return task_run, transitioned
+
+
+def cancel_task_run_transition(
+    task_run_id: int,
+    *,
+    result_text: str | None = None,
+    result_summary: dict[str, Any] | None = None,
+    expected_states: tuple[str, ...] = ("pending", "running"),
+) -> tuple[BackgroundTaskRun, bool]:
+    """把指定活跃状态原子收口为 cancelled；不发送失败通知。"""
+    with get_database().atomic():
+        task_run = _lock_task_run(task_run_id)
+        if task_run.state not in expected_states:
+            return task_run, False
+        current = utc_now_for_db()
+        task_run.state = "cancelled"
+        task_run.finished_at = current
+        task_run.mutex_key = None
+        task_run.lease_expires_at = None
+        task_run.result_summary = merge_summary(
+            task_run.result_summary or {}, result_summary
+        )
+        task_run.result_text = result_text or format_result_text(task_run.result_summary)
+        task_run.updated_at = current
+        task_run.save()
+        transitioned = True
+    if transitioned:
+        unregister_task_cancel_event(task_run_id)
+        if task_run.scope_key:
+            _notify_worker_lane_if_committed(task_run.task_key)
+    return task_run, transitioned
+
+
+def cancel_task_run(task_run_id: int) -> TaskRunResource:
+    """取消排队中任务，或锁行复检后向可取消的运行中任务发送协作式取消信号。"""
+    require_by_id(BackgroundTaskRun, task_run_id, "task_run")
+    with get_database().atomic():
+        task_run = _lock_task_run(task_run_id)
+        if task_run.state == "pending":
+            current = utc_now_for_db()
+            task_run.state = "cancelled"
+            task_run.finished_at = current
+            task_run.mutex_key = None
+            task_run.lease_expires_at = None
+            task_run.result_text = translate("system.queue.cancelled", default="任务已取消")
+            task_run.updated_at = current
+            task_run.save()
+            transitioned_pending = True
+        elif task_run.state == "running":
+            transitioned_pending = False
+            if not _is_task_cancellable(task_run.task_key):
+                raise ApiError(
+                    409,
+                    "task_run_not_cancellable",
+                    translate(
+                        "system.queue.cancel_not_supported",
+                        default="当前任务不支持在运行中取消",
+                    ),
+                )
+            request_cancel_event(task_run.id)
+            return to_task_run_resource(task_run)
+        else:
+            raise ApiError(
+                409,
+                "task_run_not_active",
+                translate(
+                    "system.queue.cancel_not_active",
+                    default="任务已结束，无法取消",
+                ),
+            )
+    if transitioned_pending:
+        unregister_task_cancel_event(task_run.id)
+        if task_run.scope_key:
+            _notify_worker_lane_if_committed(task_run.task_key)
+    return to_task_run_resource(task_run)
 
 
 def fail_task_run(
@@ -490,7 +616,7 @@ def list_attention_task_runs(*, limit: int = 50) -> list[TaskRunAttentionResourc
     """按任务聚合的待关注项：最新终态失败，或最新完成但带 failed 计数告警。"""
     latest_terminal_ids = (
         BackgroundTaskRun.select(peewee.fn.MAX(BackgroundTaskRun.id))
-        .where(BackgroundTaskRun.state.in_(TERMINAL_TASK_RUN_STATES))
+        .where(BackgroundTaskRun.state.in_(HEALTHY_CHECK_TERMINAL_STATES))
         .group_by(BackgroundTaskRun.task_key)
     )
     issue_runs = [

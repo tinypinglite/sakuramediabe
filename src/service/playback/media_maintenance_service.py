@@ -20,6 +20,7 @@ from src.common.media_paths import image_pack_relative_path, media_image_root_pa
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
 from src.model import Image, Media, MediaLibrary, MediaThumbnail
+from src.service.system.activity.task_execution import raise_if_task_cancelled
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
     ContentHashKind,
@@ -75,6 +76,7 @@ def _run_locked_media_batch(
     process: Callable[[int], None],
     emit_progress: Callable[[int], None],
     emit_initial: bool = False,
+    reporter: Any = None,
 ) -> dict[str, Any]:
     """按 media_id 串行持 MEDIA_LOCK 批跑，统一处理锁忙、异常统计与进度日志。"""
     total = len(media_ids)
@@ -82,6 +84,7 @@ def _run_locked_media_batch(
     if emit_initial:
         emit_progress(0)
     for completed, media_id in enumerate(media_ids, start=1):
+        raise_if_task_cancelled(reporter)
         try:
             with media_operation_lock(MEDIA_LOCK, media_id):
                 process(media_id)
@@ -163,6 +166,7 @@ def backfill_missing_file_hashes(*, reporter) -> dict[str, Any]:
         busy_key="skipped_media",
         process=process,
         emit_progress=emit_progress,
+        reporter=reporter,
     )
 
 
@@ -370,6 +374,7 @@ def backfill_missing_content_hashes(*, reporter) -> dict[str, Any]:
         process=process,
         emit_progress=emit_progress,
         emit_initial=True,
+        reporter=reporter,
     )
 
 
@@ -788,6 +793,7 @@ def scan_media_validity(*, reporter) -> dict[str, Any]:
         .where(MediaLibrary.library_mode == "managed")
         .order_by(MediaLibrary.id)
     ):
+        raise_if_task_cancelled(reporter)
         try:
             with media_operation_lock(LIBRARY_LOCK, library.id):
                 library = MediaLibrary.get_or_none(MediaLibrary.id == library.id)
@@ -814,6 +820,7 @@ def scan_media_validity(*, reporter) -> dict[str, Any]:
                         stats["scanned_libraries"] += 1
 
                 for media in media_items:
+                    raise_if_task_cancelled(reporter)
                     completed += 1
                     _reconcile_media(media, library.id, managed_inventory, stats)
                     emit_progress(completed)

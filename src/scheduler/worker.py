@@ -147,6 +147,21 @@ class TaskWorker:
                     log_task_name=definition.log_name,
                     notify_result=definition.notify_result,
                 )
+        except task_execution.TaskRunFinalizedError as exc:
+            if exc.task_run.state in ("cancelled", "completed"):
+                logger.info(
+                    "Task worker skipped finalized run task_key={} task_run_id={} state={}",
+                    task_run.task_key,
+                    task_run.id,
+                    exc.task_run.state,
+                )
+                return
+            logger.exception(
+                "Task worker run crashed task_key={} task_run_id={}",
+                task_run.task_key,
+                task_run.id,
+            )
+            self._run_business_recovery({task_run.task_key})
         except Exception:
             # run_task 内部已把异常写入 task_run；这里只记 worker 层日志。
             logger.exception(

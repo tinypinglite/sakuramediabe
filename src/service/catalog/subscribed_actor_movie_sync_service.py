@@ -23,6 +23,7 @@ from src.plugins.extensions.metadata import (
 from src.schema.common.base import StrictPositiveInt
 from src.service.catalog.movie_metadata_service import CatalogImportService
 from src.service.catalog.plugin_sources import MetadataSourceService
+from src.service.system.activity.task_execution import raise_if_task_cancelled
 from src.service.helpers import find_movie_by_number
 
 ACTOR_SUBSCRIPTION_SYNC_TASK_KEY = "actor_subscription_sync"
@@ -217,12 +218,14 @@ def _run_actor_movie_sync(
     with service_ctx as importer:
         importer.reset_actor_lookup()
         for index, actor in enumerate(actors, start=1):
+            raise_if_task_cancelled(reporter)
             actor_ref = _actor_ref(actor)
             movie_numbers: dict[str, str] = {}
             resolved = False
             actor_source_failures = 0
 
             for plugin_id, _name, _name_i18n, source in sources:
+                raise_if_task_cancelled(reporter)
                 fetch_page = source.fetch_actor_movies
                 if fetch_page is None:
                     continue
@@ -258,6 +261,7 @@ def _run_actor_movie_sync(
                     stats["unresolved_actors"] += 1
             else:
                 for number in movie_numbers.values():
+                    raise_if_task_cancelled(reporter)
                     existing = find_movie_by_number(number)
                     if existing is not None:
                         stats["existing_movies"] += 1

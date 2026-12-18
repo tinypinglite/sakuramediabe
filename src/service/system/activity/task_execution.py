@@ -3,18 +3,31 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from threading import Event
 from typing import Any
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from src.common.logging import get_task_logger
+from src.i18n import translate
 from src.model import BackgroundTaskRun
 from src.service.system.activity import task_runs
 from src.service.system.activity.task_runs import merge_summary
 from src.service.system.language_service import task_language_scope
 
 DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS = 2.0
+
+
+class TaskCancelledError(RuntimeError):
+    """任务命中协作式取消信号后抛出，由 run_task 收口为 cancelled 终态。"""
+
+
+def raise_if_task_cancelled(reporter: Any) -> None:
+    """协作检查取消信号；兼容传 None 或仅实现 emit 的测试替身。"""
+    check = getattr(reporter, "raise_if_cancelled", None)
+    if callable(check):
+        check()
 
 
 class TaskRunConflictError(RuntimeError):
@@ -57,6 +70,15 @@ class TaskRunReporter(BaseModel):
     _last_persist_at: float = PrivateAttr(default=float("-inf"))
     _last_persisted_total: int | None = PrivateAttr(default=None)
     _pending_summary_patch: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _cancel_event: Event | None = PrivateAttr(default=None)
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event is not None and self._cancel_event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self.is_cancelled:
+            raise TaskCancelledError("task cancelled by user")
 
     def emit(
         self,
@@ -131,9 +153,24 @@ def run_task(
         if task_run.state != "running":
             # terminal run 绝不能再次进入执行体；队列 worker 预领取的 running 原样放行。
             raise TaskRunFinalizedError(task_run)
+        cancel_event = task_runs.register_task_cancel_event(task_run.id)
         reporter = TaskRunReporter(task_run_id=task_run.id)
+        reporter._cancel_event = cancel_event
         try:
+            reporter.raise_if_cancelled()
             result = func(reporter)
+        except TaskCancelledError:
+            cancelled_run, transitioned = task_runs.cancel_task_run_transition(
+                task_run.id,
+                result_text=translate("system.queue.cancelled", default="任务已取消"),
+                result_summary=reporter.summary,
+            )
+            if not transitioned:
+                raise TaskRunFinalizedError(cancelled_run)
+            if task_logger:
+                elapsed_ms = int((time.time() - started_at) * 1000)
+                task_logger.info("Scheduler task cancelled elapsed_ms={}", elapsed_ms)
+            return dict(cancelled_run.result_summary or {})
         except Exception as exc:
             failed_run, transitioned = task_runs.fail_task_run_transition(
                 task_run.id,
@@ -155,6 +192,8 @@ def run_task(
                     "Scheduler task failed elapsed_ms={}", elapsed_ms
                 )
             raise
+        finally:
+            task_runs.unregister_task_cancel_event(task_run.id)
 
         result_summary = reporter.summary
         if isinstance(result, dict):
