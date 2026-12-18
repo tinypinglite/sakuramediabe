@@ -25,6 +25,9 @@ from src.common.runtime_time import utc_now_for_db
 from src.config import optional_services
 from src.config.config import Settings, settings
 from src.model import (
+    LIBRARY_CONTENT_KIND_JAV,
+    LIBRARY_CONTENT_KIND_VIDEO,
+    LIBRARY_MODE_EXTERNAL_SCAN,
     PLAYLIST_KIND_CUSTOM,
     PLAYLIST_KIND_FAVORITES,
     PLAYLIST_KIND_SMART,
@@ -60,7 +63,7 @@ from src.service.system.status_service import (
     resolve_backend_version,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 CPU_MODEL_MAX_LENGTH = 128
 CPUINFO_PATH = Path("/proc/cpuinfo")
 DEVICE_TREE_MODEL_PATH = Path("/proc/device-tree/model")
@@ -85,6 +88,12 @@ _KNOWN_CLIENT_RETENTION_SECONDS = 30 * 24 * 3600
 _LEGACY_CLIENT_RETENTION_SECONDS = 7 * 24 * 3600
 _CLIENT_PERSIST_INTERVAL_SECONDS = 3600
 _SUPPORTED_LANGUAGES = frozenset({"zh-CN", "en"})
+_UNMATCHED_REASON_KEYS = (
+    "no_number",
+    "nfo_parse_failed",
+    "metadata_fetch_failed",
+    "scrape_disabled",
+)
 
 _STATE_LOCK = threading.Lock()
 # 按 state 文件路径缓存最近观测到的客户端，避免高频请求写盘，同时隔离不同配置路径。
@@ -529,6 +538,66 @@ def _content_metrics() -> dict[str, int]:
     }
 
 
+def _external_scan_metrics() -> dict[str, object]:
+    jav_library_count = 0
+    video_library_count = 0
+    library_rows = (
+        MediaLibrary.select(MediaLibrary.content_kind, fn.COUNT(MediaLibrary.id))
+        .where(MediaLibrary.library_mode == LIBRARY_MODE_EXTERNAL_SCAN)
+        .group_by(MediaLibrary.content_kind)
+        .tuples()
+    )
+    for content_kind, raw_count in library_rows:
+        count = int(raw_count or 0)
+        if content_kind == LIBRARY_CONTENT_KIND_JAV:
+            jav_library_count += count
+        elif content_kind == LIBRARY_CONTENT_KIND_VIDEO:
+            video_library_count += count
+
+    jav_matched_media_count = 0
+    unmatched_media_count = 0
+    ignored_media_count = 0
+    unmatched_reason_counts = {key: 0 for key in _UNMATCHED_REASON_KEYS}
+    unmatched_reason_counts["other"] = 0
+
+    status_rows = (
+        Media.select(
+            Media.match_status,
+            Media.match_error_reason,
+            fn.COUNT(Media.id),
+        )
+        .join(MediaLibrary)
+        .where(
+            (MediaLibrary.library_mode == LIBRARY_MODE_EXTERNAL_SCAN)
+            & (MediaLibrary.content_kind == LIBRARY_CONTENT_KIND_JAV)
+            & (Media.valid == True)
+        )
+        .group_by(Media.match_status, Media.match_error_reason)
+        .tuples()
+    )
+    for match_status, raw_reason, raw_count in status_rows:
+        count = int(raw_count or 0)
+        if match_status == Media.MATCH_STATUS_MATCHED:
+            jav_matched_media_count += count
+        elif match_status == Media.MATCH_STATUS_UNMATCHED:
+            unmatched_media_count += count
+            reason = str(raw_reason or "").strip()
+            bucket = reason if reason in _UNMATCHED_REASON_KEYS else "other"
+            unmatched_reason_counts[bucket] += count
+        elif match_status == Media.MATCH_STATUS_IGNORED:
+            ignored_media_count += count
+
+    return {
+        "library_count": jav_library_count + video_library_count,
+        "jav_library_count": jav_library_count,
+        "video_library_count": video_library_count,
+        "jav_matched_media_count": jav_matched_media_count,
+        "unmatched_media_count": unmatched_media_count,
+        "ignored_media_count": ignored_media_count,
+        "unmatched_reason_counts": unmatched_reason_counts,
+    }
+
+
 def _feature_metrics(now_utc: datetime) -> dict[str, object]:
     user_row = User.select(User.language).order_by(User.id.asc()).first()
     raw_language = (user_row.language if user_row is not None else None) or ""
@@ -697,6 +766,7 @@ def _build_payload() -> dict[str, object]:
         "deployment": _deployment_metrics(),
         "features": _feature_metrics(now_utc),
         "content": _content_metrics(),
+        "external_scan": _external_scan_metrics(),
         "activity": _activity_metrics(now_utc),
         "curation": _curation_metrics(),
     }

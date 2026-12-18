@@ -7,6 +7,9 @@ import pytest
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import Settings, settings
 from src.model import (
+    LIBRARY_CONTENT_KIND_JAV,
+    LIBRARY_CONTENT_KIND_VIDEO,
+    LIBRARY_MODE_EXTERNAL_SCAN,
     PLAYLIST_KIND_CUSTOM,
     PLAYLIST_KIND_FAVORITES,
     PLAYLIST_KIND_SMART,
@@ -195,7 +198,7 @@ def test_report_posts_v3_metrics_and_persists_instance_id(
         telemetry_service.TELEMETRY_ENDPOINT,
     ]
     assert all(entry["timeout"] == 10.0 for entry in sent)
-    assert first["schema_version"] == 3
+    assert first["schema_version"] == 4
     assert first["instance_id"] == second["instance_id"]
     assert first["platform"] == platform.system().lower()
     assert first["cpu_architecture"] == platform.machine()
@@ -256,6 +259,21 @@ def test_report_posts_v3_metrics_and_persists_instance_id(
         "video_item_count": 1,
         "subtitle_count": 1,
     }
+    assert first["external_scan"] == {
+        "library_count": 0,
+        "jav_library_count": 0,
+        "video_library_count": 0,
+        "jav_matched_media_count": 0,
+        "unmatched_media_count": 0,
+        "ignored_media_count": 0,
+        "unmatched_reason_counts": {
+            "no_number": 0,
+            "nfo_parse_failed": 0,
+            "metadata_fetch_failed": 0,
+            "scrape_disabled": 0,
+            "other": 0,
+        },
+    }
     assert first["activity"] == {
         "last_human_activity_bucket": "24h",
         "watched_media_count_7d": 1,
@@ -297,7 +315,7 @@ def test_build_payload_reports_zero_metrics_for_empty_library(
 
     payload = telemetry_service._build_payload()
 
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert payload["managed_media_file_count"] == 0
     assert payload["managed_media_total_bytes"] == 0
     assert payload["media_libraries"] == []
@@ -468,3 +486,76 @@ def test_cpu_model_uses_device_tree_on_arm_linux_and_filters_generic_arch(
 
     dt_model.unlink()
     assert telemetry_service._cpu_model() is None
+
+
+def test_external_scan_metrics_counts_status_and_error_reasons(test_db):
+    managed_lib = MediaLibrary.create(
+        name="managed-jav", provider_key="local", provider_config={}
+    )
+    scan_jav_lib = MediaLibrary.create(
+        name="scan-jav",
+        provider_key="cloud115",
+        library_mode=LIBRARY_MODE_EXTERNAL_SCAN,
+        content_kind=LIBRARY_CONTENT_KIND_JAV,
+        provider_config={},
+    )
+    scan_video_lib = MediaLibrary.create(
+        name="scan-video",
+        provider_key="local",
+        library_mode=LIBRARY_MODE_EXTERNAL_SCAN,
+        content_kind=LIBRARY_CONTENT_KIND_VIDEO,
+        provider_config={},
+    )
+    movie = Movie.create(movie_number="SCAN-001", title="scan movie")
+    video = VideoItem.create(title="scan video")
+
+    # 托管库与视频扫描库不计入 JAV 扫描匹配分母
+    Media.create(movie=movie, library=managed_lib, file_name="m.mp4", valid=True)
+    Media.create(video_item=video, library=scan_video_lib, file_name="v.mp4", valid=True)
+    Media.create(movie=movie, library=scan_jav_lib, file_name="matched.mp4", valid=True)
+
+    # 仅统计 valid=True 的未匹配与已忽略项，并归类未知原因至 other
+    for name, reason, valid in (
+        ("no-num.mp4", "no_number", True),
+        ("bad-nfo.mp4", "nfo_parse_failed", True),
+        ("fetch-1.mp4", "metadata_fetch_failed", True),
+        ("fetch-2.mp4", "metadata_fetch_failed", True),
+        ("disabled.mp4", "scrape_disabled", True),
+        ("unknown.mp4", "unexpected_reason", True),
+        ("stale.mp4", "no_number", False),
+    ):
+        Media.create(
+            library=scan_jav_lib,
+            file_name=name,
+            match_status=Media.MATCH_STATUS_UNMATCHED,
+            match_error_reason=reason,
+            valid=valid,
+        )
+    Media.create(
+        library=scan_jav_lib,
+        file_name="ignored.mp4",
+        match_status=Media.MATCH_STATUS_IGNORED,
+        valid=True,
+    )
+    Media.create(
+        library=scan_jav_lib,
+        file_name="ignored-stale.mp4",
+        match_status=Media.MATCH_STATUS_IGNORED,
+        valid=False,
+    )
+
+    assert telemetry_service._external_scan_metrics() == {
+        "library_count": 2,
+        "jav_library_count": 1,
+        "video_library_count": 1,
+        "jav_matched_media_count": 1,
+        "unmatched_media_count": 6,
+        "ignored_media_count": 1,
+        "unmatched_reason_counts": {
+            "no_number": 1,
+            "nfo_parse_failed": 1,
+            "metadata_fetch_failed": 2,
+            "scrape_disabled": 1,
+            "other": 1,
+        },
+    }

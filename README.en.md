@@ -12,7 +12,7 @@ Plugin developers can find runnable examples, the manifest JSON Schema and type 
 
 ## Telemetry
 
-To help the developer understand version adoption, runtime environments, and how plugins and features are used so future development can be prioritized better, SakuraMediaBE sends anonymous telemetry heartbeats by default .
+To help the developer understand version adoption, runtime environments, aggregate scan-matching statistics, and how plugins and features are used so future development can be prioritized better, SakuraMediaBE sends anonymous telemetry heartbeats by default .
 
 ### Disabling telemetry
 
