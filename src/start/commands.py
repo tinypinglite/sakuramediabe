@@ -333,7 +333,7 @@ def plugins_install(plugin_path: Path, sha256: str | None, no_enable: bool):
     restart_message = (
         "重启服务容器后同步依赖并生效"
         if PluginManager().pending_restart_for(result["plugin_id"]) == ["container"]
-        else "重启 api 与 aps 后生效"
+        else "重启服务后生效"
     )
     click.echo(
         f"插件 {result['plugin_id']} v{result['version']} 已安装；"
@@ -359,7 +359,7 @@ def plugins_enable(plugin_id: str):
     restart_message = (
         "重启服务容器后同步依赖并生效"
         if manager.pending_restart_for(plugin_id) == ["container"]
-        else "重启 api 与 aps 后生效"
+        else "重启服务后生效"
     )
     click.echo(f"插件 {plugin_id} 已启用；{restart_message}")
 
@@ -369,7 +369,7 @@ def plugins_enable(plugin_id: str):
 def plugins_disable(plugin_id: str):
     """停用插件（从 enabled 移除，重启后生效）。"""
     _plugin_operation(lambda: PluginManager().set_enabled(plugin_id, False))
-    click.echo(f"插件 {plugin_id} 已停用；重启 api 与 aps 后生效")
+    click.echo(f"插件 {plugin_id} 已停用；重启服务后生效")
 
 
 @plugins_group.command("check")

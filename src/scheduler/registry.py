@@ -1,7 +1,7 @@
 """统一后台任务注册表与显式插件引导。
 
 内建任务与队列任务作为纯静态声明存在；插件不再在模块 import 阶段偷偷加载，
-改由进程入口（API lifespan / APS 启动 / CLI aps 子命令）显式调用 ``bootstrap_plugins()``。
+改由进程入口（服务 lifespan / CLI aps 子命令）显式调用 ``bootstrap_plugins()``。
 """
 
 from __future__ import annotations

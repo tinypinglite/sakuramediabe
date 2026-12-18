@@ -47,7 +47,7 @@ class PluginSettingsResource(SchemaModel):
 
 
 class PluginSettingsUpdateResource(PluginSettingsResource):
-    """插件配置写入结果；配置在 api/aps import 期读取，必须重启两个进程。"""
+    """插件配置写入结果；配置在进程启动期读取，必须重启服务生效。"""
 
     pending_restart: list[str]
 

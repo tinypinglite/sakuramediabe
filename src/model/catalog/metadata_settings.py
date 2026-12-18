@@ -7,7 +7,7 @@ from src.model.mixins import TimestampedMixin
 
 
 class MetadataSourceSettings(TimestampedMixin, BaseModel):
-    """全局元数据源字段优先配置单例（id = 1），供 API 与 APS 实时共享。"""
+    """全局元数据源字段优先配置单例（id = 1），供请求与后台任务实时共享。"""
 
     field_priorities = JsonbField(
         null=False,

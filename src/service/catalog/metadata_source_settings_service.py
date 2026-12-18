@@ -1,4 +1,4 @@
-"""元数据源字段优先配置服务（DB 单例表，API/APS 实时生效）。"""
+"""元数据源字段优先配置服务（DB 单例表，实时生效）。"""
 
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ def get_field_priorities() -> dict[MetadataFieldGroup, list[str]]:
 def update_field_priorities(
     field_priorities: Mapping[str, Sequence[str]],
 ) -> dict[MetadataFieldGroup, list[str]]:
-    """校验并保存 6 槽位字段优先源配置；修改后 API 与 APS 实时生效。"""
+    """校验并保存 6 槽位字段优先源配置；修改后实时生效。"""
     from src.service.catalog.plugin_sources import MetadataSourceService
 
     unknown_groups = set(field_priorities) - set(METADATA_FIELD_GROUPS)

@@ -1,4 +1,4 @@
-"""内置影片翻译配置单例服务（DB 存储，API/APS 实时生效）。"""
+"""内置影片翻译配置单例服务（DB 存储，实时生效）。"""
 
 from __future__ import annotations
 

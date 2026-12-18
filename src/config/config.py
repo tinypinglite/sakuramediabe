@@ -213,7 +213,7 @@ class Scheduler(BaseModel):
     @classmethod
     def _validate_cron_expressions(cls, data, info: ValidationInfo):
         # 严格档（配置 API 写入）遇非法 cron 直接拒；宽松档（启动加载）仅 warn，避免存量非法 cron 让进程启动即崩，
-        # 由 aps 进程装配时再报错更定位得到。
+        # 由调度器装配时再报错更定位得到。
         if not isinstance(data, dict):
             return data
         strict = _validation_is_strict(info)
