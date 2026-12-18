@@ -8,8 +8,12 @@ from src.common import build_signed_merged_media_url
 from src.model import Media, Movie
 from src.plugins.provider_protocol import (
     MEDIA_PROVIDER_REGISTRY,
+    HttpUrlPlaybackSource,
+    LocalFilePlaybackSource,
+    PlaybackLanePolicy,
     ProviderOperationError,
 )
+from src.service.playback.playback_slice_lane import reset_playback_registry
 
 
 def _media(make_library, test_name: str):
@@ -235,3 +239,106 @@ def test_merged_media_playback_gateway_rejects_cross_library_group(
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "merged_playback_cross_library"
+
+
+def test_media_playback_gateway_routes_proxy_to_open_playback_source_and_keeps_redirect(
+    client,
+    make_library,
+    build_signed_media_url,
+    patch_provider,
+    tmp_path,
+):
+    reset_playback_registry()
+    media = _media(make_library, "gateway-source")
+    sample_path = tmp_path / "media.mkv"
+    sample_path.write_bytes(b"0123456789abcdef")
+    media.file_name = "media.mkv"
+    media.save(only=[Media.file_name])
+    calls = []
+
+    class Storage:
+        async def open_playback_source(self, *, media, context):
+            calls.append(("source", context.delivery, context.request.method))
+            return LocalFilePlaybackSource(
+                identity=("test-local", media.media_id),
+                file_path=sample_path,
+                file_size=16,
+                content_type="video/x-matroska",
+                policy=PlaybackLanePolicy(),
+            )
+
+        async def handle_playback(self, *, media, context):
+            calls.append(("legacy", context.delivery, context.request.method))
+            return PlainTextResponse("redirected")
+
+    patch_provider(playback_deliveries=("redirect", "proxy"), storage=Storage())
+    proxy_url = build_signed_media_url(media.id, delivery="proxy")
+    head_res = client.head(proxy_url)
+    assert head_res.status_code == 200
+    assert head_res.headers["content-length"] == "16"
+    assert head_res.headers["accept-ranges"] == "bytes"
+
+    range_res = client.get(proxy_url, headers={"Range": "bytes=2-7"})
+    assert range_res.status_code == 206
+    assert range_res.content == b"234567"
+    assert range_res.headers["content-range"] == "bytes 2-7/16"
+
+    bad_range_res = client.get(proxy_url, headers={"Range": "bytes=99-100"})
+    assert bad_range_res.status_code == 416
+
+    redirect_res = client.get(build_signed_media_url(media.id, delivery="redirect"))
+    assert redirect_res.status_code == 200
+    assert redirect_res.text == "redirected"
+    assert calls == [
+        ("source", "proxy", "HEAD"),
+        ("source", "proxy", "GET"),
+        ("source", "proxy", "GET"),
+        ("legacy", "redirect", "GET"),
+    ]
+    reset_playback_registry()
+
+
+def test_media_playback_gateway_surfaces_source_auth_error_before_headers_for_known_size_mkv(
+    client,
+    make_library,
+    build_signed_media_url,
+    patch_provider,
+):
+    reset_playback_registry()
+    media = _media(make_library, "gateway-source-auth")
+    media.file_name = "media.mkv"
+    media.file_size_bytes = 1024
+    media.save(only=[Media.file_name, Media.file_size_bytes])
+
+    class Storage:
+        async def open_playback_source(self, *, media, context):
+            async def resolve_url(_force: bool):
+                raise ProviderOperationError(
+                    provider_key="demo",
+                    operation="playback",
+                    code="authentication_failed",
+                    safe_message="expired",
+                    retryable=False,
+                )
+
+            return HttpUrlPlaybackSource(
+                identity=("test-auth", media.media_id),
+                file_size=1024,
+                content_type=None,
+                policy=PlaybackLanePolicy(),
+                resolve_url=resolve_url,
+            )
+
+        async def handle_playback(self, *, media, context):
+            raise AssertionError("must not fall back to handle_playback")
+
+    patch_provider(playback_deliveries=("proxy",), storage=Storage())
+    proxy_url = build_signed_media_url(media.id, delivery="proxy")
+
+    get_res = client.get(proxy_url)
+    assert get_res.status_code == 401
+    assert get_res.json()["error"]["code"] == "provider_authentication_failed"
+
+    head_res = client.head(proxy_url)
+    assert head_res.status_code == 401
+    reset_playback_registry()

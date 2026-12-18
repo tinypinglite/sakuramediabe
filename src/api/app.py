@@ -15,7 +15,6 @@ from src.api.exception.exception import (
     validation_exception_handler,
 )
 from src.api.landing import LANDING_HEADERS, render_landing_html
-from src.api.web_static import register_web_static_routes, serve_web_index
 from src.api.middleware.language import LanguageContextMiddleware
 from src.api.middleware.slow_requests import SlowRequestLoggingMiddleware
 from src.api.routers.catalog.actors import router as actors_router
@@ -84,6 +83,7 @@ from src.api.routers.transfers.media_import import router as media_import_router
 from src.api.routers.transfers.media_transfer import router as media_transfer_router
 from src.api.routers.videos.collections import router as video_collections_router
 from src.api.routers.videos.items import router as videos_router
+from src.api.web_static import register_web_static_routes, serve_web_index
 from src.common.logging import configure_logging
 from src.common.perf import slow_log_enabled
 from src.common.runtime_identity import BOOT_ID
@@ -91,6 +91,7 @@ from src.config.config import ensure_runtime_config, settings
 from src.model.base import ensure_database_ready
 from src.scheduler.registry import bootstrap_plugins
 from src.scheduler.runtime import start_embedded_scheduler, stop_embedded_scheduler
+from src.service.playback.playback_slice_lane import close_all_playback_slots
 
 
 def _create_lifespan():
@@ -105,6 +106,7 @@ def _create_lifespan():
         try:
             yield
         finally:
+            await close_all_playback_slots()
             stop_embedded_scheduler(scheduler_runtime)
 
     return lifespan

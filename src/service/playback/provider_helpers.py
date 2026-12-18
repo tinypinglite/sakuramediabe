@@ -25,8 +25,10 @@ from src.plugins.provider_protocol import (
     PlaybackDelivery,
     ProviderOperationError,
     ProviderUnavailableError,
+    supports_playback_source,
 )
 from src.service.helpers import require_by_id
+from src.service.playback.playback_slice_lane import serve_playback_source
 
 PROVIDER_ERROR_STATUS_CODES: dict[str, int] = {
     "invalid_config": 422,
@@ -292,7 +294,19 @@ async def dispatch_provider_playback(
 
     context = build_context(effective_delivery)
     try:
-        response = await storage.handle_playback(media=media_handle, context=context)
+        if (
+            effective_delivery == "proxy"
+            and not context.resource_path
+            and supports_playback_source(storage)
+        ):
+            source = await storage.open_playback_source(
+                media=media_handle, context=context
+            )
+            response = await serve_playback_source(
+                media=media_handle, source=source, context=context
+            )
+        else:
+            response = await storage.handle_playback(media=media_handle, context=context)
     except ProviderOperationError as exc:
         raise provider_error(exc, include_details=False) from exc
     return effective_delivery, response

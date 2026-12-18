@@ -7,7 +7,7 @@ the host: refs and provider configuration are only stored and passed back.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -343,6 +343,52 @@ class PlaybackContext:
 
 
 @dataclass(frozen=True)
+class PlaybackLanePolicy:
+    max_concurrent_requests: int = 2
+    video_slice_bytes: int = 16 * 1024 * 1024
+    audio_slice_bytes: int = 2 * 1024 * 1024
+    cache_capacity_bytes: int = 32 * 1024 * 1024
+    graceful_drain_seconds: float = 0.08
+    rate_limit_backoff_seconds: float = 0.0
+    retry_delay_seconds: float = 0.4
+    max_attempts: int = 3
+    upstream_timeout_seconds: float = 30.0
+    idle_connection_timeout_seconds: float = 5.0
+    rate_limit_body_marker: str | None = None
+    refresh_on_statuses: frozenset[int] = frozenset({401, 403, 410})
+
+
+@dataclass(frozen=True)
+class PlaybackResolvedUrl:
+    url: str
+    headers: dict[str, str]
+    expires_at: float | None = None
+    total_size: int | None = None
+    content_type: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalFilePlaybackSource:
+    identity: tuple[object, ...]
+    file_path: Path
+    file_size: int
+    content_type: str
+    policy: PlaybackLanePolicy
+
+
+@dataclass(frozen=True)
+class HttpUrlPlaybackSource:
+    identity: tuple[object, ...]
+    file_size: int | None
+    content_type: str | None
+    policy: PlaybackLanePolicy
+    resolve_url: Callable[[bool], Awaitable[PlaybackResolvedUrl]]
+
+
+PlaybackSource: TypeAlias = LocalFilePlaybackSource | HttpUrlPlaybackSource
+
+
+@dataclass(frozen=True)
 class ThumbnailArtifact:
     offset_seconds: int
     relative_path: str
@@ -548,6 +594,14 @@ class StorageProvider(Protocol):
         end_offset_seconds: int,
         workspace: Path,
     ) -> ClipArtifact: ...
+
+
+class StoragePlaybackSourceProvider(Protocol):
+    """可选能力：返回可供宿主统一切片车道与虚拟 MP4 重交错使用的底层播放源。"""
+
+    async def open_playback_source(
+        self, *, media: MediaHandle, context: PlaybackContext
+    ) -> PlaybackSource: ...
 
 
 class StorageMergedPlaybackProvider(Protocol):
@@ -859,6 +913,13 @@ def supports_import_source_validation(
     return callable(getattr(provider, "validate_import_source", None))
 
 
+def supports_playback_source(
+    provider: object,
+) -> TypeGuard[StoragePlaybackSourceProvider]:
+    """检查存储提供方是否实现了可选的统一播放源接口。"""
+    return callable(getattr(provider, "open_playback_source", None))
+
+
 def supports_space_usage(provider: object) -> TypeGuard[StorageSpaceProvider]:
     return callable(getattr(provider, "get_space_usage", None))
 
@@ -1076,6 +1137,7 @@ __all__ = [
     "DownloadSubmission",
     "ExternalScanEntry",
     "ExternalScanEntryKind",
+    "HttpUrlPlaybackSource",
     "ImportFile",
     "ImportFileContent",
     "ImportPlacement",
@@ -1084,6 +1146,7 @@ __all__ = [
     "LibraryHandle",
     "LibraryLoginSpec",
     "LibraryMode",
+    "LocalFilePlaybackSource",
     "MediaContentHashes",
     "MediaHandle",
     "MediaProviderBundle",
@@ -1093,6 +1156,9 @@ __all__ = [
     "MediaTransferSourceInfo",
     "PlaybackContext",
     "PlaybackDelivery",
+    "PlaybackLanePolicy",
+    "PlaybackResolvedUrl",
+    "PlaybackSource",
     "PreparedConnection",
     "PreparedLibrary",
     "PreparedLibraryConfig",
@@ -1115,6 +1181,7 @@ __all__ = [
     "StorageMediaTransferSourceProvider",
     "StorageMediaTransferTargetProvider",
     "StorageMergedPlaybackPreflightProvider",
+    "StoragePlaybackSourceProvider",
     "StorageProvider",
     "StorageResolutionProbeProvider",
     "StorageSpaceProvider",
@@ -1137,5 +1204,6 @@ __all__ = [
     "supports_media_transfer_source",
     "supports_media_transfer_source_cleanup",
     "supports_media_transfer_target",
+    "supports_playback_source",
     "supports_space_usage",
 ]

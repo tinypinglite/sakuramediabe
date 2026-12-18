@@ -204,7 +204,7 @@ def reset_media_tag_assignment(
     return media_tag_service.reset_media_assignment_to_auto(media_id)
 
 
-@router.get("/{media_id}/play/{resource_path:path}")
+@router.api_route("/{media_id}/play/{resource_path:path}", methods=["GET", "HEAD"])
 async def play_media(
     request: Request,
     media_id: int,

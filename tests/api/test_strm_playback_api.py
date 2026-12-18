@@ -6,7 +6,12 @@ from starlette.responses import Response
 from src.common.strm_signatures import sign_strm_actor, sign_strm_media
 from src.config.config import settings
 from src.model import Actor, Image, Media, Movie, StrmExportSettings, VideoItem
-from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
+from src.plugins.provider_protocol import (
+    MEDIA_PROVIDER_REGISTRY,
+    LocalFilePlaybackSource,
+    PlaybackLanePolicy,
+)
+from src.service.playback.playback_slice_lane import reset_playback_registry
 
 
 def _enable_strm(tmp_path) -> StrmExportSettings:
@@ -260,3 +265,44 @@ def test_strm_actor_avatar_canonical_override_head_and_errors(
     disabled = client.get(f"/strm/actors/{tombstone.id}/{tombstone_sig}/avatar.webp")
     assert disabled.status_code == 404
     assert disabled.json()["error"]["code"] == "strm_export_disabled"
+
+
+def test_strm_media_uses_open_playback_source_with_consistent_head_and_range(
+    client, make_library, patch_provider, tmp_path
+):
+    reset_playback_registry()
+    cfg = _enable_strm(tmp_path)
+    library = make_library("Source Proxy Library")
+    movie = Movie.create(movie_number="STRM-001", title="Sample")
+    media = Media.create(movie=movie, library=library, file_name="STRM-001.mkv")
+    sample_path = tmp_path / "STRM-001.mkv"
+    sample_path.write_bytes(b"abcdefghij")
+
+    class Storage:
+        async def open_playback_source(self, *, media, context):
+            return LocalFilePlaybackSource(
+                identity=("strm-local", media.media_id),
+                file_path=sample_path,
+                file_size=10,
+                content_type="application/octet-stream",
+                policy=PlaybackLanePolicy(),
+            )
+
+        async def handle_playback(self, *, media, context):
+            raise AssertionError("should not fall back when open_playback_source exists")
+
+    patch_provider(playback_deliveries=("redirect", "proxy"), storage=Storage())
+    sig = sign_strm_media(cfg.signing_secret, media.id)
+    url = f"/strm/media/{media.id}/{sig}/STRM-001.mkv"
+
+    head_res = client.head(url)
+    assert head_res.status_code == 200
+    assert head_res.headers["content-length"] == "10"
+    assert head_res.headers["content-type"].startswith("video/x-matroska")
+    assert head_res.headers["content-disposition"] == 'inline; filename="STRM-001.mkv"'
+
+    range_res = client.get(url, headers={"Range": "bytes=3-6"})
+    assert range_res.status_code == 206
+    assert range_res.content == b"defg"
+    assert range_res.headers["content-range"] == "bytes 3-6/10"
+    reset_playback_registry()
