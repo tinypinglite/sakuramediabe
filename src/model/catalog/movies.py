@@ -367,3 +367,19 @@ class Subtitle(TimestampedMixin, BaseModel):
     class Meta:
         table_name = "subtitle"
         indexes = ((("movie", "file_path"), True),)
+
+
+class MovieCollectionRuleSettings(TimestampedMixin, BaseModel):
+    """内置合集影片判定规则单例（id = 1），供入库、快捷加前缀与重算实时共享。"""
+
+    DEFAULT_DURATION_THRESHOLD_MINUTES = 300
+    DEFAULT_NUMBER_PREFIXES: tuple[str, ...] = ("CJOB", "DVAJ", "OFJE", "REBD")
+
+    duration_threshold_minutes = peewee.IntegerField(null=True, default=DEFAULT_DURATION_THRESHOLD_MINUTES)
+    number_prefixes = JsonbField(null=False, default=lambda: list(MovieCollectionRuleSettings.DEFAULT_NUMBER_PREFIXES), constraints=[SQL("DEFAULT '[\"CJOB\", \"DVAJ\", \"OFJE\", \"REBD\"]'::jsonb")])
+    number_suffixes = JsonbField(null=False, default=list, constraints=[SQL("DEFAULT '[]'::jsonb")])
+    tag_names = JsonbField(null=False, default=list, constraints=[SQL("DEFAULT '[]'::jsonb")])
+
+    class Meta:
+        table_name = "movie_collection_rule_settings"
+        constraints = [SQL("CONSTRAINT movie_collection_rule_settings_singleton CHECK (id = 1)")]

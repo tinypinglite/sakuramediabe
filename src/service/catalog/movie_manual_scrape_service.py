@@ -47,6 +47,7 @@ from src.schema.catalog.movies import (
 )
 from src.service.catalog import (
     actor_resolution_service,
+    movie_collection_rule_service,
     movie_service,
     movie_translation_service,
 )
@@ -623,6 +624,9 @@ def apply_manual_scrape(
                 if "tags" in selected_set:
                     MovieTag.delete().where(MovieTag.movie == locked.id).execute()
                     link_movie_tags(locked, session.tags)
+
+                if "duration_minutes" in selected_set or "tags" in selected_set:
+                    movie_collection_rule_service.evaluate_and_apply_for_movie(locked)
 
                 image_owner_releases: list[str] = []
                 cover_changed = False

@@ -36,7 +36,7 @@ from src.model import (
 )
 from src.model.catalog.movies import MOVIE_ACTOR_LIST_FIELD
 from src.plugins.provider_protocol import ExternalScanEntry
-from src.service.catalog import image_pack_service
+from src.service.catalog import image_pack_service, movie_collection_rule_service
 from src.service.catalog.actor_resolution_service import ActorLookupIndex
 from src.service.catalog.movie_image_service import (
     _EXTENSION_FORMATS,
@@ -421,6 +421,7 @@ def import_movie_from_nfo(
                 for tag_name in parsed.tags:
                     tag, _ = Tag.get_or_create(name=resolve_tag_name(tag_name))
                     MovieTag.get_or_create(movie=movie, tag=tag)
+                movie_collection_rule_service.evaluate_and_apply_for_movie(movie)
                 for plot_img in plot_imgs:
                     MoviePlotImage.create(movie=movie, image=plot_img)
                 return movie, True

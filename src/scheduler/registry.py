@@ -19,6 +19,7 @@ from src.scheduler.contracts import JobDefinition
 from src.scheduler.ranking_plugin_adapter import apply_plugin_ranking_sources
 from src.service.catalog import (
     image_pack_service,
+    movie_collection_rule_service,
     movie_stats_sync_service,
     movie_subscription_service,
     movie_translation_service,
@@ -494,6 +495,15 @@ BUILTIN_JOB_REGISTRY: list[JobDefinition] = [
         handler=lambda reporter, _params: tag_service.normalize_tags(
             reporter=reporter,
         ),
+    ),
+    JobDefinition(
+        task_key=movie_collection_rule_service.MOVIE_COLLECTION_RECALCULATE_TASK_KEY,
+        log_name="movie-collection-recalculate",
+        cli_name="recalculate-movie-collections",
+        cli_help="按内置合集判定规则全库重算影片合集状态",
+        manual_only=True,
+        cancellable=True,
+        handler=lambda reporter, _p: movie_collection_rule_service.recalculate_all_movies(reporter=reporter),
     ),
     JobDefinition(
         task_key="image_search_index",

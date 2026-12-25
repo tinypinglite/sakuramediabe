@@ -28,6 +28,7 @@ from src.plugins.extensions.metadata import PluginMovieMetadata
 from src.schema.catalog.movies import MovieListItemResource
 from src.service.catalog import (
     actor_resolution_service,
+    movie_collection_rule_service,
     movie_query_service,
     movie_service,
     movie_translation_service,
@@ -157,6 +158,7 @@ class CatalogImportService:
                     )
                     link_movie_actors(movie, actors)
                     link_movie_tags(movie, detail.tags)
+                    movie_collection_rule_service.evaluate_and_apply_for_movie(movie)
                     by_index = attach_movie_plot_images(movie, self.image_service, plots)
                     apply_thin_cover_resolution(
                         self.image_service, movie, None, thin, by_index
@@ -466,6 +468,7 @@ def _refresh_movie_records(
             if detail.tags:
                 MovieTag.delete().where(MovieTag.movie == locked.id).execute()
                 link_movie_tags(locked, detail.tags)
+            movie_collection_rule_service.evaluate_and_apply_for_movie(locked)
 
             images_changed = False
             if cover_task is not None and locked_owners.get("cover_image") is None:

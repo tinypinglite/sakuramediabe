@@ -1,7 +1,7 @@
 from .actors import Actor
 from .images import Image
 from .metadata_settings import MetadataSourceSettings
-from .movies import Movie, MovieActor, MoviePlotImage, MovieSeries, MovieTag, Subtitle
+from .movies import Movie, MovieActor, MovieCollectionRuleSettings, MoviePlotImage, MovieSeries, MovieTag, Subtitle
 from .ratings import MovieRating, RatingDimension
 from .tags import Tag
 from .translation import (
@@ -58,6 +58,7 @@ __all__ = [
     "MetadataSourceSettings",
     "Movie",
     "MovieActor",
+    "MovieCollectionRuleSettings",
     "MoviePlotImage",
     "MovieRating",
     "MovieSeries",

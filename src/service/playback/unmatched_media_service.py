@@ -41,6 +41,7 @@ from src.schema.playback.library_browse import (
 )
 from src.schema.playback.media_libraries import MediaLibraryScanAcceptedResponse
 from src.schema.transfers.media_import import ImportMetadataSearchResponse
+from src.service.catalog import movie_collection_rule_service
 from src.service.catalog.actor_resolution_service import ActorLookupIndex
 from src.service.catalog.movie_metadata_service import CatalogImportService
 from src.service.catalog.ownership_gateway import MANUAL_MOVIE_FIELD_OWNER
@@ -332,6 +333,7 @@ def create_movie_for_unmatched(
                     continue
                 tag, _ = Tag.get_or_create(name=resolve_tag_name(t_name))
                 MovieTag.get_or_create(movie=movie, tag=tag)
+            movie_collection_rule_service.evaluate_and_apply_for_movie(movie)
             _bind_media_to_movie(media, movie, trigger_thumbnails=False)
         if media.thumbnail_generation_state == Media.THUMBNAIL_STATE_PENDING:
             media_thumbnail_service.trigger_thumbnail_generation()

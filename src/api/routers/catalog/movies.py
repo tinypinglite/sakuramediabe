@@ -12,6 +12,12 @@ from src.schema.catalog.movies import (
     MovieBlacklistBatchRequest,
     MovieCollectionMarkRequest,
     MovieCollectionMarkResponse,
+    MovieCollectionPrefixAddResource,
+    MovieCollectionPrefixPreviewResource,
+    MovieCollectionPrefixRequest,
+    MovieCollectionRuleSettingsResource,
+    MovieCollectionRuleSettingsUpdateRequest,
+    MovieCollectionRuleSettingsUpdateResponse,
     MovieCollectionStatusResource,
     MovieCollectionType,
     MovieDetailResource,
@@ -49,6 +55,7 @@ from src.schema.system.movie_translation import (
 )
 from src.service.catalog import (
     MovieListFilter,
+    movie_collection_rule_service,
     movie_manual_scrape_service,
     movie_metadata_service,
     movie_query_service,
@@ -212,6 +219,28 @@ def mark_movie_collection_type(payload: MovieCollectionMarkRequest):
         movie_numbers=payload.movie_numbers,
         collection_type=payload.collection_type,
     )
+
+
+@router.get("/collection-rules", response_model=MovieCollectionRuleSettingsResource)
+def get_movie_collection_rules():
+    return movie_collection_rule_service.get_settings_resource()
+
+
+@router.put(
+    "/collection-rules", response_model=MovieCollectionRuleSettingsUpdateResponse
+)
+def update_movie_collection_rules(payload: MovieCollectionRuleSettingsUpdateRequest):
+    return movie_collection_rule_service.update_settings(payload)
+
+
+@router.post("/collection-rules/prefixes/preview", response_model=MovieCollectionPrefixPreviewResource)
+def preview_movie_collection_prefix(payload: MovieCollectionPrefixRequest):
+    return movie_collection_rule_service.preview_prefix(payload.prefix)
+
+
+@router.post("/collection-rules/prefixes", response_model=MovieCollectionPrefixAddResource)
+def add_movie_collection_prefix(payload: MovieCollectionPrefixRequest):
+    return movie_collection_rule_service.add_prefix(payload.prefix)
 
 
 @router.post("/subscriptions", response_model=MovieSubscriptionBatchResponse)

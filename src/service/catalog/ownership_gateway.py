@@ -40,6 +40,10 @@ HOST_METADATA_FIELD_OWNER = "host:metadata"
 NFO_FIELD_OWNER = "host:nfo"
 TRANSLATION_FIELD_OWNER = "host:translation"
 LEGACY_TRANSLATE_PLUGIN_OWNER = "plugin:sakuramedia_movie_scrape_translate"
+COLLECTION_RULE_FIELD_OWNER = "host:collection_rule"
+LEGACY_COLLECTION_PLUGIN_ID = "sakuramedia_judge_collecttion_movie"
+LEGACY_COLLECTION_PLUGIN_OWNER = f"plugin:{LEGACY_COLLECTION_PLUGIN_ID}"
+COLLECTION_RULE_MANAGEABLE_OWNERS = (COLLECTION_RULE_FIELD_OWNER, LEGACY_COLLECTION_PLUGIN_OWNER)
 
 
 def _plugin_owner(plugin_id: str) -> str:
@@ -265,6 +269,30 @@ def update_movie_host_manual(movie_ids: list[int], fields: dict[str, Any]) -> in
         [*fields.values(), owner_payload, *movie_ids],
     )
     return cursor.rowcount
+
+
+def apply_movie_collection_rule_mark(movie_ids: list[int], *, is_collection: bool) -> list[int]:
+    """内置合集规则批量写合集状态：绝不覆盖人工或第三方插件归属，返回实际变更的 movie.id。"""
+    unique_ids = list(dict.fromkeys(movie_ids))
+    if not unique_ids:
+        return []
+    id_ph = ", ".join(["%s"] * len(unique_ids))
+    owner_ph = ", ".join(["%s"] * len(COLLECTION_RULE_MANAGEABLE_OWNERS))
+    guard = f"(field_owners->>'is_collection' IS NULL OR field_owners->>'is_collection' IN ({owner_ph}))"
+    if is_collection:
+        set_sql = "is_collection = TRUE, field_owners = field_owners || %s::jsonb"
+        diff_sql = "(is_collection IS DISTINCT FROM TRUE OR field_owners->>'is_collection' IS DISTINCT FROM %s)"
+        params: list[Any] = [json.dumps({"is_collection": COLLECTION_RULE_FIELD_OWNER}), *unique_ids, *COLLECTION_RULE_MANAGEABLE_OWNERS, COLLECTION_RULE_FIELD_OWNER]
+    else:
+        set_sql = "is_collection = FALSE, field_owners = field_owners - 'is_collection'"
+        diff_sql = "(is_collection IS DISTINCT FROM FALSE OR field_owners ? 'is_collection')"
+        params = [*unique_ids, *COLLECTION_RULE_MANAGEABLE_OWNERS]
+    cur = Movie._meta.database.execute_sql(
+        f"UPDATE {Movie._meta.table_name} SET {set_sql}, mutation_revision = mutation_revision + 1, updated_at = now() "
+        f"WHERE id IN ({id_ph}) AND {guard} AND {diff_sql} RETURNING id",
+        params,
+    )
+    return [row[0] for row in cur.fetchall()]
 
 
 def update_movie_host_metadata_override(movie_id: int, fields: dict[str, Any]) -> int:

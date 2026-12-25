@@ -2,7 +2,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from src.plugins.extensions.metadata import MetadataField
 from src.schema.catalog.actors import ImageResource
@@ -361,6 +361,59 @@ class MovieCollectionMarkResponse(SchemaModel):
 class MovieCollectionStatusResource(SchemaModel):
     movie_number: str
     is_collection: bool
+
+
+MAX_COLLECTION_RULE_ITEMS = 500
+
+
+class MovieCollectionRuleSettingsResource(SchemaModel):
+    duration_threshold_minutes: int | None = None
+    number_prefixes: list[str] = Field(default_factory=list)
+    number_suffixes: list[str] = Field(default_factory=list)
+    tag_names: list[str] = Field(default_factory=list)
+
+
+class MovieCollectionRuleSettingsUpdateResponse(MovieCollectionRuleSettingsResource):
+    recalculation_queued: bool = False
+
+
+class MovieCollectionRuleSettingsUpdateRequest(SchemaModel):
+    duration_threshold_minutes: int | None = Field(default=None, ge=1, le=100000)
+    number_prefixes: list[str] | None = Field(
+        default=None, max_length=MAX_COLLECTION_RULE_ITEMS
+    )
+    number_suffixes: list[str] | None = Field(
+        default=None, max_length=MAX_COLLECTION_RULE_ITEMS
+    )
+    tag_names: list[str] | None = Field(
+        default=None, max_length=MAX_COLLECTION_RULE_ITEMS
+    )
+
+    @model_validator(mode="after")
+    def _reject_null_lists(self) -> "MovieCollectionRuleSettingsUpdateRequest":
+        for field_name in ("number_prefixes", "number_suffixes", "tag_names"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null")
+        return self
+
+
+class MovieCollectionPrefixRequest(SchemaModel):
+    prefix: str
+
+
+class MovieCollectionPrefixPreviewResource(SchemaModel):
+    prefix: str
+    already_exists: bool
+    matched_total: int
+    will_mark_count: int
+    already_collection_count: int
+    skipped_owned_count: int
+
+
+class MovieCollectionPrefixAddResource(SchemaModel):
+    prefix: str
+    updated_count: int
+    updated_movie_numbers: list[str] = Field(default_factory=list)
 
 
 class MovieSubscriptionBatchRequest(SchemaModel):
