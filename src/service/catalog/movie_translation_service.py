@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection
-from datetime import datetime
 from typing import Any
 
 from loguru import logger
@@ -13,7 +12,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
-from src.service.system.activity.task_execution import raise_if_task_cancelled
 from src.model import (
     BACKFILL_STATUS_EXHAUSTED,
     BACKFILL_STATUS_FAILED,
@@ -51,6 +49,7 @@ from src.service.catalog.ownership_gateway import (
 )
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.helpers import find_movie_by_number
+from src.service.system.activity.task_execution import raise_if_task_cancelled
 
 MOVIE_SUMMARY_BACKFILL_TASK_KEY = "movie_summary_backfill"
 MOVIE_TRANSLATION_SYNC_TASK_KEY = "movie_translation_sync"
@@ -59,6 +58,12 @@ MAX_ATTEMPTS = 5
 _FEMALE_GENDER = 1
 _CONSECUTIVE_BACKFILL_RATE_LIMIT_ABORT = 3
 _RATE_LIMIT_MARKERS = ("429", "403", "rate limit", "too many requests")
+_TERMINAL_BACKFILL_STATUSES = (
+    BACKFILL_STATUS_FOUND,
+    BACKFILL_STATUS_NOT_FOUND,
+    BACKFILL_STATUS_EXHAUSTED,
+    BACKFILL_STATUS_SKIPPED,
+)
 
 
 class MovieNumberOptionalParams(BaseModel):
@@ -76,10 +81,25 @@ def _is_manual_writable_owner(owner: str | None) -> bool:
 
 
 def _release_year(movie: Movie) -> int | None:
-    release_date = movie.release_date
-    if isinstance(release_date, datetime):
-        return release_date.year
-    return release_date.year if release_date is not None else None
+    return movie.release_date.year if movie.release_date is not None else None
+
+
+def _load_prompts() -> dict[str, str]:
+    return {
+        "title": load_translation_prompt("title"),
+        "summary": load_translation_prompt("summary"),
+    }
+
+
+def _load_existing_translation_rows(movies: list[Movie]) -> dict[int, MovieTranslation]:
+    if not movies:
+        return {}
+    return {
+        row.movie_id: row
+        for row in MovieTranslation.select().where(
+            MovieTranslation.movie.in_([movie.id for movie in movies])
+        )
+    }
 
 
 def _ensure_translation_row(
@@ -101,22 +121,25 @@ def _ensure_translation_row(
     title_owner = None if "title" in released else owners.get("title")
     summary_owner = None if "summary" in released else owners.get("summary")
 
-    if not snap_title or not _is_batch_writable_owner(title_owner):
-        title_status = TRANSLATION_STATUS_SKIPPED
-    else:
-        title_status = TRANSLATION_STATUS_PENDING
-
-    if not snap_summary or not _is_batch_writable_owner(summary_owner):
-        summary_status = TRANSLATION_STATUS_SKIPPED
-    else:
-        summary_status = TRANSLATION_STATUS_PENDING
-
-    if snap_summary:
-        backfill_status = BACKFILL_STATUS_FOUND
-    elif not _is_batch_writable_owner(summary_owner):
-        backfill_status = BACKFILL_STATUS_SKIPPED
-    else:
-        backfill_status = BACKFILL_STATUS_PENDING
+    title_status = (
+        TRANSLATION_STATUS_PENDING
+        if snap_title and _is_batch_writable_owner(title_owner)
+        else TRANSLATION_STATUS_SKIPPED
+    )
+    summary_status = (
+        TRANSLATION_STATUS_PENDING
+        if snap_summary and _is_batch_writable_owner(summary_owner)
+        else TRANSLATION_STATUS_SKIPPED
+    )
+    backfill_status = (
+        BACKFILL_STATUS_FOUND
+        if snap_summary
+        else (
+            BACKFILL_STATUS_PENDING
+            if _is_batch_writable_owner(summary_owner)
+            else BACKFILL_STATUS_SKIPPED
+        )
+    )
 
     now = utc_now_for_db()
     try:
@@ -134,9 +157,7 @@ def _ensure_translation_row(
         return MovieTranslation.get(MovieTranslation.movie == movie.id)
 
 
-def _reset_title_translation_fields(
-    row: MovieTranslation, cleaned_title: str
-) -> list:
+def _reset_title_translation_fields(row: MovieTranslation, cleaned_title: str) -> list:
     row.raw_title = cleaned_title
     row.title_status = (
         TRANSLATION_STATUS_PENDING if cleaned_title else TRANSLATION_STATUS_SKIPPED
@@ -151,9 +172,7 @@ def _reset_title_translation_fields(
     ]
 
 
-def _reset_summary_translation_fields(
-    row: MovieTranslation, cleaned_summary: str
-) -> list:
+def _reset_summary_translation_fields(row: MovieTranslation, cleaned_summary: str) -> list:
     row.raw_summary = cleaned_summary
     row.summary_status = (
         TRANSLATION_STATUS_PENDING if cleaned_summary else TRANSLATION_STATUS_SKIPPED
@@ -176,6 +195,12 @@ def _reset_summary_translation_fields(
     ]
 
 
+_FIELD_RESETTERS = (
+    ("title", _reset_title_translation_fields),
+    ("summary", _reset_summary_translation_fields),
+)
+
+
 def record_imported_movie_source_text(
     movie: Movie,
     *,
@@ -183,11 +208,7 @@ def record_imported_movie_source_text(
     raw_summary: str,
 ) -> None:
     """新片入库时写入原文快照，供后续定时或单部翻译消费。"""
-    _ensure_translation_row(
-        movie,
-        raw_title=raw_title,
-        raw_summary=raw_summary,
-    )
+    _ensure_translation_row(movie, raw_title=raw_title, raw_summary=raw_summary)
 
 
 def sync_refreshed_movie_source_text(
@@ -198,33 +219,25 @@ def sync_refreshed_movie_source_text(
 ) -> None:
     """刷新影片元数据时比对新旧原文：不覆盖已翻中文，原文变化则自动重标待翻。"""
     owners = movie.field_owners or {}
-    cleaned_title = (raw_title or "").strip()
-    cleaned_summary = (raw_summary or "").strip()
-
+    incoming = {"title": (raw_title or "").strip(), "summary": (raw_summary or "").strip()}
     row = MovieTranslation.get_or_none(MovieTranslation.movie == movie.id)
     if row is None:
         _ensure_translation_row(
             movie,
-            raw_title=cleaned_title or movie.title,
-            raw_summary=cleaned_summary or movie.summary,
+            raw_title=incoming["title"] or movie.title,
+            raw_summary=incoming["summary"] or movie.summary,
         )
         return
 
     updated_fields: list = []
-    if (
-        cleaned_title
-        and cleaned_title != row.raw_title
-        and _is_batch_writable_owner(owners.get("title"))
-    ):
-        updated_fields.extend(_reset_title_translation_fields(row, cleaned_title))
-
-    if (
-        cleaned_summary
-        and cleaned_summary != row.raw_summary
-        and _is_batch_writable_owner(owners.get("summary"))
-    ):
-        updated_fields.extend(_reset_summary_translation_fields(row, cleaned_summary))
-
+    for field_name, reset_fn in _FIELD_RESETTERS:
+        cleaned = incoming[field_name]
+        if (
+            cleaned
+            and cleaned != getattr(row, f"raw_{field_name}")
+            and _is_batch_writable_owner(owners.get(field_name))
+        ):
+            updated_fields.extend(reset_fn(row, cleaned))
     if updated_fields:
         row.save(only=updated_fields)
 
@@ -238,30 +251,21 @@ def sync_manual_scraped_movie_source_text(
     """手动刮削显式覆盖标题/简介后同步翻译原文快照，并重置已选字段的翻译状态。"""
     if raw_title is None and raw_summary is None:
         return
-
+    incoming = {"title": raw_title, "summary": raw_summary}
     row = MovieTranslation.get_or_none(MovieTranslation.movie == movie.id)
     if row is None:
-        released_fields = [
-            *(["title"] if raw_title is not None else []),
-            *(["summary"] if raw_summary is not None else []),
-        ]
         _ensure_translation_row(
             movie,
             raw_title=raw_title if raw_title is not None else movie.title,
             raw_summary=raw_summary if raw_summary is not None else movie.summary,
-            released_owner_fields=released_fields,
+            released_owner_fields=[k for k, v in incoming.items() if v is not None],
         )
         return
 
     updated_fields: list = []
-    if raw_title is not None:
-        updated_fields.extend(_reset_title_translation_fields(row, raw_title.strip()))
-
-    if raw_summary is not None:
-        updated_fields.extend(
-            _reset_summary_translation_fields(row, raw_summary.strip())
-        )
-
+    for field_name, reset_fn in _FIELD_RESETTERS:
+        if incoming[field_name] is not None:
+            updated_fields.extend(reset_fn(row, incoming[field_name].strip()))
     if updated_fields:
         row.save(only=updated_fields)
 
@@ -276,16 +280,11 @@ def _subscribed_actress_movie_ids() -> set[int]:
     return {row.movie_id for row in rows}
 
 
-def _priority_key(movie: Movie, subscribed_actress_movies: set[int]) -> tuple[int, int, int, int]:
-    if movie.is_subscribed:
-        tier = 0
-    elif movie.id in subscribed_actress_movies:
-        tier = 1
-    else:
-        tier = 2
-    year = _release_year(movie) or 0
-    heat = int(movie.heat or 0)
-    return (tier, -year, -heat, -movie.id)
+def _priority_key(
+    movie: Movie, subscribed_actress_movies: set[int]
+) -> tuple[int, int, int, int]:
+    tier = 0 if movie.is_subscribed else (1 if movie.id in subscribed_actress_movies else 2)
+    return (tier, -(_release_year(movie) or 0), -int(movie.heat or 0), -movie.id)
 
 
 def _emit_progress(
@@ -314,13 +313,13 @@ def _load_target_movies(
     if movie_number:
         movie = find_movie_by_number(movie_number)
         return [movie] if movie is not None else []
-    query = Movie.select().where(Movie.is_blacklisted == False)
-    movies: list[Movie] = []
-    for movie in query.iterator():
-        year = _release_year(movie)
-        if min_release_year is not None and year is not None and year < min_release_year:
-            continue
-        movies.append(movie)
+    movies = [
+        movie
+        for movie in Movie.select().where(Movie.is_blacklisted == False).iterator()
+        if min_release_year is None
+        or (year := _release_year(movie)) is None
+        or year >= min_release_year
+    ]
     subscribed_actress_movies = _subscribed_actress_movie_ids()
     movies.sort(key=lambda item: _priority_key(item, subscribed_actress_movies))
     return movies
@@ -347,7 +346,6 @@ def run_summary_backfill(
         "exhausted": 0,
         "aborted": 0,
     }
-
     _emit_progress(
         reporter,
         current=0,
@@ -360,52 +358,27 @@ def run_summary_backfill(
         parsed.movie_number,
         min_release_year=None if parsed.movie_number else config.min_release_year,
     )
-    if not movies:
-        _emit_progress(
-            reporter,
-            current=0,
-            total=0,
-            text=translate(
-                "tasks.movie_summary_backfill.progress.completed",
-                total=0,
-                found=0,
-                not_found=0,
-                failed=0,
-            ),
-            summary_patch=stats,
-        )
-        return stats
-
-    existing_rows = {
-        row.movie_id: row
-        for row in MovieTranslation.select().where(
-            MovieTranslation.movie.in_([movie.id for movie in movies])
-        )
-    }
-
+    existing_rows = _load_existing_translation_rows(movies)
     candidates: list[tuple[Movie, MovieTranslation | None]] = []
     for movie in movies:
         owners = movie.field_owners or {}
         row = existing_rows.get(movie.id)
-        if (movie.summary or "").strip():
+        skip = (
+            bool((movie.summary or "").strip())
+            or not _is_batch_writable_owner(owners.get("summary"))
+            or (
+                row is not None
+                and not parsed.movie_number
+                and (
+                    row.summary_backfill_status in _TERMINAL_BACKFILL_STATUSES
+                    or row.summary_backfill_attempts >= MAX_ATTEMPTS
+                )
+            )
+        )
+        if skip:
             stats["skipped"] += 1
-            continue
-        if not _is_batch_writable_owner(owners.get("summary")):
-            stats["skipped"] += 1
-            continue
-        if row is not None and not parsed.movie_number:
-            if row.summary_backfill_status in (
-                BACKFILL_STATUS_FOUND,
-                BACKFILL_STATUS_NOT_FOUND,
-                BACKFILL_STATUS_EXHAUSTED,
-                BACKFILL_STATUS_SKIPPED,
-            ):
-                stats["skipped"] += 1
-                continue
-            if row.summary_backfill_attempts >= MAX_ATTEMPTS:
-                stats["skipped"] += 1
-                continue
-        candidates.append((movie, row))
+        else:
+            candidates.append((movie, row))
 
     total = len(candidates)
     consecutive_rate_limits = 0
@@ -420,24 +393,7 @@ def run_summary_backfill(
         if summary_text:
             consecutive_rate_limits = 0
             update_movie_host_unowned(movie.id, {"summary": summary_text})
-            row.raw_summary = summary_text
-            row.summary_backfill_status = BACKFILL_STATUS_FOUND
-            row.summary_backfill_attempts = 0
-            row.summary_backfill_error = ""
-            row.summary_status = TRANSLATION_STATUS_PENDING
-            row.summary_attempts = 0
-            row.summary_error = ""
-            row.save(
-                only=[
-                    MovieTranslation.raw_summary,
-                    MovieTranslation.summary_backfill_status,
-                    MovieTranslation.summary_backfill_attempts,
-                    MovieTranslation.summary_backfill_error,
-                    MovieTranslation.summary_status,
-                    MovieTranslation.summary_attempts,
-                    MovieTranslation.summary_error,
-                ]
-            )
+            row.save(only=_reset_summary_translation_fields(row, summary_text))
             stats["found"] += 1
         elif not failures:
             consecutive_rate_limits = 0
@@ -528,6 +484,27 @@ def _translate_single_field(
     error_attr = f"{field}_error"
     attempts = int(getattr(row, attempts_attr) or 0)
 
+    def _save_state(
+        status: str,
+        *,
+        new_attempts: int | None = None,
+        error: str = "",
+        mark_translated: bool = False,
+    ) -> None:
+        setattr(row, status_attr, status)
+        setattr(row, error_attr, error)
+        cols = [
+            getattr(MovieTranslation, status_attr),
+            getattr(MovieTranslation, error_attr),
+        ]
+        if new_attempts is not None:
+            setattr(row, attempts_attr, new_attempts)
+            cols.append(getattr(MovieTranslation, attempts_attr))
+        if mark_translated:
+            row.translated_at = utc_now_for_db()
+            cols.append(MovieTranslation.translated_at)
+        row.save(only=cols)
+
     try:
         translated = normalize_translation(
             client.translate(system_prompt=prompt, source_text=source_text)
@@ -537,67 +514,30 @@ def _translate_single_field(
             attempts += 1
         elif not exc.abort_batch:
             attempts = MAX_ATTEMPTS
-        setattr(row, attempts_attr, attempts)
-        setattr(
-            row,
-            status_attr,
+        _save_state(
             TRANSLATION_STATUS_EXHAUSTED
             if attempts >= MAX_ATTEMPTS
             else TRANSLATION_STATUS_FAILED,
-        )
-        setattr(row, error_attr, str(exc)[:500])
-        row.save(
-            only=[
-                getattr(MovieTranslation, attempts_attr),
-                getattr(MovieTranslation, status_attr),
-                getattr(MovieTranslation, error_attr),
-            ]
+            new_attempts=attempts,
+            error=str(exc)[:500],
         )
         if exc.abort_batch:
             raise
         return False, str(exc)
 
     if not translated:
-        setattr(row, status_attr, TRANSLATION_STATUS_SKIPPED)
-        setattr(row, attempts_attr, 0)
-        setattr(row, error_attr, "")
-        row.save(
-            only=[
-                getattr(MovieTranslation, status_attr),
-                getattr(MovieTranslation, attempts_attr),
-                getattr(MovieTranslation, error_attr),
-            ]
-        )
+        _save_state(TRANSLATION_STATUS_SKIPPED, new_attempts=0)
         return False, None
 
-    applied = update_movie_host_translation(
+    if not update_movie_host_translation(
         movie.id,
         {field: translated},
         allow_takeover_legacy_plugin=allow_takeover_legacy_plugin,
-    )
-    if not applied:
-        setattr(row, status_attr, TRANSLATION_STATUS_SKIPPED)
-        setattr(row, error_attr, "")
-        row.save(
-            only=[
-                getattr(MovieTranslation, status_attr),
-                getattr(MovieTranslation, error_attr),
-            ]
-        )
+    ):
+        _save_state(TRANSLATION_STATUS_SKIPPED)
         return False, None
 
-    setattr(row, status_attr, TRANSLATION_STATUS_TRANSLATED)
-    setattr(row, attempts_attr, 0)
-    setattr(row, error_attr, "")
-    row.translated_at = utc_now_for_db()
-    row.save(
-        only=[
-            getattr(MovieTranslation, status_attr),
-            getattr(MovieTranslation, attempts_attr),
-            getattr(MovieTranslation, error_attr),
-            MovieTranslation.translated_at,
-        ]
-    )
+    _save_state(TRANSLATION_STATUS_TRANSLATED, new_attempts=0, mark_translated=True)
     return True, None
 
 
@@ -644,48 +584,22 @@ def run_translation_sync(
         parsed.movie_number,
         min_release_year=None if parsed.movie_number else validated.min_release_year,
     )
-    if not movies:
-        _emit_progress(
-            reporter,
-            current=0,
-            total=0,
-            text=translate(
-                "tasks.movie_translation_sync.progress.completed",
-                total=0,
-                translated=0,
-                failed=0,
-            ),
-            summary_patch=stats,
-        )
-        return stats
-
-    existing_rows = {
-        row.movie_id: row
-        for row in MovieTranslation.select().where(
-            MovieTranslation.movie.in_([movie.id for movie in movies])
-        )
-    }
-
+    existing_rows = _load_existing_translation_rows(movies)
     work_items: list[tuple[Movie, MovieTranslation, list[tuple[str, str]]]] = []
     for movie in movies:
         row = existing_rows.get(movie.id) or _ensure_translation_row(movie)
         owners = movie.field_owners or {}
         pending_fields: list[tuple[str, str]] = []
         for field_name in ("title", "summary"):
-            owner = owners.get(field_name)
-            if not _is_batch_writable_owner(owner):
+            if not _is_batch_writable_owner(owners.get(field_name)):
                 continue
-            status_val = getattr(row, f"{field_name}_status")
-            attempts_val = int(getattr(row, f"{field_name}_attempts") or 0)
             source_text = (getattr(row, f"raw_{field_name}") or "").strip()
             if not source_text:
                 continue
-            if parsed.movie_number:
-                pending_fields.append((field_name, source_text))
-                continue
-            if (
-                status_val in (TRANSLATION_STATUS_PENDING, TRANSLATION_STATUS_FAILED)
-                and attempts_val < MAX_ATTEMPTS
+            if parsed.movie_number or (
+                getattr(row, f"{field_name}_status")
+                in (TRANSLATION_STATUS_PENDING, TRANSLATION_STATUS_FAILED)
+                and int(getattr(row, f"{field_name}_attempts") or 0) < MAX_ATTEMPTS
             ):
                 pending_fields.append((field_name, source_text))
         if pending_fields:
@@ -694,71 +608,53 @@ def run_translation_sync(
             stats["skipped"] += 1
 
     total = len(work_items)
-    if not work_items:
-        _emit_progress(
-            reporter,
-            current=0,
-            total=0,
-            text=translate(
-                "tasks.movie_translation_sync.progress.completed",
-                total=0,
-                translated=0,
-                failed=0,
-            ),
-            summary_patch=stats,
-        )
-        return stats
-
-    prompts = {
-        "title": load_translation_prompt("title"),
-        "summary": load_translation_prompt("summary"),
-    }
-    factory = client_factory or OpenAITranslationClient
-
-    try:
-        with factory(validated) as client:
-            for index, (movie, row, fields) in enumerate(work_items, start=1):
-                raise_if_task_cancelled(reporter)
-                stats["checked"] += 1
-                for field_name, source_text in fields:
+    if work_items:
+        prompts = _load_prompts()
+        factory = client_factory or OpenAITranslationClient
+        try:
+            with factory(validated) as client:
+                for index, (movie, row, fields) in enumerate(work_items, start=1):
                     raise_if_task_cancelled(reporter)
-                    applied, err = _translate_single_field(
-                        movie=movie,
-                        row=row,
-                        field=field_name,
-                        source_text=source_text,
-                        prompt=prompts[field_name],
-                        client=client,
-                        allow_takeover_legacy_plugin=bool(parsed.movie_number),
-                    )
-                    if applied:
-                        stats["translated_fields"] += 1
-                    elif err is not None:
-                        stats["failed"] += 1
-                        if (
-                            getattr(row, f"{field_name}_status")
-                            == TRANSLATION_STATUS_EXHAUSTED
-                        ):
-                            stats["exhausted"] += 1
-                _emit_progress(
-                    reporter,
-                    current=index,
-                    total=total,
-                    text=translate(
-                        "tasks.movie_translation_sync.progress.running",
+                    stats["checked"] += 1
+                    for field_name, source_text in fields:
+                        raise_if_task_cancelled(reporter)
+                        applied, err = _translate_single_field(
+                            movie=movie,
+                            row=row,
+                            field=field_name,
+                            source_text=source_text,
+                            prompt=prompts[field_name],
+                            client=client,
+                            allow_takeover_legacy_plugin=bool(parsed.movie_number),
+                        )
+                        if applied:
+                            stats["translated_fields"] += 1
+                        elif err is not None:
+                            stats["failed"] += 1
+                            if (
+                                getattr(row, f"{field_name}_status")
+                                == TRANSLATION_STATUS_EXHAUSTED
+                            ):
+                                stats["exhausted"] += 1
+                    _emit_progress(
+                        reporter,
                         current=index,
                         total=total,
-                        translated=stats["translated_fields"],
-                        failed=stats["failed"],
-                    ),
-                    summary_patch=stats,
-                )
-    except TranslationError as exc:
-        if exc.abort_batch:
-            stats["aborted"] = 1
-            logger.warning("内置影片翻译任务中止 detail={}", exc)
-            raise RuntimeError(str(exc)) from exc
-        raise
+                        text=translate(
+                            "tasks.movie_translation_sync.progress.running",
+                            current=index,
+                            total=total,
+                            translated=stats["translated_fields"],
+                            failed=stats["failed"],
+                        ),
+                        summary_patch=stats,
+                    )
+        except TranslationError as exc:
+            if exc.abort_batch:
+                stats["aborted"] = 1
+                logger.warning("内置影片翻译任务中止 detail={}", exc)
+                raise RuntimeError(str(exc)) from exc
+            raise
 
     _emit_progress(
         reporter,
@@ -800,29 +696,11 @@ def translate_single_movie(
         )
         if fetched_summary:
             summary_backfilled = True
-            row.raw_summary = fetched_summary
-            row.summary_backfill_status = BACKFILL_STATUS_FOUND
-            row.summary_backfill_attempts = 0
-            row.summary_backfill_error = ""
-            row.summary_status = TRANSLATION_STATUS_PENDING
-            row.save(
-                only=[
-                    MovieTranslation.raw_summary,
-                    MovieTranslation.summary_backfill_status,
-                    MovieTranslation.summary_backfill_attempts,
-                    MovieTranslation.summary_backfill_error,
-                    MovieTranslation.summary_status,
-                ]
-            )
+            row.save(only=_reset_summary_translation_fields(row, fetched_summary))
 
-    prompts = {
-        "title": load_translation_prompt("title"),
-        "summary": load_translation_prompt("summary"),
-    }
+    prompts = _load_prompts()
     factory = client_factory or OpenAITranslationClient
-
-    title_translated = False
-    summary_translated = False
+    translated = {"title": False, "summary": False}
     errors: list[str] = []
 
     with factory(validated) as client:
@@ -830,9 +708,7 @@ def translate_single_movie(
             if not _is_manual_writable_owner(owners.get(field_name)):
                 continue
             source_text = (getattr(row, f"raw_{field_name}") or "").strip()
-            if not source_text:
-                continue
-            if (
+            if not source_text or (
                 not force
                 and getattr(row, f"{field_name}_status") == TRANSLATION_STATUS_TRANSLATED
             ):
@@ -851,10 +727,7 @@ def translate_single_movie(
                 errors.append(str(exc))
                 break
             if applied:
-                if field_name == "title":
-                    title_translated = True
-                else:
-                    summary_translated = True
+                translated[field_name] = True
             elif err is not None:
                 errors.append(err)
 
@@ -864,8 +737,8 @@ def translate_single_movie(
         movie_number=refreshed.movie_number,
         title=refreshed.title,
         summary=refreshed.summary,
-        title_translated=title_translated,
-        summary_translated=summary_translated,
+        title_translated=translated["title"],
+        summary_translated=translated["summary"],
         summary_backfilled=summary_backfilled,
         title_status=refreshed_row.title_status,
         summary_status=refreshed_row.summary_status,
@@ -882,6 +755,9 @@ def test_translation_connection(
     config = movie_translation_settings_service.build_test_config(payload)
     factory = client_factory or OpenAITranslationClient
     started = time.perf_counter()
+    sample_output: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
     try:
         with factory(config) as client:
             output = normalize_translation(
@@ -890,22 +766,15 @@ def test_translation_connection(
                     source_text="こんにちは",
                 )
             )
+            sample_output = output[:120] or None
     except TranslationError as exc:
-        return MovieTranslationTestResource(
-            ok=False,
-            duration_ms=round((time.perf_counter() - started) * 1000),
-            error_code=exc.code,
-            error_message=exc.message,
-        )
+        error_code, error_message = exc.code, exc.message
     except Exception as exc:
-        return MovieTranslationTestResource(
-            ok=False,
-            duration_ms=round((time.perf_counter() - started) * 1000),
-            error_code="unexpected_error",
-            error_message=str(exc),
-        )
+        error_code, error_message = "unexpected_error", str(exc)
     return MovieTranslationTestResource(
-        ok=True,
+        ok=error_code is None,
         duration_ms=round((time.perf_counter() - started) * 1000),
-        sample_output=output[:120] or None,
+        sample_output=sample_output,
+        error_code=error_code,
+        error_message=error_message,
     )
