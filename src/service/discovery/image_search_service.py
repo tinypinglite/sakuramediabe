@@ -20,9 +20,12 @@ from PIL import ImageOps, UnidentifiedImageError
 from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
+from src.i18n import translate
 from src.model import (
     Image,
+    ImageSearchIndexState,
     ImageSearchSession,
+    Media,
     MediaThumbnail,
     Movie,
     MoviePlotImage,
@@ -38,6 +41,7 @@ from src.schema.discovery.image_search import (
     MoviePlotImageSearchResultItemResource,
     MoviePlotImageSearchSessionPageResource,
 )
+from src.service import helpers
 from src.service.discovery.embedding_client import (
     EmbeddingClientError,
     get_embedding_client,
@@ -47,6 +51,7 @@ from src.service.discovery.image_search_index_service import (
     ImageSearchIndexRebuildRequiredError,
     ensure_search_ready,
 )
+from src.service.discovery.qdrant_base import QdrantStoreError
 from src.service.discovery.qdrant_cover_image_store import (
     CoverImageVectorSearchHit,
     get_qdrant_cover_image_store,
@@ -59,7 +64,6 @@ from src.service.discovery.qdrant_thumbnail_store import (
     ThumbnailVectorSearchHit,
     get_qdrant_thumbnail_store,
 )
-from src.service.helpers import load_valid_thumbnails_by_ids
 
 # 让 Pillow 直接解码 iOS 相册上传的 HEIC/HEIF。
 pillow_heif.register_heif_opener()
@@ -188,7 +192,7 @@ _THUMBNAIL_SPEC = _SearchTargetSpec(
     session_not_found_message="image search session not found or expired",
     page_resource_cls=ImageSearchSessionPageResource,
     hit_record_id=lambda hit: hit.thumbnail_id,
-    load_records=load_valid_thumbnails_by_ids,
+    load_records=helpers.load_valid_thumbnails_by_ids,
     build_item=_build_thumbnail_item,
 )
 
@@ -446,3 +450,39 @@ def get_movie_cover_image_search_service(
         store=store or get_qdrant_cover_image_store(),
         embedder=embedder,
     )
+
+
+def find_plot_similar_thumbnails(*, media_id: int, image_id: int, limit: int = 8) -> list[ImageSearchResultItemResource]:
+    """复用 Qdrant 中已索引的剧照向量，在指定媒体缩略图中召回前 N 个相似画面（20 秒去扎堆）。"""
+    media = helpers.require_by_id(Media, media_id, "media", error_message="媒体不存在")
+    movie = Movie.get_or_none(Movie.movie_number == media.movie_number) if media.movie_number else None
+    if movie is None:
+        raise ApiError(422, "media_movie_required", translate("errors.media_movie_required"), {"media_id": media.id})
+    plot = helpers.require_record(
+        MoviePlotImage, MoviePlotImage.movie == movie, MoviePlotImage.image == image_id,
+        error_code="plot_image_not_found", error_message=translate("errors.plot_image_not_found"),
+    )
+    state = ImageSearchIndexState.get_or_none(ImageSearchIndexState.id == 1)
+    if not media.valid or plot.image_search_index_status != MoviePlotImage.IMAGE_SEARCH_INDEX_STATUS_SUCCESS or not (state and (state.indexed_space_id or "").strip()):
+        return []
+    try:
+        vector = get_qdrant_plot_image_store().retrieve_vectors([plot.id], raise_on_error=True).get(plot.id)
+        if not vector:
+            return []
+        store, batch, offset, results = get_qdrant_thumbnail_store(), max(limit * 4, 40), 0, []
+        while len(results) < limit and offset < max(limit * 30, 300):
+            hits = store.search(vector, limit=batch, offset=offset, media_ids=[media.id], raise_on_error=True)
+            offset += len(hits)
+            thumbs = helpers.load_valid_thumbnails_by_ids([h.thumbnail_id for h in hits])
+            for hit in hits:
+                thumb = thumbs.get(hit.thumbnail_id)
+                if thumb is None or thumb.media_id != media.id or any(abs(thumb.offset - r.offset_seconds) < 20 for r in results):
+                    continue
+                results.append(_build_thumbnail_item(hit, thumb, None))
+                if len(results) >= limit:
+                    break
+            if len(hits) < batch:
+                break
+        return results
+    except QdrantStoreError as exc:
+        raise ApiError(503, "image_search_store_unavailable", translate("errors.image_search_store_unavailable")) from exc

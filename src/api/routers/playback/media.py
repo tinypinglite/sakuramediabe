@@ -1,11 +1,13 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Path, Query, Request, Response, status
 
 from src.api.exception.errors import ApiError
 from src.api.routers._utils import parse_csv_positive_ints, require_signed_params
 from src.api.routers.deps import db_deps, get_current_user
+from src.config.optional_services import require_image_search
 from src.schema.common.pagination import PageResponse
+from src.schema.discovery import ImageSearchResultItemResource
 from src.schema.playback.media import (
     DuplicateMediaGroupResource,
     InvalidMediaResource,
@@ -26,6 +28,7 @@ from src.schema.playback.media_tags import (
     MediaTagAssignmentRequest,
     MediaTagAssignmentResource,
 )
+from src.service.discovery import image_search_service
 from src.service.playback import (
     media_playback_service,
     media_point_service,
@@ -264,6 +267,17 @@ def list_media_thumbnails(
     current_user=Depends(get_current_user),
 ):
     return media_service.list_thumbnails(media_id)
+
+
+@router.get("/{media_id}/plot-similar-thumbnails", response_model=list[ImageSearchResultItemResource])
+def list_plot_similar_thumbnails(
+    media_id: int = Path(..., gt=0),
+    image_id: int = Query(..., gt=0),
+    limit: int = Query(default=8, ge=1, le=20),
+    current_user=Depends(get_current_user),
+    _image_search=Depends(require_image_search),
+):
+    return image_search_service.find_plot_similar_thumbnails(media_id=media_id, image_id=image_id, limit=limit)
 
 
 @router.delete("/{media_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -23,6 +23,10 @@ CLEAR_TIMEOUT_SECONDS = 300
 UPSERT_RETRY_DELAYS_SECONDS = (3, 10, 20, 60, 60)
 
 
+class QdrantStoreError(RuntimeError):
+    """Qdrant 读写失败（排除集合缺失 404）。"""
+
+
 def load_qdrant_module() -> None:
     """延迟导入 qdrant-client：仅实际访问向量库时才需要，避免 API 进程启动即常驻约 30MB。"""
     global QdrantClient, models, ResponseHandlingException, UnexpectedResponse
@@ -490,12 +494,15 @@ class QdrantDenseVectorStore:
     def _build_filter(
         movie_ids: Sequence[int] | None = None,
         exclude_movie_ids: Sequence[int] | None = None,
+        extra_must: Sequence[Any] | None = None,
     ) -> Any | None:
         must = []
         must_not = []
         if movie_ids:
             include_ids = [int(item) for item in dict.fromkeys(movie_ids)]
             must.append(models.FieldCondition(key="movie_id", match=models.MatchAny(any=include_ids)))
+        if extra_must:
+            must.extend(extra_must)
         if exclude_movie_ids:
             excluded_ids = [int(item) for item in dict.fromkeys(exclude_movie_ids)]
             must_not.append(
@@ -508,8 +515,10 @@ class QdrantDenseVectorStore:
     def _parse_hit(self, point: Any):
         raise NotImplementedError
 
-    def retrieve_vectors(self, record_ids: Sequence[int]) -> dict[int, list[float]]:
-        """批量取出已索引点的稠密向量，用于跨片视觉氛围检索；集合缺失或出错时返回空映射。"""
+    def retrieve_vectors(
+        self, record_ids: Sequence[int], *, raise_on_error: bool = False
+    ) -> dict[int, list[float]]:
+        """批量取出已索引点的稠密向量；404 集合缺失返回空映射，其余错误按 raise_on_error 处理。"""
         unique_ids = [int(item) for item in dict.fromkeys(record_ids)]
         if not unique_ids:
             return {}
@@ -521,21 +530,12 @@ class QdrantDenseVectorStore:
                     with_payload=False,
                     with_vectors=True,
                 )
-        except UnexpectedResponse as exc:
-            if exc.status_code == 404:
-                return {}
-            logger.warning(
-                "Qdrant dense vector retrieve failed collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
-            return {}
         except Exception as exc:
-            logger.warning(
-                "Qdrant dense vector retrieve failed collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
+            if isinstance(exc, UnexpectedResponse) and exc.status_code == 404:
+                return {}
+            logger.warning("Qdrant dense vector retrieve failed collection={} detail={}", self.collection_name, exc)
+            if raise_on_error:
+                raise QdrantStoreError(str(exc)) from exc
             return {}
 
         vectors: dict[int, list[float]] = {}
@@ -554,6 +554,9 @@ class QdrantDenseVectorStore:
         offset: int = 0,
         movie_ids: Sequence[int] | None = None,
         exclude_movie_ids: Sequence[int] | None = None,
+        *,
+        extra_must: Sequence[Any] | None = None,
+        raise_on_error: bool = False,
     ) -> list:
         if limit <= 0:
             raise ValueError("limit must be positive")
@@ -567,26 +570,17 @@ class QdrantDenseVectorStore:
                     limit=int(limit),
                     offset=int(offset),
                     query_filter=self._build_filter(
-                        movie_ids=movie_ids, exclude_movie_ids=exclude_movie_ids
+                        movie_ids=movie_ids, exclude_movie_ids=exclude_movie_ids, extra_must=extra_must
                     ),
                     search_params=models.SearchParams(hnsw_ef=self.HNSW_EF_SEARCH),
                     with_payload=True,
                     with_vectors=False,
                 )
-        except UnexpectedResponse as exc:
-            if exc.status_code == 404:
-                return []
-            logger.warning(
-                "Qdrant dense vector search failed collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
-            return []
         except Exception as exc:
-            logger.warning(
-                "Qdrant dense vector search failed collection={} detail={}",
-                self.collection_name,
-                exc,
-            )
+            if isinstance(exc, UnexpectedResponse) and exc.status_code == 404:
+                return []
+            logger.warning("Qdrant dense vector search failed collection={} detail={}", self.collection_name, exc)
+            if raise_on_error:
+                raise QdrantStoreError(str(exc)) from exc
             return []
         return [self._parse_hit(point) for point in result.points]

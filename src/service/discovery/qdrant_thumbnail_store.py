@@ -79,6 +79,17 @@ class QdrantThumbnailStore(QdrantDenseVectorStore):
             wait=True,
         )
 
+    def search(
+        self, query_vector: Sequence[float], limit: int = 20, offset: int = 0,
+        movie_ids: Sequence[int] | None = None, exclude_movie_ids: Sequence[int] | None = None,
+        *, media_ids: Sequence[int] | None = None, raise_on_error: bool = False,
+    ) -> list[ThumbnailVectorSearchHit]:
+        extra_must = None
+        if media_ids:
+            models = qdrant_models()
+            extra_must = [models.FieldCondition(key="media_id", match=models.MatchAny(any=[int(i) for i in dict.fromkeys(media_ids)]))]
+        return super().search(query_vector, limit, offset, movie_ids, exclude_movie_ids, extra_must=extra_must, raise_on_error=raise_on_error)
+
     def _parse_hit(self, point: Any) -> ThumbnailVectorSearchHit:
         payload = point.payload or {}
         return ThumbnailVectorSearchHit(
