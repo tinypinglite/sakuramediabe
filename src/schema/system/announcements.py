@@ -2,8 +2,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from urllib.parse import urlsplit
 
+from packaging.version import InvalidVersion, Version
 from pydantic import Field, field_serializer, field_validator, model_validator
 
+from src.common.constants import PLUGIN_ID_PATTERN
 from src.schema.common.base import SchemaModel
 
 
@@ -17,6 +19,20 @@ class AnnouncementComponent(str, Enum):
     ALL = "all"
     FRONTEND = "frontend"
     BACKEND = "backend"
+    PLUGIN = "plugin"
+
+
+def _parse_plugin_version_bound(
+    field_name: str, value: str | None
+) -> Version | None:
+    if value is None:
+        return None
+    try:
+        return Version(value)
+    except InvalidVersion as exc:
+        raise ValueError(
+            f"{field_name} must be a valid PEP 440 version when component=plugin"
+        ) from exc
 
 
 class StatusAnnouncementResource(SchemaModel):
@@ -27,6 +43,7 @@ class StatusAnnouncementResource(SchemaModel):
     published_at: datetime
     expires_at: datetime | None = None
     component: AnnouncementComponent = AnnouncementComponent.ALL
+    plugin_id: str | None = None
     affected_from_version: str | None = None
     resolved_in_version: str | None = None
     link: str | None = None
@@ -58,6 +75,26 @@ class StatusAnnouncementResource(SchemaModel):
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
 
+    @field_validator("plugin_id")
+    @classmethod
+    def _validate_plugin_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if PLUGIN_ID_PATTERN.fullmatch(normalized) is None:
+            raise ValueError("announcement plugin_id must be a valid plugin id")
+        return normalized
+
+    @field_validator("affected_from_version", "resolved_in_version")
+    @classmethod
+    def _normalize_version_bound(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
     @field_validator("link")
     @classmethod
     def _validate_link(cls, value: str | None) -> str | None:
@@ -77,11 +114,31 @@ class StatusAnnouncementResource(SchemaModel):
 
     @model_validator(mode="after")
     def _validate_bounds(self):
-        if self.component == AnnouncementComponent.ALL and (
-            self.affected_from_version is not None
-            or self.resolved_in_version is not None
-        ):
-            raise ValueError("component=all does not accept version bounds")
+        if self.component == AnnouncementComponent.PLUGIN:
+            if self.plugin_id is None:
+                raise ValueError("component=plugin requires plugin_id")
+            affected_from = _parse_plugin_version_bound(
+                "affected_from_version", self.affected_from_version
+            )
+            resolved_in = _parse_plugin_version_bound(
+                "resolved_in_version", self.resolved_in_version
+            )
+            if (
+                affected_from is not None
+                and resolved_in is not None
+                and affected_from >= resolved_in
+            ):
+                raise ValueError(
+                    "resolved_in_version must be greater than affected_from_version"
+                )
+        else:
+            if self.plugin_id is not None:
+                raise ValueError("plugin_id is only allowed when component=plugin")
+            if self.component == AnnouncementComponent.ALL and (
+                self.affected_from_version is not None
+                or self.resolved_in_version is not None
+            ):
+                raise ValueError("component=all does not accept version bounds")
         if (
             self.expires_at is not None
             and self.expires_at <= self.published_at

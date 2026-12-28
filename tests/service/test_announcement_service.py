@@ -1,8 +1,10 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
+from src.config.config import Plugins, settings
 from src.service.system.announcement_service import AnnouncementService
 
 FEED_URL = "https://example.test/announcements.json"
@@ -16,9 +18,12 @@ def _item(
     published_at: datetime = NOW - timedelta(minutes=5),
     expires_at: datetime | None = None,
     component: str = "all",
+    plugin_id: str | None = None,
+    affected_from_version: str | None = None,
+    resolved_in_version: str | None = None,
     link: str | None = None,
 ) -> dict:
-    return {
+    payload = {
         "id": item_id,
         "level": level,
         "title_i18n": {"zh-CN": "标题", "en": "Title"},
@@ -28,6 +33,13 @@ def _item(
         "component": component,
         "link": link,
     }
+    if plugin_id is not None:
+        payload["plugin_id"] = plugin_id
+    if affected_from_version is not None:
+        payload["affected_from_version"] = affected_from_version
+    if resolved_in_version is not None:
+        payload["resolved_in_version"] = resolved_in_version
+    return payload
 
 
 def _feed(*items: dict) -> dict:
@@ -46,12 +58,18 @@ class _Clock:
         return self.value
 
 
-def _service(handler, clock: _Clock | None = None) -> AnnouncementService:
+def _service(
+    handler,
+    clock: _Clock | None = None,
+    *,
+    plugin_versions_provider=None,
+) -> AnnouncementService:
     return AnnouncementService(
         client_factory=lambda: httpx.Client(
             transport=httpx.MockTransport(handler),
         ),
         clock=clock or _Clock(),
+        plugin_versions_provider=plugin_versions_provider,
     )
 
 
@@ -179,3 +197,233 @@ def test_invalid_or_failed_feed_returns_empty_without_raising(response_factory):
     service = _service(lambda _request: response_factory())
 
     assert service.get_active().items == []
+
+
+def test_plugin_announcement_validation_skips_invalid_entries():
+    feed = _feed(
+        _item("missing-plugin-id", component="plugin", resolved_in_version="0.2.7"),
+        _item(
+            "bad-plugin-id",
+            component="plugin",
+            plugin_id="../guangyapan",
+            resolved_in_version="0.2.7",
+        ),
+        _item(
+            "plugin-id-on-all",
+            component="all",
+            plugin_id="sakuramedia_guangyapan_provider",
+        ),
+        _item(
+            "plugin-id-on-backend",
+            component="backend",
+            plugin_id="sakuramedia_guangyapan_provider",
+        ),
+        _item(
+            "invalid-version-bound",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            resolved_in_version="not-a-version",
+        ),
+        _item(
+            "inverted-version-bounds",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            affected_from_version="0.2.7",
+            resolved_in_version="0.2.7",
+        ),
+        _item(
+            "valid-plugin",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            affected_from_version="0.2.0",
+            resolved_in_version="0.2.7",
+        ),
+    )
+
+    service = _service(
+        lambda _request: httpx.Response(200, json=feed),
+        plugin_versions_provider=lambda: {
+            "sakuramedia_guangyapan_provider": "0.2.6",
+        },
+    )
+
+    items = service.get_active().items
+    assert [item.id for item in items] == ["valid-plugin"]
+    assert items[0].component.value == "plugin"
+    assert items[0].plugin_id == "sakuramedia_guangyapan_provider"
+
+
+@pytest.mark.parametrize(
+    ("installed_versions", "expected_ids"),
+    [
+        ({}, ["global"]),
+        ({"sakuramedia_guangyapan_provider": "0.1.9"}, ["global", "all-versions", "upper-only"]),
+        (
+            {"sakuramedia_guangyapan_provider": "0.2.0"},
+            ["global", "all-versions", "upper-only", "bounded"],
+        ),
+        (
+            {"sakuramedia_guangyapan_provider": "0.2.7-beta.1"},
+            ["global", "all-versions", "upper-only", "bounded"],
+        ),
+        ({"sakuramedia_guangyapan_provider": "0.2.7"}, ["global", "all-versions"]),
+        ({"sakuramedia_guangyapan_provider": "0.3.0"}, ["global", "all-versions"]),
+        (
+            {"sakuramedia_guangyapan_provider": "dev-local"},
+            ["global", "all-versions", "upper-only", "bounded"],
+        ),
+    ],
+)
+def test_plugin_announcements_filter_by_installed_plugin_version(
+    installed_versions, expected_ids
+):
+    feed = _feed(
+        _item("global", published_at=NOW - timedelta(minutes=1)),
+        _item(
+            "all-versions",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            published_at=NOW - timedelta(minutes=2),
+        ),
+        _item(
+            "upper-only",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            resolved_in_version="v0.2.7",
+            published_at=NOW - timedelta(minutes=3),
+        ),
+        _item(
+            "bounded",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            affected_from_version="0.2.0",
+            resolved_in_version="0.2.7",
+            published_at=NOW - timedelta(minutes=4),
+        ),
+    )
+
+    service = _service(
+        lambda _request: httpx.Response(200, json=feed),
+        plugin_versions_provider=lambda: installed_versions,
+    )
+
+    assert [item.id for item in service.get_active().items] == expected_ids
+
+
+def test_plugin_version_provider_not_called_without_plugin_announcements():
+    called = False
+
+    def _provider():
+        nonlocal called
+        called = True
+        return {}
+
+    service = _service(
+        lambda _request: httpx.Response(200, json=_feed(_item("global"))),
+        plugin_versions_provider=_provider,
+    )
+
+    assert [item.id for item in service.get_active().items] == ["global"]
+    assert called is False
+
+
+def test_default_plugin_loader_reads_enabled_manifests_and_tracks_upgrades(
+    tmp_path, monkeypatch
+):
+    def _write_manifest(dir_name: str, *, plugin_id: str, version: str) -> None:
+        plugin_dir = tmp_path / dir_name
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "plugin_id": plugin_id,
+                    "display_name": plugin_id,
+                    "version": version,
+                    "host_api_version": 20,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write_manifest(
+        "sakuramedia_guangyapan_provider",
+        plugin_id="sakuramedia_guangyapan_provider",
+        version="0.2.6",
+    )
+    _write_manifest(
+        "sakuramedia_disabled_provider",
+        plugin_id="sakuramedia_disabled_provider",
+        version="0.1.0",
+    )
+    _write_manifest(
+        "sakuramedia_mismatched_dir",
+        plugin_id="sakuramedia_other_id",
+        version="0.1.0",
+    )
+    broken_dir = tmp_path / "sakuramedia_broken_provider"
+    broken_dir.mkdir()
+    (broken_dir / "manifest.json").write_text("{broken", encoding="utf-8")
+
+    monkeypatch.setattr(
+        settings,
+        "plugins",
+        Plugins(
+            root_dir=str(tmp_path),
+            enabled=[
+                "sakuramedia_guangyapan_provider",
+                "sakuramedia_mismatched_dir",
+                "sakuramedia_broken_provider",
+                "sakuramedia_missing_provider",
+            ],
+        ),
+    )
+
+    feed_calls = 0
+    feed = _feed(
+        _item(
+            "guangya-fix",
+            level="warning",
+            component="plugin",
+            plugin_id="sakuramedia_guangyapan_provider",
+            resolved_in_version="0.2.7",
+        ),
+        _item(
+            "disabled-plugin-notice",
+            component="plugin",
+            plugin_id="sakuramedia_disabled_provider",
+            resolved_in_version="0.2.0",
+        ),
+        _item(
+            "mismatched-notice",
+            component="plugin",
+            plugin_id="sakuramedia_mismatched_dir",
+        ),
+        _item(
+            "broken-notice",
+            component="plugin",
+            plugin_id="sakuramedia_broken_provider",
+        ),
+        _item(
+            "missing-notice",
+            component="plugin",
+            plugin_id="sakuramedia_missing_provider",
+        ),
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal feed_calls
+        feed_calls += 1
+        return httpx.Response(200, json=feed)
+
+    service = _service(handler)
+
+    assert [item.id for item in service.get_active().items] == ["guangya-fix"]
+
+    # 升级插件后即使公告 feed 仍在缓存期内，下一次查询也会立刻过滤掉该公告。
+    _write_manifest(
+        "sakuramedia_guangyapan_provider",
+        plugin_id="sakuramedia_guangyapan_provider",
+        version="0.2.7",
+    )
+    assert service.get_active().items == []
+    assert feed_calls == 1

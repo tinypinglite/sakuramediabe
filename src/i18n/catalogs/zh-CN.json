@@ -270,5 +270,8 @@
   "catalog.image_validation.placeholder": "命中已知占位图",
   "catalog.image_validation.too_small": "图片尺寸过小 ({width}x{height})",
   "catalog.image_validation.invalid": "图片无法解码或格式无效",
-  "catalog.image_validation.download_failed": "图片下载失败"
+  "catalog.image_validation.download_failed": "图片下载失败",
+  "errors.image_search_store_unavailable": "向量检索服务暂时不可用",
+  "errors.media_movie_required": "该媒体未关联影片",
+  "errors.plot_image_not_found": "未找到对应的剧情图"
 }
