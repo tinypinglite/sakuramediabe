@@ -27,6 +27,13 @@ class MovieWatchStatus(str, Enum):
     WATCHED = "watched"
 
 
+class MovieSubtitleStatus(str, Enum):
+    # 按影片是否存在有效登记的外挂字幕筛选。
+    ALL = "all"
+    HAS_SUBTITLE = "has_subtitle"
+    NO_SUBTITLE = "no_subtitle"
+
+
 class MovieCollectionType(str, Enum):
     ALL = "all"
     SINGLE = "single"

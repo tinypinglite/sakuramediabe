@@ -41,6 +41,7 @@ from src.schema.catalog.movies import (
     MovieSeriesOptionResource,
     MovieSubscriptionBatchRequest,
     MovieSubscriptionBatchResponse,
+    MovieSubtitleStatus,
     MovieWatchStateRequest,
     MovieWatchStateResource,
     MovieWatchStatus,
@@ -84,6 +85,7 @@ def list_movies(
     year: str | None = Query(default=None),
     status: MovieListStatus = MovieListStatus.ALL,
     watch_status: MovieWatchStatus = MovieWatchStatus.ALL,
+    subtitle_status: MovieSubtitleStatus = MovieSubtitleStatus.ALL,
     collection_type: MovieCollectionType = MovieCollectionType.ALL,
     number_source: MovieNumberSource = MovieNumberSource.ALL,
     sort: str | None = Query(default=None),
@@ -113,6 +115,7 @@ def list_movies(
         years=parse_csv_positive_ints(year, "year", error_code="invalid_movie_filter"),
         status=status,
         watch_status=watch_status,
+        subtitle_status=subtitle_status,
         collection_type=collection_type,
         number_source=number_source,
         director_name=parse_optional_exact_text(
@@ -283,6 +286,15 @@ def get_movie_reviews(
 @router.get("/{movie_number}/subtitles", response_model=MovieSubtitleListResource)
 def get_movie_subtitles(movie_number: str):
     return movie_subtitle_service.get_movie_subtitles(movie_number)
+
+
+@router.delete(
+    "/{movie_number}/subtitles/{subtitle_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_movie_subtitle(movie_number: str, subtitle_id: int):
+    movie_subtitle_service.delete_movie_subtitle(movie_number, subtitle_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{movie_number}/similar", response_model=list[SimilarMovieListItemResource])

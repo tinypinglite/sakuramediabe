@@ -1199,10 +1199,15 @@ def delete_library(library_id: int, *, purge_index: bool = False) -> None:
             # 外部扫描库删库只删数据库索引、关联图片/向量与孤立 VideoItem，严禁调用 storage.delete_media！
             from src.config.optional_services import image_search_enabled
             from src.model import LibraryFolderMeta, MediaThumbnail
-            from src.service.catalog import image_cleanup_service, movie_subscription_service
+            from src.service.catalog import (
+                image_cleanup_service,
+                movie_subscription_service,
+                movie_subtitle_service,
+            )
             from src.service.playback import media_thumbnail_storage
 
             obsolete_image_paths: set[str] = set()
+            obsolete_subtitles: list[tuple[Movie, str]] = []
             vector_media_ids: list[int] = []
             with get_database().atomic():
                 medias = list(
@@ -1312,7 +1317,14 @@ def delete_library(library_id: int, *, purge_index: bool = False) -> None:
                             image_cleanup_service.delete_image_record_if_unused(image)
                         )
 
+                obsolete_subtitles = (
+                    movie_subtitle_service.delete_external_scan_subtitle_records_for_library(
+                        library.id
+                    )
+                )
+
             image_cleanup_service.delete_obsolete_image_files(obsolete_image_paths)
+            movie_subtitle_service.remove_subtitle_files(obsolete_subtitles)
             if vector_media_ids and image_search_enabled():
                 from src.service.discovery.qdrant_store import (
                     get_qdrant_thumbnail_store,

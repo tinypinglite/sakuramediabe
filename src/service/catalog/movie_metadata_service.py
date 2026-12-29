@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -16,6 +17,7 @@ from src.metadata.errors import MetadataNotFoundError
 from src.model import (
     Actor,
     Image,
+    Media,
     Movie,
     MovieActor,
     MoviePlotImage,
@@ -41,7 +43,12 @@ from src.service.catalog.movie_image_service import (
     apply_thin_cover_resolution,
     finalize_movie_image_updates,
 )
-from src.service.catalog.ownership_gateway import update_movie_host_unowned
+from src.service.catalog.nfo_import_service import resolve_nfo_actors
+from src.service.catalog.ownership_gateway import (
+    NFO_FIELD_OWNER,
+    apply_movie_nfo_updates,
+    update_movie_host_unowned,
+)
 from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceService,
@@ -323,11 +330,20 @@ def stream_search_and_upsert_movie(movie_number: str) -> Iterator[tuple[str, dic
 
 
 def refresh_movie_metadata(movie_number: str):
-    """按当前元数据源顺序刷新已存在影片；人工/插件接管的字段和图片槽位保持原值。"""
+    """刷新已存在影片元数据：外部扫描库优先局部同步同级目录字幕与 NFO，其余走在线插件。"""
+    from src.service.playback import external_scan_service
+
     movie, normalized_movie_number = movie_service.require_movie_by_normalized_number(
         movie_number
     )
+    sidecar_sync = external_scan_service.sync_movie_external_sidecars(movie)
+    if sidecar_sync.nfo_payload is not None:
+        refreshed = _refresh_movie_records_from_nfo(movie, sidecar_sync.nfo_payload)
+        return movie_service.get_movie_detail(refreshed.movie_number)
+
     if not MetadataSourceService.enabled_plugin_sources():
+        if sidecar_sync.directory_scanned:
+            return movie_service.get_movie_detail(movie.movie_number)
         raise ApiError(
             503,
             "metadata_source_unavailable",
@@ -386,6 +402,198 @@ def refresh_movie_metadata(movie_number: str):
         ) from exc
 
     return movie_service.get_movie_detail(refreshed.movie_number)
+
+
+def _refresh_movie_records_from_nfo(
+    movie: Movie,
+    payload,
+) -> Movie:
+    """用外部扫描目录读取的 NFO 与本地图片刷新已存在影片（保护人工与插件字段主权）。"""
+    parsed = payload.parsed
+    movie_number = movie.movie_number
+    allowed_owners = (None, NFO_FIELD_OWNER)
+    owners = movie.field_owners or {}
+    cover_managed = owners.get("cover_image") in allowed_owners
+    plots_managed = owners.get("plot_images") in allowed_owners
+    actors_managed = owners.get(MOVIE_ACTOR_LIST_FIELD) in allowed_owners
+
+    with tempfile.TemporaryDirectory(prefix="sakura-nfo-refresh-") as tmp:
+        tmp_dir = Path(tmp)
+
+        def _stage_bytes(name: str, item: tuple[bytes, str] | None) -> str | None:
+            if item is None:
+                return None
+            raw, ext = item
+            target = tmp_dir / f"{name}{ext}"
+            target.write_bytes(raw)
+            return str(target)
+
+        cover_path = _stage_bytes("cover", payload.cover_bytes) if cover_managed else None
+        poster_path = (
+            _stage_bytes("poster", payload.poster_bytes)
+            if cover_managed and not payload.poster_matches_cover
+            else None
+        )
+        plot_paths = (
+            [
+                staged
+                for idx, item in enumerate(payload.plot_bytes_list)
+                if (staged := _stage_bytes(f"plot_{idx}", item)) is not None
+            ]
+            if plots_managed
+            else []
+        )
+
+        with MovieImageService() as image_service:
+            actors = (
+                resolve_nfo_actors(parsed.actors, lookup=ActorLookupIndex())
+                if actors_managed and parsed.actors
+                else []
+            )
+            with (
+                image_service.prepare_metadata_images(
+                    movie_number,
+                    cover_path,
+                    plot_paths,
+                    thin_cover=poster_path,
+                    generate_thin_cover=False,
+                ) as (cover_task, plot_tasks, thin),
+                get_database().atomic(),
+            ):
+                locked = Movie.select().where(Movie.id == movie.id).for_update().get()
+                locked_owners = locked.field_owners or {}
+                old_cover = locked.cover_image
+                old_thin_cover = locked.thin_cover_image
+                old_plot_links = list(
+                    MoviePlotImage.select(MoviePlotImage, Image)
+                    .join(Image)
+                    .where(MoviePlotImage.movie == locked.id)
+                    .order_by(MoviePlotImage.id)
+                )
+                obsolete_by_id: dict[int, Image] = {}
+                old_plot_image_ids: list[int] = []
+                updated_relation_owners: list[str] = []
+
+                base_fields = [Movie.metadata_source]
+                locked.metadata_source = {
+                    "source": "nfo",
+                    "library_id": str(payload.library_id),
+                }
+                if parsed.release_date is not None:
+                    locked.release_date = parsed.release_date
+                    base_fields.append(Movie.release_date)
+                if parsed.duration_minutes > 0:
+                    locked.duration_minutes = parsed.duration_minutes
+                    base_fields.append(Movie.duration_minutes)
+                if parsed.series_name:
+                    locked.series = Movie.resolve_series(parsed.series_name)
+                    base_fields.append(Movie.series)
+                locked.save(only=base_fields)
+
+                if actors and locked_owners.get(MOVIE_ACTOR_LIST_FIELD) in allowed_owners:
+                    MovieActor.delete().where(MovieActor.movie == locked.id).execute()
+                    link_movie_actors(locked, actors)
+                    updated_relation_owners.append(MOVIE_ACTOR_LIST_FIELD)
+
+                if parsed.tags:
+                    MovieTag.delete().where(MovieTag.movie == locked.id).execute()
+                    link_movie_tags(locked, parsed.tags)
+
+                images_changed = False
+                explicit_thin_updated = False
+                cover_unlocked = locked_owners.get("cover_image") in allowed_owners
+                if cover_task is not None and cover_unlocked:
+                    new_cover = image_service.persist_prepared_image(cover_task)
+                    if new_cover is not None:
+                        locked.cover_image = new_cover
+                        locked.cover_image_search_index_status = (
+                            Movie.COVER_IMAGE_SEARCH_INDEX_STATUS_PENDING
+                        )
+                        save_fields = [
+                            Movie.cover_image,
+                            Movie.cover_image_search_index_status,
+                        ]
+                        if payload.poster_matches_cover:
+                            locked.thin_cover_image = new_cover
+                            save_fields.append(Movie.thin_cover_image)
+                            explicit_thin_updated = True
+                            if old_thin_cover is not None and old_thin_cover.id != new_cover.id:
+                                obsolete_by_id[old_thin_cover.id] = old_thin_cover
+                        locked.save(only=save_fields)
+                        images_changed = True
+                        updated_relation_owners.append("cover_image")
+                        if old_cover is not None and old_cover.id != new_cover.id:
+                            obsolete_by_id[old_cover.id] = old_cover
+
+                if thin.generated_task is not None and cover_unlocked:
+                    new_thin = image_service.persist_prepared_image(thin.generated_task)
+                    if new_thin is not None:
+                        locked.thin_cover_image = new_thin
+                        locked.save(only=[Movie.thin_cover_image])
+                        images_changed = True
+                        explicit_thin_updated = True
+                        updated_relation_owners.append("cover_image")
+                        if old_thin_cover is not None and old_thin_cover.id != new_thin.id:
+                            obsolete_by_id[old_thin_cover.id] = old_thin_cover
+
+                if plot_tasks and locked_owners.get("plot_images") in allowed_owners:
+                    MoviePlotImage.delete().where(
+                        MoviePlotImage.movie == locked.id
+                    ).execute()
+                    attach_movie_plot_images(locked, image_service, plot_tasks)
+                    images_changed = True
+                    updated_relation_owners.append("plot_images")
+                    for link in old_plot_links:
+                        obsolete_by_id[link.image.id] = link.image
+                    old_plot_image_ids = [link.id for link in old_plot_links]
+
+                protected_fields: dict[str, str] = {}
+                if parsed.title.strip():
+                    protected_fields["title"] = parsed.title
+                if parsed.summary.strip():
+                    protected_fields["summary"] = parsed.summary
+                if parsed.maker_name:
+                    protected_fields["maker_name"] = parsed.maker_name
+                if parsed.director_name:
+                    protected_fields["director_name"] = parsed.director_name
+                apply_movie_nfo_updates(
+                    locked,
+                    protected_fields,
+                    relation_fields=updated_relation_owners,
+                    lock_owner=payload.lock_nfo_metadata,
+                )
+                movie_translation_service.sync_refreshed_movie_source_text(
+                    locked,
+                    raw_title=parsed.title,
+                    raw_summary=parsed.summary,
+                )
+                movie_collection_rule_service.evaluate_and_apply_for_movie(locked)
+
+                for media_id, nfo_fp in payload.media_nfo_fingerprints:
+                    Media.update(
+                        nfo_fingerprint=nfo_fp,
+                        updated_at=utc_now_for_db(),
+                    ).where(Media.id == media_id).execute()
+
+                movie_id = locked.id
+
+            if images_changed:
+                finalize_movie_image_updates(
+                    movie_id,
+                    movie_number,
+                    image_service,
+                    obsolete_images=list(obsolete_by_id.values()),
+                    old_plot_image_ids=old_plot_image_ids,
+                    refresh_thin_cover=(not explicit_thin_updated) and cover_unlocked,
+                )
+
+    logger.info(
+        "Movie metadata refresh from local NFO finished movie_id={} movie_number={} library_id={}",
+        movie_id,
+        movie_number,
+        payload.library_id,
+    )
+    return Movie.get_by_id(movie_id)
 
 
 def _refresh_movie_records(

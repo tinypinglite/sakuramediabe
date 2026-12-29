@@ -25,7 +25,12 @@ from src.model import (
     PlaylistMovie,
     get_database,
 )
-from src.schema.catalog.movies import MovieListStatus, MovieWatchStatus, TagMatchMode
+from src.schema.catalog.movies import (
+    MovieListStatus,
+    MovieSubtitleStatus,
+    MovieWatchStatus,
+    TagMatchMode,
+)
 from src.schema.collections.playlists import (
     PlaylistCreateRequest,
     PlaylistMovieBatchAddResponse,
@@ -185,6 +190,7 @@ def _smart_movie_filters(saved: SmartPlaylistFilterResource) -> dict:
         "status_match": saved.status_match,
         "watch_statuses": saved.watch_statuses or None,
         "watch_match": saved.watch_match,
+        "subtitle_status": saved.subtitle_status,
         "collection_type": saved.collection_type,
         "number_source": saved.number_source,
         "years": saved.years,
@@ -349,6 +355,7 @@ def list_playlist_movies(
     status_match: TagMatchMode | None = None,
     watch_statuses: list[MovieWatchStatus] | None = None,
     watch_match: TagMatchMode | None = None,
+    subtitle_status: MovieSubtitleStatus | None = None,
     years: list[int] | None = None,
     resolutions: list[str] | None = None,
     tag_ids: list[int] | None = None,
@@ -385,6 +392,7 @@ def list_playlist_movies(
         "status_match": status_match,
         "watch_statuses": effective_watch_statuses,
         "watch_match": watch_match,
+        "subtitle_status": subtitle_status,
         "years": years,
         "resolutions": effective_resolutions,
         "tag_ids": tag_ids,
@@ -438,6 +446,9 @@ def list_playlist_movies(
                 "tag_ids",
                 "media_tag_ids",
             )
+        ) or temporary_filters.get("subtitle_status") not in (
+            None,
+            MovieSubtitleStatus.ALL,
         ):
             base_query = base_query.where(
                 Movie.id.in_(

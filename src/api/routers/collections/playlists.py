@@ -7,7 +7,12 @@ from src.api.routers._utils import (
     parse_csv_texts_allow_empty,
 )
 from src.api.routers.deps import db_deps, get_current_user
-from src.schema.catalog.movies import MovieListStatus, MovieWatchStatus, TagMatchMode
+from src.schema.catalog.movies import (
+    MovieListStatus,
+    MovieSubtitleStatus,
+    MovieWatchStatus,
+    TagMatchMode,
+)
 from src.schema.collections.playlists import (
     PlaylistCreateRequest,
     PlaylistMovieBatchAddRequest,
@@ -68,6 +73,7 @@ def list_playlist_movies(
     watch_status: MovieWatchStatus | None = Query(default=None),
     watch_statuses: str | None = Query(default=None),
     watch_match: TagMatchMode | None = Query(default=None),
+    subtitle_status: MovieSubtitleStatus | None = Query(default=None),
     statuses: str | None = Query(default=None),
     status_match: TagMatchMode | None = Query(default=None),
     year: str | None = Query(default=None),
@@ -102,6 +108,7 @@ def list_playlist_movies(
         ),
         watch_statuses=parsed_watch_statuses,
         watch_match=watch_match,
+        subtitle_status=subtitle_status,
         statuses=parse_csv_enums_allow_empty(
             statuses,
             MovieListStatus,

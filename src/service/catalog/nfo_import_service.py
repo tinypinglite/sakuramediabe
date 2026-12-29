@@ -192,7 +192,7 @@ def match_sidecar_images(
     return cover_entry, poster_entry, plots
 
 
-def _validate_image_bytes(raw: bytes, filename: str) -> tuple[bytes, str] | None:
+def validate_sidecar_image_bytes(raw: bytes, filename: str) -> tuple[bytes, str] | None:
     if not raw or len(raw) > MAX_SIDECAR_IMAGE_BYTES:
         return None
     suffix = PurePosixPath(filename).suffix.lower()
@@ -290,7 +290,7 @@ def _pack_movie_sidecar_images(
     return cover_image, thin_image, plot_images
 
 
-def _resolve_nfo_actors(
+def resolve_nfo_actors(
     actor_names: Sequence[str], *, lookup: ActorLookupIndex
 ) -> list[Actor]:
     """优先按已有规范名/别名（含繁简变体）复用演员，防 NFO 制造重复人名。"""
@@ -338,7 +338,7 @@ def import_movie_from_nfo(
     if cover_entry is not None:
         raw = read_bytes(cover_entry, MAX_SIDECAR_IMAGE_BYTES)
         if raw is not None:
-            cover_bytes = _validate_image_bytes(raw, cover_entry.name)
+            cover_bytes = validate_sidecar_image_bytes(raw, cover_entry.name)
     if poster_entry is not None:
         if (
             cover_entry is not None
@@ -349,16 +349,16 @@ def import_movie_from_nfo(
         else:
             raw = read_bytes(poster_entry, MAX_SIDECAR_IMAGE_BYTES)
             if raw is not None:
-                poster_bytes = _validate_image_bytes(raw, poster_entry.name)
+                poster_bytes = validate_sidecar_image_bytes(raw, poster_entry.name)
     for plot_entry in plot_entries:
         raw = read_bytes(plot_entry, MAX_SIDECAR_IMAGE_BYTES)
         if raw is None:
             continue
-        validated = _validate_image_bytes(raw, plot_entry.name)
+        validated = validate_sidecar_image_bytes(raw, plot_entry.name)
         if validated is not None:
             plot_bytes_list.append(validated)
 
-    actors = _resolve_nfo_actors(parsed.actors, lookup=actor_lookup)
+    actors = resolve_nfo_actors(parsed.actors, lookup=actor_lookup)
     cover_img, thin_img, plot_imgs = _pack_movie_sidecar_images(
         movie_number=parsed.movie_number,
         cover_bytes=cover_bytes,
@@ -471,5 +471,7 @@ __all__ = [
     "load_nfo_for_entry",
     "match_sidecar_images",
     "match_sidecar_nfo",
+    "resolve_nfo_actors",
     "strip_multipart_suffix",
+    "validate_sidecar_image_bytes",
 ]
