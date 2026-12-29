@@ -494,6 +494,7 @@
   "tasks.movie_translation_sync.progress.starting": "Movie title and summary translation · Scanning pending movies",
   "tasks.movie_translation_sync.progress.running": "Movie title and summary translation · Processed {current}/{total} · Translated fields {translated} · Failed {failed}",
   "tasks.movie_translation_sync.progress.completed": "Movie title and summary translation completed · Total {total} · Translated fields {translated} · Failed {failed}",
+  "errors.movie_translation_sync_running": "Movie translation task is currently running; wait for it to finish or cancel it before resetting",
   "tasks.movie_collection_recalculate.name": "Recalculate movie collection rules",
   "tasks.movie_collection_recalculate.progress.running": "Recalculating collection rules · {current}/{total} · Marked {marked} · Restored {restored}",
   "tasks.movie_collection_recalculate.progress.completed": "Collection recalculation completed · Total {total} · Marked {marked} · Restored {restored} · Skipped {skipped}",

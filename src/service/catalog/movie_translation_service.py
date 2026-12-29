@@ -7,9 +7,10 @@ from collections.abc import Collection
 from typing import Any
 
 from loguru import logger
-from peewee import IntegrityError
+from peewee import Case, IntegrityError, fn
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.common.errors import ApiError
 from src.common.runtime_time import utc_now_for_db
 from src.i18n import translate
 from src.model import (
@@ -25,14 +26,17 @@ from src.model import (
     TRANSLATION_STATUS_SKIPPED,
     TRANSLATION_STATUS_TRANSLATED,
     Actor,
+    BackgroundTaskRun,
     Movie,
     MovieActor,
     MovieTranslation,
+    get_database,
 )
 from src.schema.system.movie_translation import (
     MovieTranslateResultResource,
     MovieTranslationTestRequest,
     MovieTranslationTestResource,
+    TranslationTargetLanguage,
 )
 from src.service.catalog import movie_service, movie_translation_settings_service
 from src.service.catalog.movie_translation_client import (
@@ -50,6 +54,7 @@ from src.service.catalog.ownership_gateway import (
 from src.service.catalog.plugin_sources import MetadataSourceService
 from src.service.helpers import find_movie_by_number
 from src.service.system.activity.task_execution import raise_if_task_cancelled
+from src.service.system.activity.task_runs import ACTIVE_TASK_RUN_STATES
 
 MOVIE_SUMMARY_BACKFILL_TASK_KEY = "movie_summary_backfill"
 MOVIE_TRANSLATION_SYNC_TASK_KEY = "movie_translation_sync"
@@ -58,6 +63,10 @@ MAX_ATTEMPTS = 5
 _FEMALE_GENDER = 1
 _CONSECUTIVE_BACKFILL_RATE_LIMIT_ABORT = 3
 _RATE_LIMIT_MARKERS = ("429", "403", "rate limit", "too many requests")
+_TEST_SYSTEM_PROMPTS: dict[TranslationTargetLanguage, str] = {
+    "zh-CN": "将下面短语翻译为简体中文，只输出结果本身。",
+    "en": "Translate the following phrase into English. Output only the translation.",
+}
 _TERMINAL_BACKFILL_STATUSES = (
     BACKFILL_STATUS_FOUND,
     BACKFILL_STATUS_NOT_FOUND,
@@ -84,10 +93,10 @@ def _release_year(movie: Movie) -> int | None:
     return movie.release_date.year if movie.release_date is not None else None
 
 
-def _load_prompts() -> dict[str, str]:
+def _load_prompts(target_language: TranslationTargetLanguage) -> dict[str, str]:
     return {
-        "title": load_translation_prompt("title"),
-        "summary": load_translation_prompt("summary"),
+        "title": load_translation_prompt("title", target_language),
+        "summary": load_translation_prompt("summary", target_language),
     }
 
 
@@ -217,7 +226,7 @@ def sync_refreshed_movie_source_text(
     raw_title: str,
     raw_summary: str,
 ) -> None:
-    """刷新影片元数据时比对新旧原文：不覆盖已翻中文，原文变化则自动重标待翻。"""
+    """刷新影片元数据时比对新旧原文：不覆盖已翻内容，原文变化则自动重标待翻。"""
     owners = movie.field_owners or {}
     incoming = {"title": (raw_title or "").strip(), "summary": (raw_summary or "").strip()}
     row = MovieTranslation.get_or_none(MovieTranslation.movie == movie.id)
@@ -609,7 +618,7 @@ def run_translation_sync(
 
     total = len(work_items)
     if work_items:
-        prompts = _load_prompts()
+        prompts = _load_prompts(validated.target_language)
         factory = client_factory or OpenAITranslationClient
         try:
             with factory(validated) as client:
@@ -698,7 +707,7 @@ def translate_single_movie(
             summary_backfilled = True
             row.save(only=_reset_summary_translation_fields(row, fetched_summary))
 
-    prompts = _load_prompts()
+    prompts = _load_prompts(validated.target_language)
     factory = client_factory or OpenAITranslationClient
     translated = {"title": False, "summary": False}
     errors: list[str] = []
@@ -746,6 +755,61 @@ def translate_single_movie(
     )
 
 
+def reset_translation_states() -> int:
+    """将内置翻译托管且含原文的翻译状态重置为待翻译，不改动影片主表与补简介状态。"""
+    active_sync = (
+        BackgroundTaskRun.select(BackgroundTaskRun.id)
+        .where(
+            BackgroundTaskRun.task_key == MOVIE_TRANSLATION_SYNC_TASK_KEY,
+            BackgroundTaskRun.state.in_(ACTIVE_TASK_RUN_STATES),
+        )
+        .exists()
+    )
+    if active_sync:
+        raise ApiError(
+            409,
+            "movie_translation_sync_running",
+            translate("errors.movie_translation_sync_running"),
+        )
+
+    updates: dict[Any, Any] = {
+        MovieTranslation.translated_at: None,
+        MovieTranslation.updated_at: utc_now_for_db(),
+    }
+    reset_conditions = []
+    for field_name in ("title", "summary"):
+        raw_col = getattr(MovieTranslation, f"raw_{field_name}")
+        status_col = getattr(MovieTranslation, f"{field_name}_status")
+        attempts_col = getattr(MovieTranslation, f"{field_name}_attempts")
+        error_col = getattr(MovieTranslation, f"{field_name}_error")
+        owner = fn.jsonb_extract_path_text(Movie.field_owners, field_name)
+        cond = (
+            (fn.BTRIM(raw_col) != "")
+            & (owner.is_null(True) | (owner == TRANSLATION_FIELD_OWNER))
+            & (
+                (status_col != TRANSLATION_STATUS_PENDING)
+                | (attempts_col != 0)
+                | (error_col != "")
+            )
+        )
+        reset_conditions.append(cond)
+        updates[status_col] = Case(None, ((cond, TRANSLATION_STATUS_PENDING),), status_col)
+        updates[attempts_col] = Case(None, ((cond, 0),), attempts_col)
+        updates[error_col] = Case(None, ((cond, ""),), error_col)
+
+    with get_database().atomic():
+        return (
+            MovieTranslation.update(updates)
+            .from_(Movie)
+            .where(
+                Movie.id == MovieTranslation.movie,
+                Movie.is_blacklisted == False,
+                reset_conditions[0] | reset_conditions[1],
+            )
+            .execute()
+        )
+
+
 def test_translation_connection(
     payload: MovieTranslationTestRequest | None = None,
     *,
@@ -762,7 +826,7 @@ def test_translation_connection(
         with factory(config) as client:
             output = normalize_translation(
                 client.translate(
-                    system_prompt="将下面短语翻译为简体中文，只输出结果本身。",
+                    system_prompt=_TEST_SYSTEM_PROMPTS[config.target_language],
                     source_text="こんにちは",
                 )
             )

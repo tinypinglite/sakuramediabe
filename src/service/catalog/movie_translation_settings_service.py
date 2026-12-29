@@ -26,6 +26,7 @@ from src.model import (
     DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
     DEFAULT_TRANSLATION_MODEL,
     DEFAULT_TRANSLATION_REASONING_EFFORT,
+    DEFAULT_TRANSLATION_TARGET_LANGUAGE,
     DEFAULT_TRANSLATION_TIMEOUT_SECONDS,
     MovieTranslationSettings,
     get_database,
@@ -36,6 +37,7 @@ from src.schema.system.movie_translation import (
     MovieTranslationTestRequest,
     TranslationApiType,
     TranslationReasoningEffort,
+    TranslationTargetLanguage,
 )
 
 DEEPSEEK_API_HOST = "api.deepseek.com"
@@ -45,6 +47,7 @@ _VALID_API_TYPES: frozenset[str] = frozenset({"chat_completions", "responses"})
 _VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
     {"none", "low", "medium", "high", "max", "auto"}
 )
+_VALID_TARGET_LANGUAGES: frozenset[str] = frozenset({"zh-CN", "en"})
 _MAX_API_KEY_LENGTH = 512
 _MAX_BASE_URL_LENGTH = 1024
 _MAX_MODEL_LENGTH = 255
@@ -60,6 +63,7 @@ class EffectiveTranslationConfig:
     reasoning_effort: TranslationReasoningEffort
     timeout_seconds: float
     min_release_year: int | None
+    target_language: TranslationTargetLanguage = DEFAULT_TRANSLATION_TARGET_LANGUAGE
 
 
 _DEFAULT_EFFECTIVE_CONFIG = EffectiveTranslationConfig(
@@ -71,6 +75,7 @@ _DEFAULT_EFFECTIVE_CONFIG = EffectiveTranslationConfig(
     reasoning_effort=DEFAULT_TRANSLATION_REASONING_EFFORT,
     timeout_seconds=float(DEFAULT_TRANSLATION_TIMEOUT_SECONDS),
     min_release_year=DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
+    target_language=DEFAULT_TRANSLATION_TARGET_LANGUAGE,
 )
 _CONFIG_FIELDS = tuple(asdict(_DEFAULT_EFFECTIVE_CONFIG))
 
@@ -141,12 +146,15 @@ def _validate_effective_config(
     reasoning_effort: str,
     timeout_seconds: float,
     min_release_year: int | None,
+    target_language: str = DEFAULT_TRANSLATION_TARGET_LANGUAGE,
     require_target: bool,
 ) -> EffectiveTranslationConfig:
     if api_type not in _VALID_API_TYPES:
         _invalid(f"不支持的 API 类型: {api_type}")
     if reasoning_effort not in _VALID_REASONING_EFFORTS:
         _invalid(f"不支持的思考强度: {reasoning_effort}")
+    if target_language not in _VALID_TARGET_LANGUAGES:
+        _invalid(f"不支持的翻译目标语言: {target_language}")
     if not (0 < timeout_seconds <= 300):
         _invalid("翻译超时必须在 (0, 300] 秒之间")
     if min_release_year is not None and not (1950 <= min_release_year <= 2100):
@@ -169,6 +177,7 @@ def _validate_effective_config(
         reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
         timeout_seconds=float(timeout_seconds),
         min_release_year=min_release_year,
+        target_language=target_language,  # type: ignore[arg-type]
     )
 
 
@@ -188,6 +197,11 @@ def _row_to_config(row: MovieTranslationSettings) -> EffectiveTranslationConfig:
         ),  # type: ignore[arg-type]
         timeout_seconds=float(row.timeout_seconds or DEFAULT_TRANSLATION_TIMEOUT_SECONDS),
         min_release_year=row.min_release_year,
+        target_language=(
+            row.target_language
+            if row.target_language in _VALID_TARGET_LANGUAGES
+            else DEFAULT_TRANSLATION_TARGET_LANGUAGE
+        ),  # type: ignore[arg-type]
     )
 
 
@@ -278,6 +292,7 @@ def _matches_effective_config(
         row.reasoning_effort or DEFAULT_TRANSLATION_REASONING_EFFORT,
         float(row.timeout_seconds or DEFAULT_TRANSLATION_TIMEOUT_SECONDS),
         row.min_release_year,
+        row.target_language or DEFAULT_TRANSLATION_TARGET_LANGUAGE,
     ) == (
         config.enabled,
         config.api_key,
@@ -287,6 +302,7 @@ def _matches_effective_config(
         config.reasoning_effort,
         config.timeout_seconds,
         config.min_release_year,
+        config.target_language,
     )
 
 

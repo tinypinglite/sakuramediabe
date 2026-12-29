@@ -11,6 +11,7 @@ from src.schema.common.base import SchemaModel
 
 TranslationApiType = Literal["chat_completions", "responses"]
 TranslationReasoningEffort = Literal["none", "low", "medium", "high", "max", "auto"]
+TranslationTargetLanguage = Literal["zh-CN", "en"]
 TranslationFieldStatus = Literal[
     "pending",
     "translated",
@@ -37,6 +38,7 @@ class MovieTranslationSettingsResource(SchemaModel):
     reasoning_effort: TranslationReasoningEffort
     timeout_seconds: float
     min_release_year: int | None = None
+    target_language: TranslationTargetLanguage = "zh-CN"
     updated_at: datetime | None = None
 
 
@@ -51,6 +53,7 @@ class MovieTranslationSettingsUpdateRequest(SchemaModel):
     timeout_seconds: float | None = Field(default=None, gt=0, le=300)
     # 显式传 null 可关闭年份下限过滤。
     min_release_year: int | None = None
+    target_language: TranslationTargetLanguage | None = None
 
 
 class MovieTranslationTestRequest(SchemaModel):
@@ -62,6 +65,7 @@ class MovieTranslationTestRequest(SchemaModel):
     api_type: TranslationApiType | None = None
     reasoning_effort: TranslationReasoningEffort | None = None
     timeout_seconds: float | None = Field(default=None, gt=0, le=300)
+    target_language: TranslationTargetLanguage | None = None
 
 
 class MovieTranslationTestResource(SchemaModel):
@@ -70,6 +74,10 @@ class MovieTranslationTestResource(SchemaModel):
     sample_output: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+
+
+class MovieTranslationResetResource(SchemaModel):
+    reset_count: int = 0
 
 
 class MovieTranslateRequest(SchemaModel):
