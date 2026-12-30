@@ -294,6 +294,7 @@
   "errors.rating_dimensions_empty": "Set up rating dimensions first",
   "errors.rating_value_out_of_range": "Rating value is outside the dimension range",
   "errors.readonly_config_key": "This configuration key is read-only",
+  "errors.external_scan_subtitle_readonly": "Subtitles synced from external scan libraries cannot be deleted directly. Update the source file and refresh instead",
   "errors.subtitle_not_found": "Subtitle not found",
   "errors.tag_not_found": "Tag not found",
   "errors.task_conflict": "The task conflicts with the current state",

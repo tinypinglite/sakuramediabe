@@ -12,6 +12,7 @@ class MovieSubtitleItemResource(SchemaModel):
     url: str
     created_at: datetime
     file_name: str
+    source_kind: str = "legacy"
 
 
 class MovieSubtitleListResource(SchemaModel):

@@ -264,7 +264,11 @@ def _is_portrait_image(image_bytes: bytes) -> bool:
 
 
 def _build_generated_thin_cover_task(
-    movie_number: str, extension: str, *, token: str | None = None
+    movie_number: str,
+    extension: str,
+    *,
+    token: str | None = None,
+    image_url: str = "",
 ) -> ImagePersistTask:
     normalized_extension = _normalize_image_extension(extension)
     suffix = f"-{token}" if token else ""
@@ -273,7 +277,7 @@ def _build_generated_thin_cover_task(
     ).as_posix()
     return ImagePersistTask(
         image_type="thin_cover",
-        image_url="",
+        image_url=image_url,
         relative_path=relative_path,
         absolute_path=media_image_root_path() / relative_path,
     )
@@ -523,14 +527,29 @@ class MovieImageService:
         cover: str | None,
         plots: Sequence[str],
         *,
+        thin_cover: str | None = None,
         generate_thin_cover: bool = True,
     ):
-        """将插件交付的本地封面/剧照在临时目录校验后带随机 token 迁入资产目录；未落库时直接删散落文件。"""
+        """将本地封面/薄封面/剧照在临时目录校验后带随机 token 迁入资产目录；未落库时直接删散落文件。"""
         token = uuid4().hex
         cover_task, plot_tasks = _build_movie_image_tasks(
             movie_number, cover, list(dict.fromkeys(plots)), token=token
         )
-        tasks = [task for task in (cover_task, *plot_tasks) if task is not None]
+        explicit_thin_task = (
+            _build_generated_thin_cover_task(
+                movie_number,
+                Path(thin_cover).suffix or ".jpg",
+                token=token,
+                image_url=thin_cover,
+            )
+            if thin_cover
+            else None
+        )
+        tasks = [
+            task
+            for task in (cover_task, explicit_thin_task, *plot_tasks)
+            if task is not None
+        ]
         root = media_image_root_path()
         root.mkdir(parents=True, exist_ok=True)
         temp_root = Path(tempfile.mkdtemp(prefix="metadata-", dir=root))
@@ -545,7 +564,9 @@ class MovieImageService:
                 with PillowImage.open(temp_path) as image:
                     image.load()
                 staged_tasks.append(task)
-            if generate_thin_cover:
+            if explicit_thin_task is not None:
+                thin = ThinCoverResolution(generated_task=explicit_thin_task)
+            elif generate_thin_cover:
                 cover_bytes = (
                     (temp_root / cover_task.relative_path).read_bytes()
                     if cover_task is not None

@@ -19,6 +19,7 @@ from src.schema.catalog.movies import (
     MovieListItemResource,
     MovieListStatus,
     MovieNumberSource,
+    MovieSubtitleStatus,
     MovieWatchStatus,
     TagMatchMode,
 )
@@ -43,6 +44,7 @@ class SmartPlaylistFilterResource(SchemaModel):
     status_match: TagMatchMode = TagMatchMode.OR
     watch_statuses: list[MovieWatchStatus] = Field(default_factory=list)
     watch_match: TagMatchMode = TagMatchMode.OR
+    subtitle_status: MovieSubtitleStatus = MovieSubtitleStatus.ALL
     collection_type: MovieCollectionType = MovieCollectionType.ALL
     number_source: MovieNumberSource = MovieNumberSource.ALL
     sort: str | None = None

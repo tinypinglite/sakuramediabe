@@ -29,6 +29,7 @@ from src.model import (
     MovieSeries,
     MovieTag,
     RatingDimension,
+    Subtitle,
     Tag,
     get_database,
 )
@@ -45,6 +46,7 @@ from src.schema.catalog.movies import (
     MovieNumberParseResponse,
     MovieNumberSource,
     MovieSeriesOptionResource,
+    MovieSubtitleStatus,
     MovieWatchProgressResource,
     MovieWatchStatus,
     TagMatchMode,
@@ -363,6 +365,7 @@ class MovieListFilter:
     watch_status: MovieWatchStatus = MovieWatchStatus.ALL
     watch_statuses: list[MovieWatchStatus] | None = None
     watch_match: TagMatchMode = TagMatchMode.OR
+    subtitle_status: MovieSubtitleStatus = MovieSubtitleStatus.ALL
     collection_type: MovieCollectionType = MovieCollectionType.ALL
     series_id: int | None = None
     series_ids: list[int] | None = None
@@ -672,6 +675,15 @@ def filtered_movies_query(filters: MovieListFilter | None = None, **kwargs):
             filtered_query = filtered_query.where(
                 _combine_conditions(conditions, match_mode)
             )
+
+    if f.subtitle_status == MovieSubtitleStatus.HAS_SUBTITLE:
+        filtered_query = filtered_query.where(
+            fn.EXISTS(Subtitle.select(Subtitle.id).where(Subtitle.movie == Movie.id))
+        )
+    elif f.subtitle_status == MovieSubtitleStatus.NO_SUBTITLE:
+        filtered_query = filtered_query.where(
+            ~fn.EXISTS(Subtitle.select(Subtitle.id).where(Subtitle.movie == Movie.id))
+        )
 
     if f.collection_type == MovieCollectionType.SINGLE:
         filtered_query = filtered_query.where(Movie.is_collection == False)

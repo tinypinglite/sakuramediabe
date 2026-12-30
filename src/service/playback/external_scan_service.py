@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -40,6 +41,7 @@ from src.model import (
     MediaLibrary,
     MediaThumbnail,
     Movie,
+    StorageConnection,
     VideoItem,
     get_database,
 )
@@ -67,7 +69,9 @@ from src.service.catalog.nfo_import_service import (
     match_sidecar_images,
     match_sidecar_nfo,
     strip_multipart_suffix,
+    validate_sidecar_image_bytes,
 )
+from src.service.catalog.nfo_parser import ParsedMovieNfo
 from src.service.catalog.plugin_sources import (
     MetadataSourceError,
     MetadataSourceService,
@@ -368,47 +372,118 @@ def generate_unmatched_preview_image(
         return None
 
 
-def _import_matching_subtitles(
+def _subtitle_entry_fingerprint(entry: ExternalScanEntry) -> str:
+    """基于大小、修改时间或内容哈希生成外扫字幕轻量指纹。"""
+    stamp = (
+        entry.content_sha1
+        or entry.content_md5
+        or (
+            str(int(entry.modified_at.timestamp() * 1_000_000))
+            if entry.modified_at is not None
+            else "0"
+        )
+    )
+    return f"{entry.size_bytes}:{stamp}"[:128]
+
+
+def _match_sidecar_subtitles(
     *,
-    storage: Any,
-    movie: Movie,
+    movie_number: str,
     video_entry: ExternalScanEntry,
     sidecars: DirSidecarIndex,
-) -> None:
+) -> list[ExternalScanEntry]:
     if not sidecars.subtitles:
-        return
+        return []
     stem = PurePosixPath(video_entry.name).stem.casefold()
     base_stem = strip_multipart_suffix(stem).casefold()
+    matched_entries: list[ExternalScanEntry] = []
     for sub in sidecars.subtitles:
         sub_stem = PurePosixPath(sub.name).stem.casefold()
         matched = (
             sub_stem == stem
-            or sub_stem.startswith(f"{stem}.")
             or sub_stem == base_stem
-            or sub_stem.startswith(f"{base_stem}.")
+            or sub_stem.startswith((f"{stem}.", f"{base_stem}."))
             or (
                 sidecars.is_dedicated_single_movie_dir
-                and subtitle_matches_movie_number(sub.name, movie.movie_number)
+                and subtitle_matches_movie_number(sub.name, movie_number)
             )
         )
-        if not matched:
-            continue
-        raw = _safe_read_sidecar(
-            storage, sub, movie_subtitle_service.MAX_SUBTITLE_CONTENT_BYTES
+        if matched:
+            matched_entries.append(sub)
+    return matched_entries
+
+
+def _build_external_subtitle_candidates(
+    *,
+    root_key: str,
+    movie_number: str,
+    video_entry: ExternalScanEntry,
+    sidecars: DirSidecarIndex,
+) -> list[movie_subtitle_service.ExternalSubtitleCandidate]:
+    return [
+        movie_subtitle_service.ExternalSubtitleCandidate(
+            source_key=f"{root_key}:{sub.relative_path}",
+            file_name=sub.name,
+            fingerprint=_subtitle_entry_fingerprint(sub),
+            source_ref=dict(sub.source_ref),
         )
-        if raw is None:
+        for sub in _match_sidecar_subtitles(
+            movie_number=movie_number,
+            video_entry=video_entry,
+            sidecars=sidecars,
+        )
+    ]
+
+
+def _sync_external_subtitle_buckets(
+    *,
+    storage: Any,
+    library_id: int,
+    candidates_by_movie: dict[str, dict[str, movie_subtitle_service.ExternalSubtitleCandidate]],
+    skipped_movies: set[str],
+    protected_root_keys: set[str],
+) -> None:
+    target_numbers = sorted(set(candidates_by_movie) - skipped_movies)
+    if not target_numbers:
+        return
+    movies_by_number = {
+        movie.movie_number: movie
+        for movie in Movie.select().where(Movie.movie_number.in_(target_numbers))
+    }
+
+    def _read_candidate(
+        candidate: movie_subtitle_service.ExternalSubtitleCandidate, max_bytes: int
+    ) -> bytes | None:
+        return _safe_read_sidecar(
+            storage,
+            ExternalScanEntry(
+                source_ref=candidate.source_ref,
+                relative_path=candidate.source_key,
+                name=candidate.file_name,
+                kind="subtitle",
+                size_bytes=0,
+                modified_at=None,
+            ),
+            max_bytes,
+        )
+
+    for movie_number in target_numbers:
+        movie = movies_by_number.get(movie_number)
+        if movie is None:
             continue
         try:
-            movie_subtitle_service.import_subtitle_content(
-                movie.movie_number,
-                raw,
-                sub.name,
+            movie_subtitle_service.sync_external_movie_subtitles(
+                movie,
+                library_id=library_id,
+                candidates=list(candidates_by_movie[movie_number].values()),
+                read_bytes=_read_candidate,
+                protected_root_keys=protected_root_keys,
             )
         except Exception as exc:
-            logger.debug(
-                "External scan subtitle import skipped movie={} file={} detail={}",
+            logger.warning(
+                "External scan subtitle sync failed library_id={} movie={} detail={}",
+                library_id,
                 movie.movie_number,
-                sub.name,
                 exc,
             )
 
@@ -776,23 +851,11 @@ def scan_library(
                     ),
                 )
                 for raw_entry in raw_iter:
-                    rel = _normalize_relative_path(raw_entry.relative_path)
-                    if rel is None:
-                        continue
-                    if _matches_exclude(rel, raw_entry.name, exclude_patterns):
-                        continue
-                    entry = ExternalScanEntry(
-                        source_ref=dict(raw_entry.source_ref),
-                        relative_path=rel,
-                        name=raw_entry.name,
-                        kind=raw_entry.kind,
-                        size_bytes=max(0, int(raw_entry.size_bytes or 0)),
-                        modified_at=_utc_naive(raw_entry.modified_at),
-                        external_file_id=raw_entry.external_file_id,
-                        content_md5=raw_entry.content_md5,
-                        content_sha1=raw_entry.content_sha1,
-                        content_gcid=raw_entry.content_gcid,
+                    entry = _normalize_external_entry(
+                        raw_entry, exclude_patterns=exclude_patterns
                     )
+                    if entry is None:
+                        continue
                     normalized_entries.append(entry)
                     if entry.kind == "video" and is_supported_video_file_name(entry.name):
                         if entry.size_bytes < min_size:
@@ -801,10 +864,10 @@ def scan_library(
                         if settle_seconds > 0 and entry.modified_at is not None:
                             age_seconds = (now_utc - entry.modified_at).total_seconds()
                             if 0 <= age_seconds < settle_seconds:
-                                deferred_keys.add((root.root_key, rel))
+                                deferred_keys.add((root.root_key, entry.relative_path))
                                 stats["deferred_writing"] += 1
                                 continue
-                        videos_by_key[(root.root_key, rel)] = entry
+                        videos_by_key[(root.root_key, entry.relative_path)] = entry
             except ProviderOperationError as exc:
                 # 扫描中途触发风控/断链，绝不进入 Phase 4 标失效！
                 stats["status"] = "aborted_mid_scan"
@@ -860,6 +923,32 @@ def scan_library(
         unmatched_snapshot_keys = set(videos_by_key.keys())
         unmatched_existing_by_id: dict[int, Media] = {m.id: m for m in existing_medias}
         rematch_queue: list[tuple[Media, str, ExternalScanEntry]] = []
+        subtitle_sync_enabled = (
+            supports_sidecars
+            and library.content_kind == LIBRARY_CONTENT_KIND_JAV
+            and bool(scan_cfg.get("import_sidecar_subtitles", True))
+        )
+        subtitle_candidates_by_movie: dict[
+            str, dict[str, movie_subtitle_service.ExternalSubtitleCandidate]
+        ] = {}
+        skipped_subtitle_sync_movies: set[str] = set()
+
+        def _collect_movie_subtitles(
+            movie_number: str | None,
+            root_key: str,
+            video_entry: ExternalScanEntry,
+            dir_sidecars: DirSidecarIndex,
+        ) -> None:
+            if not subtitle_sync_enabled or not movie_number:
+                return
+            bucket = subtitle_candidates_by_movie.setdefault(movie_number, {})
+            for candidate in _build_external_subtitle_candidates(
+                root_key=root_key,
+                movie_number=movie_number,
+                video_entry=video_entry,
+                sidecars=dir_sidecars,
+            ):
+                bucket[candidate.source_key] = candidate
 
         # P1: 原位精确命中 (scan_root_key, relative_path)
         for media in existing_medias:
@@ -868,6 +957,8 @@ def scan_library(
             key = (media.scan_root_key, media.relative_path)
             if key in deferred_keys:
                 unmatched_existing_by_id.pop(media.id, None)
+                if media.movie_number:
+                    skipped_subtitle_sync_movies.add(media.movie_number)
                 continue
             entry = videos_by_key.get(key)
             if entry is None:
@@ -958,6 +1049,15 @@ def scan_library(
 
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                and media.match_status == Media.MATCH_STATUS_MATCHED
+                and media.movie_number
+            ):
+                _collect_movie_subtitles(
+                    media.movie_number, media.scan_root_key, entry, dir_sidecars
+                )
+
+            if (
+                library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
                 and (
                     media.file_name != entry.name
@@ -1020,6 +1120,14 @@ def scan_library(
             for k, v in updates.items():
                 setattr(media, k, v)
             stats["relinked_by_id"] += 1
+            if (
+                library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                and media.match_status == Media.MATCH_STATUS_MATCHED
+                and media.movie_number
+            ):
+                _collect_movie_subtitles(
+                    media.movie_number, target_root_key, entry, dir_sidecars
+                )
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
@@ -1096,6 +1204,14 @@ def scan_library(
             stats["relinked_by_hash"] += 1
             if (
                 library.content_kind == LIBRARY_CONTENT_KIND_JAV
+                and media.match_status == Media.MATCH_STATUS_MATCHED
+                and media.movie_number
+            ):
+                _collect_movie_subtitles(
+                    media.movie_number, target_root_key, entry, dir_sidecars
+                )
+            if (
+                library.content_kind == LIBRARY_CONTENT_KIND_JAV
                 and media.match_status == Media.MATCH_STATUS_UNMATCHED
                 and (
                     old_name != entry.name
@@ -1105,16 +1221,21 @@ def scan_library(
                 rematch_queue.append((media, target_root_key, entry))
 
         # Phase 4: 缺失标记（只标 valid=False，绝不硬删）
-        missing_ids = [
-            m.id
+        missing_medias = [
+            m
             for m in unmatched_existing_by_id.values()
             if m.valid and m.scan_root_key not in protected_empty_roots
         ]
+        missing_ids = [m.id for m in missing_medias]
         if missing_ids:
             Media.update(valid=False, updated_at=utc_now_for_db()).where(
                 Media.id.in_(missing_ids)
             ).execute()
             stats["invalidated"] = len(missing_ids)
+            if subtitle_sync_enabled:
+                for m in missing_medias:
+                    if m.match_status == Media.MATCH_STATUS_MATCHED and m.movie_number:
+                        subtitle_candidates_by_movie.setdefault(m.movie_number, {})
 
         # Phase 5: 新增文件入库 + 待重匹配处理
         new_keys = sorted(unmatched_snapshot_keys)
@@ -1235,15 +1356,9 @@ def scan_library(
                             )
                             if media.file_hash:
                                 media_thumbnail_storage.adopt_for_media(media)
-                            if supports_sidecars and scan_cfg.get(
-                                "import_sidecar_subtitles", True
-                            ):
-                                _import_matching_subtitles(
-                                    storage=storage,
-                                    movie=movie,
-                                    video_entry=entry,
-                                    sidecars=dir_sidecars,
-                                )
+                            _collect_movie_subtitles(
+                                movie.movie_number, root_key, entry, dir_sidecars
+                            )
                             stats["added"] += 1
                             stats["matched_media_added"] += 1
                         else:
@@ -1329,15 +1444,9 @@ def scan_library(
                             media.save()
                             media_tag_service.attach_matching_tags(media, tag_rules)
                         _subscribe_scanned_movie(movie)
-                        if supports_sidecars and scan_cfg.get(
-                            "import_sidecar_subtitles", True
-                        ):
-                            _import_matching_subtitles(
-                                storage=storage,
-                                movie=movie,
-                                video_entry=entry,
-                                sidecars=dir_sidecars,
-                            )
+                        _collect_movie_subtitles(
+                            movie.movie_number, root_key, entry, dir_sidecars
+                        )
                         stats["rematched"] += 1
                         stats["matched_media_added"] += 1
                     else:
@@ -1361,6 +1470,15 @@ def scan_library(
                     f"已处理 {completed_work}/{total_work}（新增 {stats['added']} · 重匹配 {stats['rematched']}）",
                 )
 
+        if subtitle_sync_enabled and subtitle_candidates_by_movie:
+            _sync_external_subtitle_buckets(
+                storage=storage,
+                library_id=library.id,
+                candidates_by_movie=subtitle_candidates_by_movie,
+                skipped_movies=skipped_subtitle_sync_movies,
+                protected_root_keys=protected_empty_roots,
+            )
+
         # Phase 6: 写入扫描摘要
         stats["elapsed_seconds"] = round(time.monotonic() - started_at, 2)
         _save_scan_summary(library, stats, update_scan_time=True)
@@ -1370,6 +1488,305 @@ def scan_library(
             f"扫描完成：新增 {stats['added']}，重链 {stats['relinked_by_id'] + stats['relinked_by_hash']}，失效 {stats['invalidated']}，未匹配 {stats['unmatched_added']}",
         )
         return stats
+
+
+@dataclass(frozen=True)
+class _ExternalNfoRefreshPayload:
+    """单影片局部刷新时从外部扫描目录读取的 NFO 与本地图片快照。"""
+
+    library_id: int
+    parsed: ParsedMovieNfo
+    lock_nfo_metadata: bool
+    cover_bytes: tuple[bytes, str] | None
+    poster_bytes: tuple[bytes, str] | None
+    poster_matches_cover: bool
+    plot_bytes_list: tuple[tuple[bytes, str], ...]
+    media_nfo_fingerprints: tuple[tuple[int, str | None], ...]
+
+
+@dataclass(frozen=True)
+class ExternalMovieSidecarSyncResult:
+    """单影片局部目录同步结果。"""
+
+    directory_scanned: bool = False
+    subtitles_synced: bool = False
+    nfo_payload: _ExternalNfoRefreshPayload | None = None
+
+
+def _normalize_external_entry(
+    raw_entry: ExternalScanEntry,
+    *,
+    exclude_patterns: Sequence[str],
+) -> ExternalScanEntry | None:
+    rel = _normalize_relative_path(raw_entry.relative_path)
+    if rel is None or _matches_exclude(rel, raw_entry.name, exclude_patterns):
+        return None
+    return ExternalScanEntry(
+        source_ref=dict(raw_entry.source_ref),
+        relative_path=rel,
+        name=raw_entry.name,
+        kind=raw_entry.kind,
+        size_bytes=max(0, int(raw_entry.size_bytes or 0)),
+        modified_at=_utc_naive(raw_entry.modified_at),
+        external_file_id=raw_entry.external_file_id,
+        content_md5=raw_entry.content_md5,
+        content_sha1=raw_entry.content_sha1,
+        content_gcid=raw_entry.content_gcid,
+    )
+
+
+def _normalize_external_entries(
+    raw_entries: Sequence[ExternalScanEntry],
+    *,
+    exclude_patterns: Sequence[str],
+    min_video_size: int,
+) -> tuple[list[ExternalScanEntry], dict[tuple[str, str], ExternalScanEntry]]:
+    normalized: list[ExternalScanEntry] = []
+    videos_by_rel: dict[tuple[str, str], ExternalScanEntry] = {}
+    for raw_entry in raw_entries:
+        entry = _normalize_external_entry(raw_entry, exclude_patterns=exclude_patterns)
+        if entry is None:
+            continue
+        normalized.append(entry)
+        if (
+            entry.kind == "video"
+            and is_supported_video_file_name(entry.name)
+            and entry.size_bytes >= min_video_size
+        ):
+            videos_by_rel[("", entry.relative_path)] = entry
+    return normalized, videos_by_rel
+
+
+def _load_nfo_refresh_payload(
+    *,
+    library: MediaLibrary,
+    storage: Any,
+    movie: Movie,
+    media_entries: Sequence[tuple[Media, ExternalScanEntry, DirSidecarIndex]],
+    scan_cfg: dict[str, Any],
+) -> _ExternalNfoRefreshPayload | None:
+    lock_nfo = bool(scan_cfg.get("lock_nfo_metadata", True))
+    import_extrafanart = bool(scan_cfg.get("import_sidecar_extrafanart", False))
+
+    picked_parsed: ParsedMovieNfo | None = None
+    picked_video: ExternalScanEntry | None = None
+    picked_sidecars: DirSidecarIndex | None = None
+    fingerprints: list[tuple[int, str | None]] = []
+
+    for media, video_entry, dir_sidecars in media_entries:
+        nfo_entry, parsed = load_nfo_for_entry(
+            video_entry=video_entry,
+            sidecars=dir_sidecars,
+            read_bytes=lambda target, limit: _safe_read_sidecar(storage, target, limit),
+            fallback_number=movie.movie_number,
+        )
+        fingerprints.append((media.id, compute_nfo_fingerprint(nfo_entry)))
+        if picked_parsed is None and parsed is not None:
+            picked_parsed = parsed
+            picked_video = video_entry
+            picked_sidecars = dir_sidecars
+
+    if picked_parsed is None or picked_video is None or picked_sidecars is None:
+        return None
+
+    cover_entry, poster_entry, plot_entries = match_sidecar_images(
+        picked_video,
+        picked_sidecars,
+        include_extrafanart=import_extrafanart,
+    )
+    cover_bytes: tuple[bytes, str] | None = None
+    poster_bytes: tuple[bytes, str] | None = None
+    poster_matches_cover = False
+    plot_bytes_list: list[tuple[bytes, str]] = []
+
+    if cover_entry is not None:
+        raw = _safe_read_sidecar(storage, cover_entry, MAX_SIDECAR_IMAGE_BYTES)
+        if raw is not None:
+            cover_bytes = validate_sidecar_image_bytes(raw, cover_entry.name)
+    if poster_entry is not None:
+        if (
+            cover_entry is not None
+            and poster_entry.relative_path == cover_entry.relative_path
+        ):
+            poster_bytes = cover_bytes
+            poster_matches_cover = cover_bytes is not None
+        else:
+            raw = _safe_read_sidecar(storage, poster_entry, MAX_SIDECAR_IMAGE_BYTES)
+            if raw is not None:
+                poster_bytes = validate_sidecar_image_bytes(raw, poster_entry.name)
+    for plot_entry in plot_entries:
+        raw = _safe_read_sidecar(storage, plot_entry, MAX_SIDECAR_IMAGE_BYTES)
+        if raw is None:
+            continue
+        validated = validate_sidecar_image_bytes(raw, plot_entry.name)
+        if validated is not None:
+            plot_bytes_list.append(validated)
+
+    return _ExternalNfoRefreshPayload(
+        library_id=library.id,
+        parsed=picked_parsed,
+        lock_nfo_metadata=lock_nfo,
+        cover_bytes=cover_bytes,
+        poster_bytes=poster_bytes,
+        poster_matches_cover=poster_matches_cover,
+        plot_bytes_list=tuple(plot_bytes_list),
+        media_nfo_fingerprints=tuple(fingerprints),
+    )
+
+
+def sync_movie_external_sidecars(movie: Movie) -> ExternalMovieSidecarSyncResult:
+    """对单部影片在外部扫描库中的同级目录做局部同步（字幕对账 + 读取 NFO/本地图片）。"""
+    medias = list(
+        Media.select(Media, MediaLibrary, StorageConnection)
+        .join(MediaLibrary)
+        .join(StorageConnection)
+        .where(
+            Media.movie == movie.movie_number,
+            Media.valid == True,
+            Media.match_status == Media.MATCH_STATUS_MATCHED,
+            MediaLibrary.library_mode == LIBRARY_MODE_EXTERNAL_SCAN,
+            MediaLibrary.content_kind == LIBRARY_CONTENT_KIND_JAV,
+        )
+        .order_by(MediaLibrary.id.asc(), Media.id.asc())
+    )
+    if not medias:
+        return ExternalMovieSidecarSyncResult()
+
+    medias_by_library: dict[int, tuple[MediaLibrary, list[Media]]] = {}
+    for media in medias:
+        library = media.library
+        if not media_library_service.supports_external_scan_sidecars(library.provider_key):
+            continue
+        entry = medias_by_library.get(library.id)
+        if entry is None:
+            medias_by_library[library.id] = (library, [media])
+        else:
+            entry[1].append(media)
+
+    if not medias_by_library:
+        return ExternalMovieSidecarSyncResult()
+
+    directory_scanned = False
+    subtitles_synced = False
+    nfo_payload: _ExternalNfoRefreshPayload | None = None
+
+    for library, library_medias in medias_by_library.values():
+        scan_cfg = media_library_service.normalize_scan_settings(
+            provider_key=library.provider_key,
+            content_kind=library.content_kind or LIBRARY_CONTENT_KIND_JAV,
+            submitted=None,
+            previous=library.scan_settings,
+        )
+        try:
+            storage = MEDIA_PROVIDER_REGISTRY.storage_for(library_handle_for(library))
+        except (ProviderUnavailableError, ProviderOperationError) as exc:
+            logger.warning(
+                "Single-movie external sidecar sync skipped library_id={} movie={} detail={}",
+                library.id,
+                movie.movie_number,
+                exc,
+            )
+            continue
+
+        scan_dir = getattr(storage, "scan_external_media_directory", None)
+        if not callable(scan_dir):
+            logger.debug(
+                "External provider lacks single-directory scan library_id={} provider={}",
+                library.id,
+                library.provider_key,
+            )
+            continue
+
+        exclude_patterns = tuple(scan_cfg.get("exclude_patterns") or ())
+        min_size = scan_cfg.get("min_video_size_bytes")
+        if min_size is None:
+            min_size = settings.media.allowed_min_video_file_size
+
+        dir_cache: dict[
+            tuple[str, str],
+            tuple[dict[str, ExternalScanEntry], DirSidecarIndex],
+        ] = {}
+        library_scan_failed = False
+        matched_media_entries: list[tuple[Media, ExternalScanEntry, DirSidecarIndex]] = []
+        subtitle_bucket: dict[str, movie_subtitle_service.ExternalSubtitleCandidate] = {}
+
+        for media in library_medias:
+            root_key = media.scan_root_key or ""
+            rel_path = _normalize_relative_path(media.relative_path or "") or media.file_name
+            folder = _folder_of(rel_path)
+            dir_key = (root_key, folder)
+            if dir_key not in dir_cache:
+                try:
+                    raw_entries = tuple(scan_dir(media=media_handle_for(media)))
+                except Exception as exc:
+                    library_scan_failed = True
+                    logger.warning(
+                        "Single-movie directory scan failed library_id={} media_id={} movie={} detail={}",
+                        library.id,
+                        media.id,
+                        movie.movie_number,
+                        exc,
+                    )
+                    continue
+                normalized_entries, videos_by_rel = _normalize_external_entries(
+                    raw_entries,
+                    exclude_patterns=exclude_patterns,
+                    min_video_size=min_size,
+                )
+                sidecars_map = _build_sidecar_index({"": normalized_entries}, videos_by_rel)
+                dir_sidecars = sidecars_map.get(("", folder), DirSidecarIndex())
+                entries_by_rel = {item.relative_path: item for item in normalized_entries}
+                dir_cache[dir_key] = (entries_by_rel, dir_sidecars)
+
+            entries_by_rel, dir_sidecars = dir_cache[dir_key]
+            video_entry = entries_by_rel.get(rel_path) or ExternalScanEntry(
+                source_ref=dict(media.storage_ref or {}),
+                relative_path=rel_path,
+                name=media.file_name,
+                kind="video",
+                size_bytes=media.file_size_bytes or 0,
+                modified_at=None,
+                external_file_id=media.external_file_id,
+            )
+            matched_media_entries.append((media, video_entry, dir_sidecars))
+            for candidate in _build_external_subtitle_candidates(
+                root_key=root_key,
+                movie_number=movie.movie_number,
+                video_entry=video_entry,
+                sidecars=dir_sidecars,
+            ):
+                subtitle_bucket[candidate.source_key] = candidate
+
+        if not library_scan_failed and matched_media_entries:
+            directory_scanned = True
+            if bool(scan_cfg.get("import_sidecar_subtitles", True)):
+                _sync_external_subtitle_buckets(
+                    storage=storage,
+                    library_id=library.id,
+                    candidates_by_movie={movie.movie_number: subtitle_bucket},
+                    skipped_movies=set(),
+                    protected_root_keys=set(),
+                )
+                subtitles_synced = True
+
+        if (
+            nfo_payload is None
+            and matched_media_entries
+            and bool(scan_cfg.get("prefer_local_nfo", True))
+        ):
+            nfo_payload = _load_nfo_refresh_payload(
+                library=library,
+                storage=storage,
+                movie=movie,
+                media_entries=matched_media_entries,
+                scan_cfg=scan_cfg,
+            )
+
+    return ExternalMovieSidecarSyncResult(
+        directory_scanned=directory_scanned,
+        subtitles_synced=subtitles_synced,
+        nfo_payload=nfo_payload,
+    )
 
 
 def execute_scan_task(reporter, params: dict[str, Any]) -> dict[str, Any]:
@@ -1386,10 +1803,12 @@ __all__ = [
     "EMPTY_ROOT_PROTECTION_THRESHOLD",
     "EXTERNAL_LIBRARY_AUTO_SCAN_TICK_TASK_KEY",
     "EXTERNAL_LIBRARY_SCAN_TASK_KEY",
+    "ExternalMovieSidecarSyncResult",
     "enqueue_due_auto_scans",
     "enqueue_scan",
     "execute_scan_task",
     "generate_unmatched_preview_image",
     "has_due_auto_scan_libraries",
     "scan_library",
+    "sync_movie_external_sidecars",
 ]

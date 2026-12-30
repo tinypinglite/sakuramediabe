@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import date
 from typing import Any
 
@@ -202,6 +203,72 @@ def update_movie_host_unowned(movie_id: int, fields: dict[str, Any]) -> int:
         params,
     )
     return cursor.rowcount
+
+
+def apply_movie_nfo_updates(
+    locked_movie: Movie,
+    fields: dict[str, Any],
+    *,
+    relation_fields: Sequence[str] = (),
+    lock_owner: bool,
+) -> bool:
+    """在已持 FOR UPDATE 行锁的影片上写回 NFO 字段与关系归属，仅覆盖无主或 host:nfo。"""
+    if fields:
+        _validate_movie_fields(fields, allow_none=True)
+    allowed_relations = MOVIE_IMAGE_FIELDS | {MOVIE_ACTOR_LIST_FIELD}
+    unique_relations = list(dict.fromkeys(relation_fields))
+    invalid_relations = set(unique_relations) - allowed_relations
+    if invalid_relations:
+        raise ValueError(f"非 NFO 关系/图片字段: {sorted(invalid_relations)}")
+
+    owners = dict(locked_movie.field_owners or {})
+    value_updates: dict[str, Any] = {}
+    changed = False
+
+    def _sync_owner(field_name: str) -> None:
+        nonlocal changed
+        if lock_owner:
+            if owners.get(field_name) != NFO_FIELD_OWNER:
+                owners[field_name] = NFO_FIELD_OWNER
+                changed = True
+        elif owners.get(field_name) == NFO_FIELD_OWNER:
+            owners.pop(field_name, None)
+            changed = True
+
+    for name, value in fields.items():
+        if owners.get(name) not in (None, NFO_FIELD_OWNER):
+            continue
+        if getattr(locked_movie, name) != value:
+            value_updates[name] = value
+            changed = True
+        _sync_owner(name)
+
+    for name in unique_relations:
+        if owners.get(name) not in (None, NFO_FIELD_OWNER):
+            continue
+        _sync_owner(name)
+
+    if not changed:
+        return False
+
+    set_clauses = [f"{name} = %s" for name in value_updates]
+    params: list[Any] = list(value_updates.values())
+    set_clauses.extend(
+        (
+            "field_owners = %s::jsonb",
+            "mutation_revision = mutation_revision + 1",
+            "updated_at = now()",
+        )
+    )
+    params.extend((json.dumps(owners, ensure_ascii=False), locked_movie.id))
+    Movie._meta.database.execute_sql(
+        f"UPDATE {Movie._meta.table_name} SET {', '.join(set_clauses)} WHERE id = %s",
+        params,
+    )
+    for name, value in value_updates.items():
+        setattr(locked_movie, name, value)
+    locked_movie.field_owners = owners
+    return True
 
 
 def update_movie_host_translation(

@@ -45,6 +45,7 @@ from src.model import (
     Media,
     MediaLibrary,
     Movie,
+    Subtitle,
     VideoCollection,
     VideoItem,
     get_database,
@@ -551,6 +552,7 @@ def _import_sidecar_subtitles(
                 movie_number,
                 imported_file.content,
                 subtitle_source.name,
+                source_kind=Subtitle.SOURCE_KIND_IMPORT,
             )
             if result.status not in {
                 SubtitleImportStatus.IMPORTED,

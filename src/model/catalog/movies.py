@@ -361,12 +361,30 @@ MoviePlotImage.add_index(
 
 
 class Subtitle(TimestampedMixin, BaseModel):
+    SOURCE_KIND_EXTERNAL_SCAN = "external_scan"
+    SOURCE_KIND_IMPORT = "import"
+    SOURCE_KIND_PLUGIN = "plugin"
+    SOURCE_KIND_LEGACY = "legacy"
+
     movie = peewee.ForeignKeyField(Movie, backref="subtitle_items", on_delete="CASCADE")
     file_path = peewee.CharField(max_length=1024)
+    display_name = peewee.CharField(max_length=255, null=True)
+    source_kind = peewee.CharField(
+        max_length=32,
+        default=SOURCE_KIND_LEGACY,
+        constraints=[SQL("DEFAULT 'legacy'")],
+    )
+    source_library_id = peewee.IntegerField(null=True)
+    source_key = peewee.CharField(max_length=1024, null=True)
+    source_fingerprint = peewee.CharField(max_length=128, null=True)
+    content_sha256 = peewee.CharField(max_length=64, null=True)
 
     class Meta:
         table_name = "subtitle"
-        indexes = ((("movie", "file_path"), True),)
+        indexes = (
+            (("movie", "file_path"), True),
+            (("movie", "source_kind", "source_library_id"), False),
+        )
 
 
 class MovieCollectionRuleSettings(TimestampedMixin, BaseModel):
