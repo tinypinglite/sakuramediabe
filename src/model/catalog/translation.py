@@ -26,6 +26,7 @@ DEFAULT_TRANSLATION_API_TYPE = "chat_completions"
 DEFAULT_TRANSLATION_REASONING_EFFORT = "none"
 DEFAULT_TRANSLATION_TIMEOUT_SECONDS = 60.0
 DEFAULT_TRANSLATION_MIN_RELEASE_YEAR = 2015
+DEFAULT_TRANSLATION_TARGET_LANGUAGE = "zh-CN"
 
 
 class MovieTranslation(TimestampedMixin, BaseModel):
@@ -138,6 +139,13 @@ class MovieTranslationSettings(TimestampedMixin, BaseModel):
         null=True,
         default=DEFAULT_TRANSLATION_MIN_RELEASE_YEAR,
         verbose_name="批处理最早发行年份",
+    )
+    target_language = peewee.CharField(
+        max_length=16,
+        null=False,
+        default=DEFAULT_TRANSLATION_TARGET_LANGUAGE,
+        constraints=[SQL(f"DEFAULT '{DEFAULT_TRANSLATION_TARGET_LANGUAGE}'")],
+        verbose_name="翻译目标语言",
     )
 
     class Meta:

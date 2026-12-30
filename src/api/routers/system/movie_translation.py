@@ -2,6 +2,7 @@ from fastapi import APIRouter, Body, Depends
 
 from src.api.routers.deps import db_deps, get_current_user
 from src.schema.system.movie_translation import (
+    MovieTranslationResetResource,
     MovieTranslationSettingsResource,
     MovieTranslationSettingsUpdateRequest,
     MovieTranslationTestRequest,
@@ -36,3 +37,10 @@ def test_movie_translation_connection(
     payload: MovieTranslationTestRequest | None = Body(default=None),
 ):
     return movie_translation_service.test_translation_connection(payload)
+
+
+@router.post("/reset", response_model=MovieTranslationResetResource)
+def reset_movie_translations():
+    return MovieTranslationResetResource(
+        reset_count=movie_translation_service.reset_translation_states()
+    )

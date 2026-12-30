@@ -10,11 +10,19 @@ from typing import Any, Literal
 import httpx
 from typing_extensions import Self
 
+from src.schema.system.movie_translation import TranslationTargetLanguage
 from src.service.catalog.movie_translation_settings_service import (
     EffectiveTranslationConfig,
 )
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+_PROMPT_FILENAMES: dict[tuple[Literal["title", "summary"], TranslationTargetLanguage], str] = {
+    ("title", "zh-CN"): "movie_title_translation.md",
+    ("summary", "zh-CN"): "movie_summary_translation.md",
+    ("title", "en"): "movie_title_translation.en.md",
+    ("summary", "en"): "movie_summary_translation.en.md",
+}
+_NO_CONTENT_PATTERN = re.compile(r"\bNO_CONTENT\b")
 
 
 class TranslationError(RuntimeError):
@@ -63,11 +71,11 @@ def _is_model_error(response: httpx.Response) -> bool:
     )
 
 
-def load_translation_prompt(field: Literal["title", "summary"]) -> str:
-    filename = {
-        "title": "movie_title_translation.md",
-        "summary": "movie_summary_translation.md",
-    }[field]
+def load_translation_prompt(
+    field: Literal["title", "summary"],
+    target_language: TranslationTargetLanguage = "zh-CN",
+) -> str:
+    filename = _PROMPT_FILENAMES[(field, target_language)]
     prompt = (PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
     if not prompt:
         raise RuntimeError(f"翻译提示词为空: {filename}")
@@ -75,9 +83,11 @@ def load_translation_prompt(field: Literal["title", "summary"]) -> str:
 
 
 def normalize_translation(value: str) -> str:
-    """剔除模型思维块并规范“无有效内容”语义。"""
+    """剔除模型思维块并规范“无有效内容 / NO_CONTENT”空结果语义。"""
     normalized = re.sub(r"<think>.*?</think>", "", value, flags=re.DOTALL).strip()
-    return "" if "无有效内容" in normalized else normalized
+    if "无有效内容" in normalized or _NO_CONTENT_PATTERN.search(normalized):
+        return ""
+    return normalized
 
 
 class OpenAITranslationClient:

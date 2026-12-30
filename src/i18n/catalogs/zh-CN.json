@@ -258,6 +258,7 @@
   "tasks.movie_translation_sync.progress.starting": "影片标题与简介翻译 · 正在扫描待翻译影片",
   "tasks.movie_translation_sync.progress.running": "影片标题与简介翻译 · 已处理 {current}/{total} · 已翻译字段 {translated} · 失败 {failed}",
   "tasks.movie_translation_sync.progress.completed": "影片标题与简介翻译完成 · 共 {total} 部 · 已翻译字段 {translated} · 失败 {failed}",
+  "errors.movie_translation_sync_running": "影片翻译任务正在运行，请先等待或取消后再重置翻译状态",
   "tasks.movie_collection_recalculate.name": "影片合集规则重算",
   "tasks.movie_collection_recalculate.progress.running": "影片合集规则重算 · {current}/{total} · 标为合集 {marked} · 还原单体 {restored}",
   "tasks.movie_collection_recalculate.progress.completed": "影片合集规则重算完成 · 共 {total} 部 · 标为合集 {marked} · 还原单体 {restored} · 跳过接管 {skipped}",
