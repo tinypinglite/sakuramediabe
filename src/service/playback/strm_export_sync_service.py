@@ -49,6 +49,13 @@ from src.model import (
     Subtitle,
     Tag,
 )
+from src.model.playback.strm_export import (
+    STRM_EXPORT_NFO_NAMING_BOTH,
+    STRM_EXPORT_NFO_NAMING_MOVIE,
+    STRM_EXPORT_NFO_NAMING_SAME_AS_STRM,
+    StrmExportNfoNaming,
+    normalize_strm_export_nfo_naming,
+)
 from src.service.helpers import with_movie_card_relations
 from src.service.playback import strm_export_settings_service
 from src.service.playback.provider_helpers import safe_relative_subpath
@@ -89,6 +96,7 @@ class _MovieExportPlan:
     movie_number: str
     relative_dir: str
     strm_files: tuple[tuple[str, str], ...]
+    nfo_filenames: tuple[str, ...]
     nfo_bytes: bytes
     artwork_items: tuple[tuple[str, str], ...]
     subtitle_items: tuple[tuple[str, Path], ...]
@@ -613,12 +621,39 @@ def _artwork_source_fingerprint(
     return [pack_fp, loose_fp]
 
 
+def _resolve_nfo_filenames(
+    nfo_naming: StrmExportNfoNaming,
+    strm_stems: Sequence[str],
+) -> tuple[str, ...]:
+    """按 NFO 命名配置与当前 .strm 主名列表生成去重后的目标 NFO 文件名。"""
+    candidates: list[str] = []
+    if nfo_naming in {STRM_EXPORT_NFO_NAMING_MOVIE, STRM_EXPORT_NFO_NAMING_BOTH}:
+        candidates.append("movie.nfo")
+    if nfo_naming in {
+        STRM_EXPORT_NFO_NAMING_SAME_AS_STRM,
+        STRM_EXPORT_NFO_NAMING_BOTH,
+    }:
+        candidates.extend(f"{stem}.nfo" for stem in strm_stems)
+
+    # 大小写不敏感去重，避免目录名恰为 movie 时在 macOS/SMB 上重复写入或误删。
+    deduped: list[str] = []
+    seen_folded: set[str] = set()
+    for filename in candidates:
+        folded = filename.casefold()
+        if folded in seen_folded:
+            continue
+        seen_folded.add(folded)
+        deduped.append(filename)
+    return tuple(deduped)
+
+
 def _build_export_plans(
     *,
     data: _PreloadedExportData,
     base_url: str,
     signing_secret: str,
     export_extrafanart: bool,
+    nfo_naming: StrmExportNfoNaming,
 ) -> list[_MovieExportPlan]:
     if not data.groups:
         return []
@@ -666,6 +701,7 @@ def _build_export_plans(
             base_url=base_url,
             signing_secret=signing_secret,
         )
+        strm_stems = [Path(filename).stem for filename, _url in strm_files]
         strm_hash = _sha256_json([[name, url] for name, url in strm_files])
 
         movie_tags = data.movie_tags_by_movie.get(movie_id, [])
@@ -711,7 +747,14 @@ def _build_export_plans(
             actors=nfo_actors,
             stream_details=extract_stream_details(ordered_medias),
         )
-        nfo_hash = _sha256_bytes(nfo_bytes)
+        nfo_filenames = _resolve_nfo_filenames(nfo_naming, strm_stems)
+        nfo_content_hash = _sha256_bytes(nfo_bytes)
+        # 默认 movie.nfo 保持纯内容哈希，老用户升级后零重写；非默认模式纳入文件名列表以联动模式切换与 .strm 变化。
+        nfo_hash = (
+            nfo_content_hash
+            if nfo_filenames == ("movie.nfo",)
+            else _sha256_json([list(nfo_filenames), nfo_content_hash])
+        )
 
         cover_origin = (
             movie.cover_image.origin
@@ -766,7 +809,6 @@ def _build_export_plans(
         valid_subtitles = _resolve_valid_subtitles(
             movie, data.subtitles_by_movie.get(movie_id, ())
         )
-        strm_stems = [Path(filename).stem for filename, _url in strm_files]
         subtitle_items_list: list[tuple[str, Path]] = []
         if len(valid_subtitles) == 1:
             sub = valid_subtitles[0]
@@ -797,6 +839,7 @@ def _build_export_plans(
                 movie_number=movie.movie_number,
                 relative_dir=relative_dir,
                 strm_files=strm_files,
+                nfo_filenames=nfo_filenames,
                 nfo_bytes=nfo_bytes,
                 artwork_items=artwork_items,
                 subtitle_items=subtitle_items,
@@ -965,8 +1008,11 @@ def _write_category(
         return written
 
     if category == "nfo":
-        atomic_write_bytes(target_dir / "movie.nfo", plan.nfo_bytes)
-        return ["movie.nfo"]
+        written = []
+        for filename in plan.nfo_filenames:
+            atomic_write_bytes(target_dir / filename, plan.nfo_bytes)
+            written.append(filename)
+        return written
 
     if category == "artwork":
         written = []
@@ -997,6 +1043,29 @@ def _write_category(
         return written
 
     raise ValueError(f"Unknown STRM export category: {category}")
+
+
+def _obsolete_category_files(
+    target_dir: Path,
+    old_files: Sequence[str] | None,
+    written_files: Sequence[str],
+) -> list[str]:
+    """筛选待清理的过期文件，并在大小写不敏感文件系统上避免误删刚写入的同 inode 文件。"""
+    written_set = set(written_files)
+    written_by_folded = {item.casefold(): item for item in written_files}
+    obsolete: list[str] = []
+    for rel_file in old_files or ():
+        if rel_file in written_set:
+            continue
+        matched_written = written_by_folded.get(rel_file.casefold())
+        if matched_written is not None:
+            try:
+                if os.path.samefile(target_dir / rel_file, target_dir / matched_written):
+                    continue
+            except OSError:
+                pass
+        obsolete.append(rel_file)
+    return obsolete
 
 
 def _sync_single_plan(
@@ -1097,11 +1166,9 @@ def _sync_single_plan(
             target_dir=resolved_target_dir,
         )
         resulting_files[category] = written_cat_files
-        obsolete_files = [
-            rel_file
-            for rel_file in (old_cat_files or ())
-            if rel_file not in set(written_cat_files)
-        ]
+        obsolete_files = _obsolete_category_files(
+            resolved_target_dir, old_cat_files, written_cat_files
+        )
         if obsolete_files:
             _remove_registered_files(
                 export_root_resolved=export_root_resolved,
@@ -1197,6 +1264,7 @@ def run(
 
         library_ids = [int(item) for item in (settings_row.library_ids or [])]
         export_extrafanart = bool(settings_row.export_extrafanart)
+        nfo_naming = normalize_strm_export_nfo_naming(settings_row.nfo_naming)
         data = _preload_export_data(
             library_ids=library_ids,
             export_extrafanart=export_extrafanart,
@@ -1206,6 +1274,7 @@ def run(
             base_url=normalized_base_url,
             signing_secret=settings_row.signing_secret,
             export_extrafanart=export_extrafanart,
+            nfo_naming=nfo_naming,
         )
 
         total = len(plans)

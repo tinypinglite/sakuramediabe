@@ -28,6 +28,7 @@ def test_strm_export_get_patch_partial_merge_and_never_exposes_secret(
         "base_url": "",
         "library_ids": [],
         "export_extrafanart": False,
+        "nfo_naming": "movie_nfo",
         "secret_rotated_at": None,
         "cron_expr": settings.scheduler.strm_export_sync_cron,
         "last_task_run": None,
@@ -44,6 +45,7 @@ def test_strm_export_get_patch_partial_merge_and_never_exposes_secret(
             "base_url": " https://media.example.com/sakura/// ",
             "library_ids": [lib_b.id, lib_a.id, lib_b.id],
             "export_extrafanart": True,
+            "nfo_naming": "same_as_strm",
         },
     )
     assert partial.status_code == 200, partial.text
@@ -54,8 +56,9 @@ def test_strm_export_get_patch_partial_merge_and_never_exposes_secret(
     assert partial_body["base_url"] == "https://media.example.com/sakura"
     assert partial_body["library_ids"] == [lib_b.id, lib_a.id]
     assert partial_body["export_extrafanart"] is True
+    assert partial_body["nfo_naming"] == "same_as_strm"
 
-    # 仅传 enabled=True 时合并已有目录和 URL 校验通过。
+    # 仅传 enabled=True 时合并已有目录和 URL 校验通过，且保留已有 nfo_naming。
     enabled = client.patch(
         "/strm-export",
         headers=auth_headers,
@@ -66,6 +69,32 @@ def test_strm_export_get_patch_partial_merge_and_never_exposes_secret(
     assert enabled.json()["export_root_path"] == str(export_dir)
     assert enabled.json()["base_url"] == "https://media.example.com/sakura"
     assert enabled.json()["library_ids"] == [lib_b.id, lib_a.id]
+    assert enabled.json()["nfo_naming"] == "same_as_strm"
+
+    # 切换为 both 与回切 movie_nfo 均应生效；非法值或显式 null 返回 422。
+    both = client.patch(
+        "/strm-export",
+        headers=auth_headers,
+        json={"nfo_naming": "both"},
+    )
+    assert both.status_code == 200, both.text
+    assert both.json()["nfo_naming"] == "both"
+
+    back_to_movie = client.patch(
+        "/strm-export",
+        headers=auth_headers,
+        json={"nfo_naming": "movie_nfo"},
+    )
+    assert back_to_movie.status_code == 200, back_to_movie.text
+    assert back_to_movie.json()["nfo_naming"] == "movie_nfo"
+
+    for invalid_value in ("invalid", "", None, 123):
+        rejected = client.patch(
+            "/strm-export",
+            headers=auth_headers,
+            json={"nfo_naming": invalid_value},
+        )
+        assert rejected.status_code == 422
 
 
 def test_strm_export_enable_requires_root_and_base_url(client, auth_headers, tmp_path):
