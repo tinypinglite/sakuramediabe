@@ -11,6 +11,10 @@ from pydantic import (
     model_validator,
 )
 
+from src.model.playback.strm_export import (
+    STRM_EXPORT_NFO_NAMING_MOVIE,
+    StrmExportNfoNaming,
+)
 from src.schema.common.base import SchemaModel, _reject_bool_in_int_list
 from src.schema.system.activity import TaskRunResource
 
@@ -21,6 +25,7 @@ class StrmExportSettingsResource(SchemaModel):
     base_url: str
     library_ids: list[int] = Field(default_factory=list)
     export_extrafanart: bool
+    nfo_naming: StrmExportNfoNaming = STRM_EXPORT_NFO_NAMING_MOVIE
     secret_rotated_at: datetime | None = None
     cron_expr: str
     last_task_run: TaskRunResource | None = None
@@ -38,6 +43,7 @@ class StrmExportSettingsUpdateRequest(SchemaModel):
     base_url: str | None = Field(default=None, max_length=1024)
     library_ids: Annotated[list[int] | None, BeforeValidator(_reject_bool_in_int_list)] = None
     export_extrafanart: bool | None = None
+    nfo_naming: StrmExportNfoNaming | None = None
 
     @field_validator("library_ids")
     @classmethod

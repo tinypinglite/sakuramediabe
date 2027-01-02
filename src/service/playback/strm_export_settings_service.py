@@ -13,7 +13,11 @@ from src.common.runtime_time import utc_now_for_db
 from src.config.config import settings
 from src.i18n import translate
 from src.model import MediaLibrary, StrmExportSettings, get_database
-from src.model.playback.strm_export import generate_strm_signing_secret
+from src.model.playback.strm_export import (
+    STRM_EXPORT_NFO_NAMING_MOVIE,
+    generate_strm_signing_secret,
+    normalize_strm_export_nfo_naming,
+)
 from src.plugins.provider_protocol import MEDIA_PROVIDER_REGISTRY
 from src.schema.playback.strm_export import (
     StrmExportSettingsResource,
@@ -249,6 +253,7 @@ def seed_default_strm_export_settings(database) -> bool:
             base_url="",
             library_ids=[],
             export_extrafanart=False,
+            nfo_naming=STRM_EXPORT_NFO_NAMING_MOVIE,
             signing_secret=generate_strm_signing_secret(),
             secret_rotated_at=None,
         )
@@ -273,6 +278,7 @@ def _get_or_create_row(*, for_update: bool = False) -> StrmExportSettings:
             base_url="",
             library_ids=[],
             export_extrafanart=False,
+            nfo_naming=STRM_EXPORT_NFO_NAMING_MOVIE,
             signing_secret=generate_strm_signing_secret(),
             secret_rotated_at=None,
         )
@@ -303,6 +309,7 @@ def _to_resource(row: StrmExportSettings) -> StrmExportSettingsResource:
         base_url=row.base_url or "",
         library_ids=[int(item) for item in (row.library_ids or [])],
         export_extrafanart=bool(row.export_extrafanart),
+        nfo_naming=normalize_strm_export_nfo_naming(row.nfo_naming),
         secret_rotated_at=row.secret_rotated_at,
         cron_expr=settings.scheduler.strm_export_sync_cron,
         last_task_run=(
@@ -331,6 +338,9 @@ def update(payload: StrmExportSettingsUpdateRequest) -> StrmExportSettingsResour
         merged_library_ids_raw = patch.get("library_ids", existing_library_ids)
         merged_extrafanart = bool(
             patch.get("export_extrafanart", row.export_extrafanart)
+        )
+        merged_nfo_naming = normalize_strm_export_nfo_naming(
+            patch.get("nfo_naming", row.nfo_naming)
         )
 
         if merged_enabled:
@@ -366,6 +376,7 @@ def update(payload: StrmExportSettingsUpdateRequest) -> StrmExportSettingsResour
         row.base_url = validated_base_url
         row.library_ids = validated_library_ids
         row.export_extrafanart = merged_extrafanart
+        row.nfo_naming = merged_nfo_naming
         row.save(
             only=[
                 StrmExportSettings.enabled,
@@ -373,6 +384,7 @@ def update(payload: StrmExportSettingsUpdateRequest) -> StrmExportSettingsResour
                 StrmExportSettings.base_url,
                 StrmExportSettings.library_ids,
                 StrmExportSettings.export_extrafanart,
+                StrmExportSettings.nfo_naming,
             ]
         )
     return _to_resource(row)

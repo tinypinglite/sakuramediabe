@@ -49,6 +49,7 @@ def _setup_export_env(
     base_url: str = "https://media.example.com",
     library_ids: list[int] | None = None,
     export_extrafanart: bool = False,
+    nfo_naming: str = "movie_nfo",
 ) -> tuple[Path, Path, StrmExportSettings]:
     image_root = tmp_path / "assets"
     clip_root = tmp_path / "clips"
@@ -63,6 +64,7 @@ def _setup_export_env(
         base_url=base_url,
         library_ids=library_ids or [],
         export_extrafanart=export_extrafanart,
+        nfo_naming=nfo_naming,
     )
     return export_root, image_root, row
 
@@ -866,3 +868,144 @@ def test_strm_sync_packed_assets_and_symlink_escape_safety(
     assert second["failed"] == 0
     assert (movie_dir / "poster.jpg").read_bytes() == b"cover-v2-longer"
     assert (movie_dir / "extrafanart" / "fanart1.jpg").read_bytes() == b"plot-v2-longer"
+
+
+def test_strm_sync_nfo_naming_modes_and_incremental_transitions(
+    test_db, monkeypatch, tmp_path
+):
+    export_root, image_root, cfg = _setup_export_env(
+        tmp_path, monkeypatch, nfo_naming="movie_nfo"
+    )
+    library = MediaLibrary.create(name="ZSpaceLib", provider_key="local", provider_config={})
+
+    rel_single = movie_asset_relative_dir("SINGLE-001").as_posix()
+    (image_root / rel_single).mkdir(parents=True, exist_ok=True)
+    (image_root / rel_single / "cover.jpg").write_bytes(b"single-cover")
+    single_cover = Image.create(origin=f"{rel_single}/cover.jpg")
+
+    # 1) 单文件影片
+    single_movie = Movie.create(
+        movie_number="SINGLE-001", title="单文件影片", cover_image=single_cover
+    )
+    Media.create(movie=single_movie, library=library, file_name="SINGLE-001.mp4")
+
+    # 2) 多盘分段影片（CD1/CD2）
+    part_movie = Movie.create(movie_number="CD-001", title="分段影片")
+    Media.create(movie=part_movie, library=library, file_name="CD-001-cd1.mp4")
+    Media.create(movie=part_movie, library=library, file_name="CD-001-cd2.mp4")
+
+    # 3) 多版本影片
+    mv_movie = Movie.create(movie_number="MV-001", title="多版本影片")
+    Media.create(movie=mv_movie, library=library, file_name="mv-4k.mp4", resolution="3840x2160")
+    mv_1080 = Media.create(
+        movie=mv_movie, library=library, file_name="mv-1080.mp4", resolution="1920x1080"
+    )
+
+    # 4) 番号与 movie.nfo 大小写撞名的边界影片
+    colliding_movie = Movie.create(movie_number="MOVIE", title="撞名边界")
+    Media.create(movie=colliding_movie, library=library, file_name="MOVIE.mp4")
+
+    # 初始默认 movie_nfo 模式：每个目录只有 movie.nfo
+    first = strm_export_sync_service.run()
+    assert first == {
+        "total": 4,
+        "created": 4,
+        "updated": 0,
+        "unchanged": 0,
+        "removed": 0,
+        "failed": 0,
+    }
+    single_dir = export_root / "ZSpaceLib" / "SINGLE-001"
+    part_dir = export_root / "ZSpaceLib" / "CD-001"
+    mv_dir = export_root / "ZSpaceLib" / "MV-001"
+    colliding_dir = export_root / "ZSpaceLib" / "MOVIE"
+    for directory in (single_dir, part_dir, mv_dir, colliding_dir):
+        assert sorted(p.name for p in directory.glob("*.nfo")) == ["movie.nfo"]
+    original_nfo_bytes = (single_dir / "movie.nfo").read_bytes()
+
+    # 监控图片读取：切换 NFO 命名模式不得重新读取图片
+    image_reads: list[str] = []
+    real_read_image_bytes = strm_export_sync_service.read_image_bytes
+
+    def spy_read_image_bytes(origin: str) -> bytes:
+        image_reads.append(origin)
+        return real_read_image_bytes(origin)
+
+    monkeypatch.setattr(strm_export_sync_service, "read_image_bytes", spy_read_image_bytes)
+
+    # 切换到 same_as_strm：只更新 NFO 分类，按每条 .strm stem 写出并清理旧 movie.nfo
+    cfg.nfo_naming = "same_as_strm"
+    cfg.save(only=[StrmExportSettings.nfo_naming])
+    second = strm_export_sync_service.run()
+    assert second == {
+        "total": 4,
+        "created": 0,
+        "updated": 4,
+        "unchanged": 0,
+        "removed": 0,
+        "failed": 0,
+    }
+    assert image_reads == []
+    assert sorted(p.name for p in single_dir.glob("*.nfo")) == ["SINGLE-001.nfo"]
+    assert (single_dir / "SINGLE-001.nfo").read_bytes() == original_nfo_bytes
+    assert sorted(p.name for p in part_dir.glob("*.nfo")) == [
+        "CD-001-cd1.nfo",
+        "CD-001-cd2.nfo",
+    ]
+    assert sorted(p.name for p in mv_dir.glob("*.nfo")) == [
+        "MV-001 - 1080p.nfo",
+        "MV-001 - 4K.nfo",
+    ]
+    assert (colliding_dir / "MOVIE.nfo").is_file()
+    assert (colliding_dir / "MOVIE.nfo").read_text(encoding="utf-8").startswith("<?xml")
+
+    # 多版本媒体删掉一条（退化为单文件）：同名 NFO 联动收敛为 MV-001.nfo，旧版本 NFO 被清理
+    mv_1080.valid = False
+    mv_1080.save(only=[Media.valid])
+    third = strm_export_sync_service.run()
+    assert third["updated"] == 1
+    assert third["unchanged"] == 3
+    assert sorted(p.name for p in mv_dir.glob("*.strm")) == ["MV-001.strm"]
+    assert sorted(p.name for p in mv_dir.glob("*.nfo")) == ["MV-001.nfo"]
+
+    # 切换到 both：同时保留 movie.nfo 与每条 .strm 同名 .nfo；撞名 MOVIE 去重只保留 movie.nfo
+    cfg.nfo_naming = "both"
+    cfg.save(only=[StrmExportSettings.nfo_naming])
+    fourth = strm_export_sync_service.run()
+    assert fourth["updated"] == 4
+    assert fourth["failed"] == 0
+    assert image_reads == []
+    assert sorted(p.name for p in single_dir.glob("*.nfo")) == [
+        "SINGLE-001.nfo",
+        "movie.nfo",
+    ]
+    assert sorted(p.name for p in part_dir.glob("*.nfo")) == [
+        "CD-001-cd1.nfo",
+        "CD-001-cd2.nfo",
+        "movie.nfo",
+    ]
+    assert sorted(p.name for p in mv_dir.glob("*.nfo")) == [
+        "MV-001.nfo",
+        "movie.nfo",
+    ]
+    assert [p.name.casefold() for p in colliding_dir.glob("*.nfo")] == ["movie.nfo"]
+
+    # 切回 movie_nfo：自动清理所有同名 .nfo，仅保留 movie.nfo，且二次重跑全量 unchanged
+    cfg.nfo_naming = "movie_nfo"
+    cfg.save(only=[StrmExportSettings.nfo_naming])
+    fifth = strm_export_sync_service.run()
+    assert fifth["updated"] == 3  # colliding_dir 在 both 时已收敛为 ("movie.nfo",)，无需重写
+    assert fifth["unchanged"] == 1
+    assert fifth["failed"] == 0
+    for directory in (single_dir, part_dir, mv_dir, colliding_dir):
+        assert [p.name.casefold() for p in directory.glob("*.nfo")] == ["movie.nfo"]
+
+    sixth = strm_export_sync_service.run(trigger_type="scheduled")
+    assert sixth == {
+        "total": 4,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 4,
+        "removed": 0,
+        "failed": 0,
+    }

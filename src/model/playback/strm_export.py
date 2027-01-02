@@ -1,10 +1,32 @@
 import secrets
+from typing import Literal
 
 import peewee
 from peewee import SQL
 
 from src.model.base import BaseModel, JsonbField
 from src.model.mixins import TimestampedMixin
+
+STRM_EXPORT_NFO_NAMING_MOVIE = "movie_nfo"
+STRM_EXPORT_NFO_NAMING_SAME_AS_STRM = "same_as_strm"
+STRM_EXPORT_NFO_NAMING_BOTH = "both"
+
+StrmExportNfoNaming = Literal["movie_nfo", "same_as_strm", "both"]
+
+_VALID_STRM_EXPORT_NFO_NAMINGS = frozenset(
+    {
+        STRM_EXPORT_NFO_NAMING_MOVIE,
+        STRM_EXPORT_NFO_NAMING_SAME_AS_STRM,
+        STRM_EXPORT_NFO_NAMING_BOTH,
+    }
+)
+
+
+def normalize_strm_export_nfo_naming(raw_value: str | None) -> StrmExportNfoNaming:
+    """将数据库或外部传入的 NFO 命名方式规范为合法枚举，异常值回退默认 movie_nfo。"""
+    if raw_value in _VALID_STRM_EXPORT_NFO_NAMINGS:
+        return raw_value  # type: ignore[return-value]
+    return STRM_EXPORT_NFO_NAMING_MOVIE
 
 
 def generate_strm_signing_secret() -> str:
@@ -41,6 +63,12 @@ class StrmExportSettings(TimestampedMixin, BaseModel):
         null=False,
         default=False,
         constraints=[SQL("DEFAULT FALSE")],
+    )
+    nfo_naming = peewee.CharField(
+        max_length=32,
+        null=False,
+        default=STRM_EXPORT_NFO_NAMING_MOVIE,
+        constraints=[SQL(f"DEFAULT '{STRM_EXPORT_NFO_NAMING_MOVIE}'")],
     )
     signing_secret = peewee.CharField(
         max_length=128,

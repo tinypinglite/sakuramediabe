@@ -994,25 +994,46 @@ def test_discovery_exposure_and_creator_indexes_migration_is_idempotent(clean_db
 
 
 def test_strm_export_settings_migration_seeds_singleton_idempotently(clean_db):
-    from src.model import StrmExportSettings
-
     migration = _load_migration_module("20261204_02_add_strm_export_settings")
     migration.migrate(clean_db)
-    clean_db.bind([StrmExportSettings], bind_refs=False, bind_backrefs=False)
 
-    first_row = StrmExportSettings.get_by_id(1)
-    assert first_row.enabled is False
-    assert first_row.export_root_path == ""
-    assert first_row.base_url == ""
-    assert first_row.library_ids == []
-    assert first_row.export_extrafanart is False
-    assert len(first_row.signing_secret) >= 32
-    assert first_row.secret_rotated_at is None
+    cursor = clean_db.execute_sql(
+        "SELECT enabled, export_root_path, base_url, library_ids, "
+        "export_extrafanart, signing_secret, secret_rotated_at "
+        "FROM strm_export_settings WHERE id = 1"
+    )
+    row = cursor.fetchone()
+    assert row is not None
+    enabled, export_root_path, base_url, library_ids, export_extrafanart, first_secret, rotated_at = row
+    assert enabled is False
+    assert export_root_path == ""
+    assert base_url == ""
+    assert library_ids == []
+    assert export_extrafanart is False
+    assert len(first_secret) >= 32
+    assert rotated_at is None
 
     # 幂等重跑不得覆盖已生成的 signing_secret 或配置值。
-    first_secret = first_row.signing_secret
     migration.migrate(clean_db)
-    assert StrmExportSettings.get_by_id(1).signing_secret == first_secret
+    second_secret = clean_db.execute_sql(
+        "SELECT signing_secret FROM strm_export_settings WHERE id = 1"
+    ).fetchone()[0]
+    assert second_secret == first_secret
+
+
+def test_strm_export_nfo_naming_migration_adds_column_with_default_idempotently(clean_db):
+    from src.model import StrmExportSettings
+
+    base_migration = _load_migration_module("20261204_02_add_strm_export_settings")
+    base_migration.migrate(clean_db)
+
+    nfo_migration = _load_migration_module("20270102_01_add_strm_export_nfo_naming")
+    nfo_migration.migrate(clean_db)
+    nfo_migration.migrate(clean_db)
+
+    clean_db.bind([StrmExportSettings], bind_refs=False, bind_backrefs=False)
+    row = StrmExportSettings.get_by_id(1)
+    assert row.nfo_naming == "movie_nfo"
 
 
 def test_movie_cover_image_search_index_status_migration_is_idempotent(clean_db):
